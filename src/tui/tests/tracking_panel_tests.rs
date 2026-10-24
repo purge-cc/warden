@@ -159,4 +159,34 @@ async fn successful_tracking_save_closes_form_and_refreshes_config_values() {
             .retention_days,
         14
     );
+    // Retention is read at daemon start, so the save is a warning
+    // that names the restart, not a green success.
+    let status = app.last_status.as_ref().unwrap();
+    assert_eq!(status.severity, app::StatusSeverity::Error);
+    assert_eq!(
+        status.text,
+        crate::tui::tabs::settings::TRACKING_RESTART_REQUIRED
+    );
+}
+
+#[test]
+fn only_retention_or_log_mode_changes_need_a_restart() {
+    let on_disk = TrackingConfig::default();
+    let mut panel = baseline_panel();
+    panel.query_log_enabled = !on_disk.query_log_enabled;
+    assert!(!action_handlers::tracking_needs_restart(
+        &on_disk,
+        &panel.to_patch()
+    ));
+    panel.retention_days = on_disk.retention_days + 1;
+    assert!(action_handlers::tracking_needs_restart(
+        &on_disk,
+        &panel.to_patch()
+    ));
+    let mut panel = baseline_panel();
+    panel.log_mode = LogMode::BlockedOnly;
+    assert!(action_handlers::tracking_needs_restart(
+        &on_disk,
+        &panel.to_patch()
+    ));
 }

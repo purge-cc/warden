@@ -1949,7 +1949,8 @@ fn apply_completion(
 /// An active format-2 transaction may own same-directory rollback links. Only
 /// links named by its strict journal and still matching their descriptor,
 /// inode, ownership, mode, length and digest receipts are excluded. Every
-/// other write-stage name, nested entry or special file remains a hard error.
+/// other write-stage name, and any `packs/<id>.txt` that is not a single-link
+/// regular file, remains a hard error; entries without a pack name are ignored.
 pub(crate) fn preflight_restore_pack_tree(guard: &MigrationWriteLock) -> anyhow::Result<()> {
     guard.verify_root_linked()?;
     let tree = guard.tree_io();
@@ -3966,6 +3967,9 @@ fn validate_flat_packs(tree: TreeIo<'_>) -> anyhow::Result<()> {
     if let Some(directory) = tree.directory_from(&tree.master_key(), Path::new("packs"))? {
         let mut count = 0;
         super::tree_io::for_each_dir_name(&directory, |name| {
+            if super::custom_list::is_ignored_pack_name(name) {
+                return Ok(());
+            }
             count += 1;
             ensure!(count <= MAX_MEMBERS, "pack inventory budget exceeded");
             let path = Path::new("packs").join(name);
@@ -6629,7 +6633,7 @@ mod tests {
             apply(&guard, &request, &before, &after, || Ok(())).unwrap();
             let packs = root.path().join("packs");
             match variant {
-                "nested" => fs::create_dir(packs.join("nested")).unwrap(),
+                "nested" => fs::create_dir(packs.join("nested.txt")).unwrap(),
                 "symlink" => symlink("../config.toml", packs.join("linked.txt")).unwrap(),
                 "hardlink" => {
                     let source = root.path().join("foreign-source");
@@ -7855,7 +7859,7 @@ mod tests {
                     )
                     .unwrap();
                 }
-                "nested" => fs::create_dir(packs.join("nested")).unwrap(),
+                "nested" => fs::create_dir(packs.join("nested.txt")).unwrap(),
                 "special" => symlink(&master, packs.join("linked.txt")).unwrap(),
                 _ => unreachable!(),
             }
@@ -7865,6 +7869,22 @@ mod tests {
                 "{variant} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn transaction_pack_scan_skips_entries_that_are_not_packs() {
+        let root = tempfile::tempdir().unwrap();
+        let master = root.path().join("config.toml");
+        fs::write(&master, "schema_version = 4\n").unwrap();
+        let packs = root.path().join("packs");
+        fs::create_dir_all(packs.join("sub")).unwrap();
+        symlink(&master, packs.join("sub/inner.txt")).unwrap();
+        fs::write(packs.join(".x.txt.swp"), b"swap\n").unwrap();
+        let guard = super::super::write_lock::acquire_for_migration(&master).unwrap();
+        validate_flat_packs(guard.tree_io()).unwrap();
+
+        fs::create_dir(packs.join("x.txt")).unwrap();
+        assert!(validate_flat_packs(guard.tree_io()).is_err());
     }
 
     #[test]

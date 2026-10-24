@@ -121,8 +121,8 @@ const EXCLUDED: &[(&str, &str)] = &[
 ///   config, so it exits non-zero as it should.)
 /// - `config render-default` is pure: it prints the built-in scaffold
 ///   TOML from `init::default_config()` and never reads `--config` at
-///   all (the packaging build captures its stdout as the seed config —
-///   see `pkg/build.sh`). Nothing here touches the broken config or the
+///   all (the packaging build captures its stdout as the seed config).
+///   Nothing here touches the broken config or the
 ///   dead daemon, so there is nothing for either to fail on.
 ///
 /// `tags check` and `tags rename` LEFT this list in `plp-s5c`, and the

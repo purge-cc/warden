@@ -1,7 +1,8 @@
 //! Sprint 53 — Lists Edit Modal frozen-strings test.
 //!
 //! Pins byte-for-byte every operator-facing string coined in S53
-//! (§6 of `_docs/features/lists_edit_modal.md`). The four strings are:
+//! (the frozen-strings table in `_catalog/CONFIG_GUIDE.md`). The four
+//! strings are:
 //!
 //! - `LIST_EDIT_OK`              save flow success after reload.
 //! - `LIST_DELETE_OK`             delete flow success after reload.
@@ -15,7 +16,7 @@
 //! drops the helper still trips this gate.
 //!
 //! When a string MUST change for legitimate reasons (UX re-wording,
-//! typo fix, translation tooling), update the literal here AND the §6
+//! typo fix, translation tooling), update the literal here AND that
 //! frozen-strings table in the same commit. Byte-for-byte equality has
 //! no escape hatch — that is the entire point of this trip-wire.
 
@@ -38,13 +39,13 @@ fn s53_format_list_edit_ok_substitutes_id() {
 
 #[test]
 fn s53_list_delete_ok_const_pinned_byte_for_byte() {
-    assert_eq!(LIST_DELETE_OK, "List '{id}' deleted; reload OK");
+    assert_eq!(LIST_DELETE_OK, "List '{id}' removed; reload OK");
 }
 
 #[test]
 fn s53_format_list_delete_ok_substitutes_id() {
     let out = format_list_delete_ok("privacy-ads");
-    assert_eq!(out, "List 'privacy-ads' deleted; reload OK");
+    assert_eq!(out, "List 'privacy-ads' removed; reload OK");
     assert!(!out.contains('{'), "leftover placeholder in {out:?}");
 }
 
@@ -52,7 +53,7 @@ fn s53_format_list_delete_ok_substitutes_id() {
 fn s53_list_delete_confirm_failed_const_pinned_byte_for_byte() {
     assert_eq!(
         LIST_DELETE_CONFIRM_FAILED,
-        "Confirmation failed; list not deleted"
+        "Confirmation failed; list not removed"
     );
     // Length sanity — guards against a trailing-newline injection or
     // a casing tweak that wouldn't show up in casual visual review.

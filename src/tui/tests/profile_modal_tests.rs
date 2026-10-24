@@ -706,8 +706,8 @@ fn the_consent_notice_survives_the_help_region_whole() {
 /// value column right and runs off the 70-cell modal, where the widget
 /// clips it with no ellipsis — "the operator reads a truncated string
 /// as a complete one", which `modal_form::value_row` says this module
-/// answers everywhere else. `push_row_lead` now fits the label; this
-/// is the fence.
+/// answers everywhere else. `value_row` fits the label to
+/// `GRID_LABEL_W`; this is the fence.
 #[test]
 fn a_list_id_longer_than_the_label_column_does_not_break_the_grid() {
     use ratatui::backend::TestBackend;

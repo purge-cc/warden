@@ -864,7 +864,7 @@ pub(super) async fn device_remove(
     actions::dispatch(
         app,
         Surface::Device,
-        "Deleting device",
+        "Removing device",
         async move {
             IpcPoller::new(&socket)
                 .send_device_remove(id)
@@ -880,7 +880,7 @@ pub(super) async fn device_remove(
                 app.force_poll = true;
             }
             Err(error) => app.status_err(format!(
-                "delete failed; check current device state before retrying: {error}"
+                "remove failed; check current device state before retrying: {error}"
             )),
         },
     )
@@ -900,6 +900,10 @@ pub(super) async fn tracking(
         .loaded_config
         .as_ref()
         .map(|loaded| loaded.master_path.clone());
+    let restart_required = app
+        .loaded_config
+        .as_ref()
+        .is_some_and(|loaded| tracking_needs_restart(&loaded.config.tracking, &patch));
     actions::dispatch(
         app,
         Surface::Tracking,
@@ -924,7 +928,8 @@ pub(super) async fn tracking(
                 reload: None,
             }
         },
-        |app, attached, result| {
+        move |app, attached, result| {
+            let saved = result.result.is_ok();
             if attached {
                 match &result.result {
                     Ok(_) => app.settings.tracking_panel = None,
@@ -936,9 +941,28 @@ pub(super) async fn tracking(
                 }
             }
             actions::report(app, result, "tracking");
+            if saved && restart_required {
+                app.status_err(crate::tui::tabs::settings::TRACKING_RESTART_REQUIRED.to_owned());
+            }
         },
     )
     .await;
+}
+
+/// `retention_days` and `log_mode` belong to the restart-only tracking
+/// runtime: a changed value makes the daemon refuse this reload and every
+/// later one until a restart. `query_log_enabled` applies on reload.
+pub(super) fn tracking_needs_restart(
+    on_disk: &crate::config::settings::TrackingConfig,
+    patch: &crate::ipc::protocol::TrackingPatch,
+) -> bool {
+    patch
+        .retention_days
+        .is_some_and(|days| days != on_disk.retention_days)
+        || patch
+            .log_mode
+            .as_ref()
+            .is_some_and(|mode| *mode != on_disk.log_mode)
 }
 
 pub(super) async fn reload<F>(app: &mut App, path: Option<PathBuf>, reload: F)
@@ -1455,7 +1479,7 @@ pub(super) async fn list_delete(
     let id = modal.blocklist_id.clone();
     modal.submitting = true;
     app.lists.edit_modal = Some(modal);
-    actions::start_disk(app, Surface::ListEdit, "Deleting list", path, poller, move |path| {
+    actions::start_disk(app, Surface::ListEdit, "Removing list", path, poller, move |path| {
         let result = (|| {
             let guard = crate::config::write_lock::acquire_for_write(path).map_err(|e| e.to_string())?;
             let cascade = crate::cli::commands::blocklists::run_remove_silent_locked(&guard, path, &id, None, true).map_err(|e| e.to_string())?;

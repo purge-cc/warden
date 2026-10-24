@@ -44,7 +44,7 @@
 /// **Names the config key, not a verb.** The operator-facing verb for the
 /// new model (`warden profile list-policy`) landed in S4; pointing an error
 /// at a command that did not exist yet would have been the phantom-verb
-/// defect this repo has a gate for (`scripts/check_phantom_verbs.sh`).
+/// defect.
 /// `profiles.<id>.lists` is real and is what
 /// [`effective_direction`](crate::config::schema::effective_direction)
 /// actually reads, so the remedy is something the operator can act on.

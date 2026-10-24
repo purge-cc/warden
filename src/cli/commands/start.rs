@@ -54,10 +54,10 @@ pub(crate) use nodes_runtime::preflight_received_manifest;
 
 /// Build the hardcoded safe-mode configuration.
 ///
-/// The returned [`ConfigV1`](crate::config::schema::ConfigV1) ignores every on-disk file under
-/// `/etc/purge-warden/` (or the operator's `--config` target). Its
-/// purpose is to regain control of a daemon whose on-disk config is
-/// broken or malicious:
+/// The returned [`ConfigV1`](crate::config::schema::ConfigV1) replaces the on-disk policy under
+/// `/etc/purge-warden/` (or the operator's `--config` target) with a
+/// hardcoded config. Its purpose is to regain control of a daemon whose
+/// on-disk config is broken or malicious:
 ///
 /// - **Listen** on `127.0.0.1:5335` — unprivileged port, loopback-only
 ///   so a misconfigured open-resolver posture cannot be triggered from
@@ -67,18 +67,24 @@ pub(crate) use nodes_runtime::preflight_received_manifest;
 ///   REFUSED before forwarding. Any system-resolver path is bypassed so a
 ///   poisoned `/etc/resolv.conf` can't reinfect the recovery session, and
 ///   warden names no provider of its own.
-/// - **Source ACL** restricted to `127.0.0.1/32` via
+/// - **Source ACL** restricted to `127.0.0.1/32` and `::1/128` via
 ///   `server.allow_from` — belt-and-suspenders with the loopback bind.
 /// - **No filtering** — empty blocklists, empty profile map,
 ///   `default_profile = None`. Every query is REFUSED at level 5 so the
 ///   operator sees exactly which sources would have reached the
 ///   daemon, with zero filtering behaviour to misdiagnose.
-/// - **Cache disabled, tracking disabled, API disabled** — nothing
-///   writes to disk, nothing listens on the network except the DNS
+/// - **Tracking and API disabled**; the in-memory DNS cache stays on and
+///   persists nothing. Nothing listens on the network except the DNS
 ///   recovery socket.
 /// - **IPC enabled** on the standard socket so the operator can
 ///   `warden status` / `warden config …` against the running safe-mode
 ///   daemon and repair the live config.
+/// - **Still uses the real tree**: reads `secrets.toml` (and refuses to
+///   start when the file is rejected, for example when it grants group or
+///   other any access) and the config files for the boot audit record,
+///   runs one operator-rule recovery pass, writes the runtime lease, the
+///   PID file and a boot record in the audit log, and may move the IPC
+///   token to its standard path.
 pub fn safe_mode_config() -> crate::config::schema::ConfigV1 {
     use crate::config::schema::{
         ConfigV1, ResourceBudgetConfig, ServerGlobals, TARGET_SCHEMA_VERSION_V5,
@@ -205,7 +211,6 @@ struct RestartOnlyRuntimeFingerprint {
     tracking: String,
     socket: String,
     api: String,
-    local_dns: String,
     ip_blocklists: String,
     anti_bypass: String,
     security_topology: String,
@@ -285,7 +290,6 @@ impl RestartOnlyRuntimeFingerprint {
                 tls_key: &config.api.tls_key,
                 rate_limit_per_minute: config.api.rate_limit_per_minute,
             })?,
-            local_dns: toml::to_string(&config.local_dns)?,
             ip_blocklists: if config.cluster.enabled && config.cluster.membership_version == Some(1)
             {
                 String::new()
@@ -332,9 +336,6 @@ impl RestartOnlyRuntimeFingerprint {
         if self.api != candidate.api {
             changed.push("api runtime");
         }
-        if self.local_dns != candidate.local_dns {
-            changed.push("local_dns");
-        }
         if self.ip_blocklists != candidate.ip_blocklists {
             changed.push("ip_blocklists");
         }
@@ -361,6 +362,9 @@ struct RuntimeReloadContext<'a> {
     cache: &'a DnsCache,
     restart_only: &'a RestartOnlyRuntimeFingerprint,
     list_state: &'a Arc<std::sync::Mutex<crate::config::list_state::ListState>>,
+    local_records: &'a Arc<LocalRecords>,
+    local_dynamic_ttl: &'a Arc<std::sync::atomic::AtomicU32>,
+    local_nodata_network_name: &'a Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "cluster")]
     node_ip_filter: Option<&'a Arc<crate::filter::ip_filter::IpFilter>>,
     #[cfg(feature = "cluster")]
@@ -639,6 +643,18 @@ fn publish_list_manager_transitioning(endpoint: &Arc<arc_swap::ArcSwap<ListManag
     endpoint.store(Arc::new(ListManagerEndpoint::Transitioning));
 }
 
+/// Load the secrets file at boot; a rejected file stops the start.
+fn load_boot_secrets(secrets_path: &Path) -> anyhow::Result<secrets::Secrets> {
+    secrets::load_secrets(secrets_path).map_err(|e| {
+        tracing::error!(error = %e, "secrets file rejected");
+        boot_refusal(
+            anyhow::anyhow!("secrets file rejected: {e}"),
+            "the secrets file loads",
+            "Fix the file as the cause below says.",
+        )
+    })
+}
+
 /// Core server startup + signal loop. Separated so the caller can
 /// guarantee PID file cleanup regardless of how this returns.
 async fn run_server(
@@ -669,13 +685,7 @@ async fn run_server(
     // `auth_token_ref` lookups on blocklists to a later, clearer error
     // instead of a cryptic boot failure.
     let secrets_path = secrets::secrets_path_for(config_path);
-    let secrets = match secrets::load_secrets(&secrets_path) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!(error = %e, "secrets file rejected");
-            anyhow::bail!("secrets file rejected: {e}");
-        }
-    };
+    let secrets = load_boot_secrets(&secrets_path)?;
     if secrets.is_loaded() {
         tracing::info!(
             path = %secrets_path.display(),
@@ -1306,17 +1316,16 @@ async fn run_server(
         None
     };
 
-    // Build local DNS records (if configured)
-    let local_records: Option<Arc<LocalRecords>> = if !config.local_dns.records.is_empty() {
-        let local = LocalRecords::build(&config.local_dns);
+    // Build local DNS records. Built even when empty, so a reload can swap
+    // in the first global record without a restart; an empty table misses
+    // like no table.
+    let local_records = Arc::new(LocalRecords::build(&config.local_dns));
+    if !config.local_dns.records.is_empty() {
         tracing::info!(
             count = config.local_dns.records.len(),
             "local DNS records loaded"
         );
-        Some(Arc::new(local))
-    } else {
-        None
-    };
+    }
 
     // Build IP blocklist filter (if configured).
     //
@@ -1481,7 +1490,7 @@ async fn run_server(
         profiles.clone(),
         stats.clone(),
         security.clone(),
-        local_records,
+        Some(local_records.clone()),
         ip_filter,
         allow_from,
         config.server.default_blocked_ttl_secs,
@@ -1499,6 +1508,9 @@ async fn run_server(
     // is moved into the DNS server, so `signal_loop` → `handle_reload` can
     // live-swap `server.allow_from` on reload without a daemon restart.
     let acl_handle = handler.allow_from_handle();
+    // Same for the `[local_dns]` cells that device network-name answers read.
+    let local_dynamic_ttl = handler.dynamic_ttl_handle();
+    let local_nodata_network_name = handler.nodata_for_missing_types_network_name_handle();
 
     let tcp_timeout = Duration::from_secs(config.server.tcp_timeout_secs);
     let server = DnsServer::new(handler, config.server.listen, tcp_timeout).await?;
@@ -1986,6 +1998,9 @@ async fn run_server(
             cache: &cache,
             restart_only: &restart_only,
             list_state: &list_state_handle,
+            local_records: &local_records,
+            local_dynamic_ttl: &local_dynamic_ttl,
+            local_nodata_network_name: &local_nodata_network_name,
             #[cfg(feature = "cluster")]
             node_ip_filter: node_ip_filter.as_ref(),
             #[cfg(feature = "cluster")]
@@ -2711,9 +2726,26 @@ pub async fn prepare_nodes_before_load(config_path: &Path) -> anyhow::Result<()>
     let loaded =
         crate::config::loader::load_config_v5(config_path, time::OffsetDateTime::now_utc())
             .map_err(|errors| {
-                anyhow::anyhow!(
-                    "node bootstrap config rejected: {}",
-                    format_config_errors(&errors)
+                let mut fix = String::from(
+                    "Run `warden config lint` to list every error with its file and line, and fix the file.",
+                );
+                // `--latest` is not named: the newest archive can be a snapshot of the broken tree.
+                if !crate::cli::commands::config::list_backups(
+                    &crate::cli::commands::config::resolved_backup_dir(config_path),
+                )
+                .is_empty()
+                {
+                    fix.push_str(
+                        " To go back instead, list the archives with `warden config restore --list` and restore one from before the change with `warden config restore ARCHIVE`.",
+                    );
+                }
+                boot_refusal(
+                    anyhow::anyhow!(
+                        "node bootstrap config rejected: {}",
+                        format_config_errors(&errors)
+                    ),
+                    "the config loads",
+                    &fix,
                 )
             })?;
     if loaded.config.cluster.enabled
@@ -2727,9 +2759,39 @@ pub async fn prepare_nodes_before_load(config_path: &Path) -> anyhow::Result<()>
         let runtime = Arc::new(crate::operator_rules::PolicyCandidateRuntime::new(
             crate::filter::operator_rules::CompileAdmission::new(bytes, 1)?,
         ));
-        crate::cluster::poll::bootstrap(config_path, runtime).await?;
+        let peer = loaded.config.cluster.peer.as_deref().unwrap_or_default();
+        crate::cluster::poll::bootstrap(config_path, runtime)
+            .await
+            .map_err(|error| {
+                boot_refusal(
+                    error,
+                    &format!("this node holds a complete corpus from its primary {peer}"),
+                    "If the cause below says the node credential is absent, join again: see \"Cluster secondaries\" in docs/UPGRADE_RECOVERY.md (in the release bundle). Otherwise make sure the primary answers.",
+                )
+            })?;
     }
     Ok(())
+}
+
+/// Take the daemon's runtime lease. An interrupted relocate also gets the
+/// restart steps; every other lease error keeps its text.
+pub fn acquire_daemon_lease(
+    config_path: &Path,
+) -> anyhow::Result<crate::config::runtime_lease::RuntimeLease> {
+    crate::config::runtime_lease::acquire_for_daemon(config_path).map_err(|error| {
+        if error
+            .chain()
+            .any(|cause| cause.to_string().starts_with("RelocateInProgress:"))
+        {
+            boot_refusal(
+                error,
+                "the interrupted `config relocate` run is rolled back or finished",
+                "As root, run the `config relocate --dry-run` command named below, then the command it prints.",
+            )
+        } else {
+            error
+        }
+    })
 }
 
 /// Recover an interrupted policy transaction before the daemon loads config.
@@ -2788,6 +2850,14 @@ fn boot_recovery_error(error: anyhow::Error, fence: Option<&Path>) -> anyhow::Er
         crate::config::migration_journal::POLICY_RECOVERY_SECTION
     ));
     error.context(text)
+}
+
+/// Say what keeps the daemon down, the fix, and how to start it again once
+/// systemd has stopped restarting it; the cause stays in the chain.
+fn boot_refusal(error: anyhow::Error, until: &str, fix: &str) -> anyhow::Error {
+    error.context(format!(
+        "the daemon does not start until {until}, so this node serves no DNS. {fix} Then run `systemctl reset-failed purge-warden` and `systemctl start purge-warden`."
+    ))
 }
 
 /// Enumerate every file the loader considered when parsing the current config:
@@ -3044,6 +3114,25 @@ async fn install_runtime_reload(
         // cache and evict a completed fill if this swap superseded it. That
         // check stays on the miss path; ordinary cache hits pay nothing.
         context.cache.clear().await;
+    }
+
+    // `[local_dns]` builds no socket or thread at boot, so the whole section
+    // applies here: the global table with its TTL and NODATA flag, and the
+    // two cells that device network-name answers read. The profile-scope
+    // records follow in `publish_active_policy`. If one edit moves a name
+    // from the global table to a profile, a query in the gap between the two
+    // swaps finds it in neither and goes upstream. The gap is microseconds;
+    // closing it would need one combined swap of both tables.
+    if let Some(context) = runtime_reload {
+        context.local_records.swap(&config.local_dns);
+        context.local_dynamic_ttl.store(
+            config.local_dns.dynamic_ttl_secs,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        context.local_nodata_network_name.store(
+            config.local_dns.nodata_for_missing_types,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     if let Some(engine) = stats {

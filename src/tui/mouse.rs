@@ -106,6 +106,10 @@ impl MouseState {
         self.sort_focus = None;
     }
 
+    pub fn sort_focus_leaf(&self) -> Option<Leaf> {
+        self.sort_focus.map(|(leaf, _)| leaf)
+    }
+
     pub fn row_click(
         &mut self,
         leaf: Leaf,

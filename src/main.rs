@@ -2,6 +2,7 @@
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::Parser;
 
@@ -92,10 +93,42 @@ fn exit_quietly_on_closed_stdout() {
     }));
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let cli = cli::Cli::parse();
+// A lookup stuck in `getaddrinfo` must not hold the exit.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// How long the exit waits for the blocking pool, `None` for no limit. The
+/// dashboard waits: a quit during a restore or a backup lets the job finish.
+fn shutdown_grace(command: Option<&cli::Commands>) -> Option<Duration> {
+    match command {
+        None | Some(cli::Commands::Dashboard) => None,
+        Some(_) => Some(SHUTDOWN_GRACE),
+    }
+}
+
+/// Run `future` on a multi-thread runtime, then shut the runtime down within
+/// `grace`, or after every blocking task has ended when `grace` is `None`.
+fn run_runtime<F: std::future::Future>(
+    future: F,
+    grace: Option<Duration>,
+) -> std::io::Result<F::Output> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let output = runtime.block_on(future);
+    match grace {
+        Some(grace) => runtime.shutdown_timeout(grace),
+        None => drop(runtime),
+    }
+    Ok(output)
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = cli::Cli::parse();
+    let grace = shutdown_grace(cli.command.as_ref());
+    run_runtime(async_main(cli), grace)?
+}
+
+async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
     // `init` distinguishes an explicit path from its /etc default so an
     // unflagged fresh init can refuse to shadow an existing legacy master.
     // Capture the flag before discovery consumes it.
@@ -188,10 +221,11 @@ async fn main() -> anyhow::Result<()> {
             // for its lists. A SIGHUP from here on stays pending and is
             // applied as a reload once the daemon serves.
             let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-            let runtime_lease = config::runtime_lease::acquire_for_daemon(&config_path)?;
-            // Safe mode bypasses every on-disk config file and runs a
-            // hardcoded minimum-risk configuration — see
-            // `cli::commands::start::safe_mode_config` for the exact shape.
+            let runtime_lease = cli::commands::start::acquire_daemon_lease(&config_path)?;
+            // Safe mode replaces the on-disk policy with a hardcoded
+            // recovery config that REFUSEs every query; see
+            // `cli::commands::start::safe_mode_config` for what it still
+            // reads and writes.
             let (config, custom_lists) = if safe_mode {
                 print_safe_mode_banner();
                 (
@@ -217,11 +251,7 @@ async fn main() -> anyhow::Result<()> {
                         // failure here therefore means a hand-edited or
                         // externally-corrupted config — point the operator at
                         // the recovery tooling regardless.
-                        eprintln!(
-                            "\nrun `warden config lint` to see the actionable fixes, then \
-                             restart. To bring the daemon up on a known-good fallback while \
-                             you fix the file, run `warden start --safe-mode`."
-                        );
+                        eprintln!("{CONFIG_LOAD_FAILED_HINT}");
                         anyhow::bail!("invalid schema-5 config at {}", config_path.display());
                     }
                 };
@@ -1545,13 +1575,22 @@ fn refuse_retired_tags_verb() -> anyhow::Result<()> {
 fn print_safe_mode_banner() {
     eprintln!("╔══════════════════════════════════════════════════════════════════╗");
     eprintln!("║                                                                  ║");
-    eprintln!("║   SAFE MODE — all filtering DISABLED. Listening 127.0.0.1:5335.  ║");
+    eprintln!("║   SAFE MODE: no DNS service. Every query is REFUSED.             ║");
+    eprintln!("║   Listening on 127.0.0.1:5335 for CLI and IPC recovery only.     ║");
     eprintln!("║                                                                  ║");
-    eprintln!("║   Fix the on-disk config and restart without --safe-mode to      ║");
+    eprintln!("║   Fix the on-disk config, then restart without --safe-mode to    ║");
     eprintln!("║   resume normal operation.                                       ║");
     eprintln!("║                                                                  ║");
     eprintln!("╚══════════════════════════════════════════════════════════════════╝");
 }
+
+/// Next steps after the daemon's own config load fails. The steps match
+/// the node bootstrap refusal (`boot_refusal` in `cli::commands::start`),
+/// which a cluster build prints for the same failure before this load.
+const CONFIG_LOAD_FAILED_HINT: &str = "\nrun `warden config lint` to see the actionable fixes. \
+Fix the file, then run `systemctl reset-failed purge-warden` and start the service again. \
+`warden start --safe-mode` does not bring DNS back: it answers every query with REFUSED and \
+only gives you CLI and IPC control while you fix the file.";
 
 /// Refusal shown when `warden start --lists` is used.
 ///
@@ -1935,6 +1974,72 @@ mod tests {
                 action: cli::ListsAction::Refresh,
             }),
             "refresh resolves its configured socket inside run_update"
+        );
+    }
+
+    /// A blocking task nothing can cancel, such as a lookup stuck in
+    /// `getaddrinfo`, must not hold the exit past the grace.
+    #[test]
+    fn bounded_runtime_leaves_a_stuck_blocking_task_behind() {
+        let started = std::time::Instant::now();
+        run_runtime(
+            async {
+                let (running_tx, running_rx) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = running_tx.send(());
+                    std::thread::sleep(Duration::from_secs(60));
+                });
+                // A task still queued at shutdown is dropped, not waited for.
+                running_rx.await.expect("the blocking task starts");
+            },
+            Some(Duration::from_millis(200)),
+        )
+        .expect("the runtime builds");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the exit waited {:?} for a stuck blocking task",
+            started.elapsed()
+        );
+    }
+
+    /// Bare `warden` is the dashboard. It keeps the unbounded wait so a quit
+    /// during a restore or a backup still finishes the job; the daemon and
+    /// every CLI command, including the offline catalog fetch, are bounded.
+    #[test]
+    fn shutdown_grace_skips_only_the_dashboard() {
+        let grace = |argv: &[&str]| {
+            let cli = cli::Cli::try_parse_from(argv).expect("argv parses");
+            shutdown_grace(cli.command.as_ref())
+        };
+        for argv in [&["warden"][..], &["warden", "dashboard"]] {
+            assert_eq!(grace(argv), None, "{argv:?} must wait for its jobs");
+        }
+        for argv in [
+            &["warden", "start"][..],
+            &["warden", "status"],
+            &["warden", "lists", "catalog"],
+            &["warden", "lists", "refresh"],
+        ] {
+            assert_eq!(
+                grace(argv),
+                Some(SHUTDOWN_GRACE),
+                "{argv:?} must exit within the grace"
+            );
+        }
+    }
+
+    /// The whole text is pinned, so an operator doc that quotes this hint
+    /// word for word cannot drift from it. It names the node bootstrap
+    /// refusal's steps in the same order, and offers safe mode only as a
+    /// way back to control, never to DNS.
+    #[test]
+    fn config_load_hint_names_lint_then_restart_and_no_dns_from_safe_mode() {
+        assert_eq!(
+            CONFIG_LOAD_FAILED_HINT,
+            "\nrun `warden config lint` to see the actionable fixes. Fix the file, then run \
+             `systemctl reset-failed purge-warden` and start the service again. \
+             `warden start --safe-mode` does not bring DNS back: it answers every query with \
+             REFUSED and only gives you CLI and IPC control while you fix the file."
         );
     }
 

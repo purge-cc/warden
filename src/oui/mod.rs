@@ -5,7 +5,7 @@
 //! search on the prefix slot of each fixed-width record, reading
 //! directly from the mapping — no allocation in the daemon's RSS for
 //! the OUI data itself. Kernel page cache serves hot pages and evicts
-//! under memory pressure (Pi-friendly).
+//! under memory pressure (small-device friendly).
 //!
 //! Files are produced by the `oui-pack` build helper from the IEEE
 //! OUI registry CSV (`https://standards-oui.ieee.org/oui/oui.csv`).

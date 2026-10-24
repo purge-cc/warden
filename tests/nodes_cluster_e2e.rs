@@ -1658,3 +1658,81 @@ async fn standalone_reload_with_missing_body_applies_policy() {
     daemon.stop().await;
     upstream_task.abort();
 }
+
+async fn wait_ip(node: &Node, domain: &str, expected: Ipv4Addr) {
+    let until = Instant::now() + Duration::from_secs(35);
+    while dns(node, domain).await != Some(expected) {
+        assert!(
+            Instant::now() < until,
+            "DNS {domain} never answered {expected}: {}",
+            node.diagnostics("wait for DNS answer")
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+/// A global Local DNS change on the primary reaches a secondary with
+/// no restart on either node, and later policy still replicates. A
+/// secondary used to reject the `local_dns` artifact as restart-only and
+/// stay stuck until it restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primary_global_local_dns_change_reaches_secondary_without_restart() {
+    let (upstream, upstream_task) = upstream().await;
+    let primary = Node::new("primary", upstream);
+    let _origin = Origin::new(&primary);
+    let secondary = Node::new("secondary", upstream);
+    add_local_blocklist(&primary, "fixture");
+    let api = free_tcp();
+    let url = format!("https://{api}");
+    let creation = lifecycle::preview(
+        &primary.master,
+        LifecycleRequest::Create {
+            san: vec!["127.0.0.1".into()],
+            api_listen: Some(api),
+            migrate_legacy: false,
+        },
+    )
+    .await
+    .unwrap();
+    lifecycle::apply(&primary.master, &creation.id)
+        .await
+        .unwrap();
+    let mut primary_daemon = Daemon::spawn(&primary);
+    primary_daemon.ready(&primary).await;
+    wait_pair(&primary, "primary pair").await;
+    join(&primary, &secondary, &url).await;
+    let mut secondary_daemon = Daemon::spawn(&secondary);
+    secondary_daemon.ready(&secondary).await;
+    wait_pair(&secondary, "secondary pair").await;
+    let rejected_before = (rejected_reloads(&primary), rejected_reloads(&secondary));
+
+    let mut config: ConfigV5 =
+        toml::from_str(&std::fs::read_to_string(&primary.master).unwrap()).unwrap();
+    config.local_dns.records.push(
+        toml::from_str("domain = \"nas.example\"\ntype = \"A\"\nvalue = \"192.0.2.50\"\n").unwrap(),
+    );
+    write(
+        &primary.master,
+        toml::to_string_pretty(&config).unwrap().as_bytes(),
+    );
+    primary_daemon.hup();
+    for node in [&primary, &secondary] {
+        wait_ip(node, "nas.example", Ipv4Addr::new(192, 0, 2, 50)).await;
+    }
+
+    write(
+        &primary.root.path().join("packs/local.txt"),
+        b"||old-local.example.test^\n||policy-later.example.test^\n",
+    );
+    primary_daemon.hup();
+    wait_dns(&secondary, "policy-later.example.test", true).await;
+    assert_eq!(
+        (rejected_reloads(&primary), rejected_reloads(&secondary)),
+        rejected_before,
+        "{}",
+        secondary.diagnostics("audit")
+    );
+    secondary_daemon.stop().await;
+    primary_daemon.stop().await;
+    upstream_task.abort();
+}

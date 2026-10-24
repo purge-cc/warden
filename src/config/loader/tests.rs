@@ -3010,7 +3010,7 @@ fn a_pack_only_overlay_replaces_the_candidate_store_without_touching_disk() {
 }
 
 #[test]
-fn loader_rejects_a_non_flat_or_hardlinked_pack_tree() {
+fn loader_rejects_a_linked_or_hardlinked_pack_name() {
     fn rejected(populate: impl FnOnce(&Path)) {
         let dir = tempfile::tempdir().unwrap();
         let master = dir.path().join("config.toml");
@@ -3027,14 +3027,59 @@ fn loader_rejects_a_non_flat_or_hardlinked_pack_tree() {
             joined.contains("unsupported flat Custom List pack tree"),
             "{joined}"
         );
+        assert!(
+            joined.contains("editor and backup files such as"),
+            "the suggestion must name the files that are ignored: {joined}"
+        );
     }
 
-    rejected(|root| fs::create_dir(root.join("packs/sub")).unwrap());
+    rejected(|root| {
+        fs::write(root.join("target"), b"body").unwrap();
+        std::os::unix::fs::symlink("../target", root.join("packs/x.txt")).unwrap();
+    });
     rejected(|root| {
         let source = root.join("source");
         fs::write(&source, b"body").unwrap();
         fs::hard_link(source, root.join("packs/orphan.txt")).unwrap();
     });
+}
+
+#[test]
+fn loader_admits_editor_files_in_packs_with_one_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("config.toml");
+    fs::create_dir(dir.path().join("packs")).unwrap();
+    fs::write(dir.path().join("packs/x.txt"), "||ads.example.test^\n").unwrap();
+    fs::write(dir.path().join("packs/.x.txt.swp"), b"vim swap").unwrap();
+
+    fs::write(
+        &master,
+        "schema_version = 5\n\
+         [server]\ndefault_profile = \"main\"\n\
+         [upstream]\nservers = [\"192.0.2.1:53\"]\n\
+         [profiles.main]\ncustom_lists = [\"x\"]\n\
+         [[custom_lists]]\nid = \"x\"\n",
+    )
+    .unwrap();
+    let (loaded, schema5) = load_config_v5_collect(&master, now());
+    loaded.expect("an editor file in packs/ must not block a schema-5 load");
+
+    fs::write(
+        &master,
+        "schema_version = 4\n\n[upstream]\nservers = [\"192.0.2.1:53\"]\n\n\
+         [[custom_lists]]\nid = \"x\"\n",
+    )
+    .unwrap();
+    let (loaded, schema4) = load_config_collect(&master, now());
+    loaded.expect("an editor file in packs/ must not block a schema-4 load");
+
+    for warnings in [schema5, schema4] {
+        let named = warnings
+            .iter()
+            .filter(|warning| warning.contains("packs/.x.txt.swp"))
+            .count();
+        assert_eq!(named, 1, "{warnings:?}");
+    }
 }
 
 #[test]
@@ -3195,10 +3240,20 @@ fn runtime_schema5_loader_names_the_upgrade_path_for_a_schema4_tree() {
         .as_deref()
         .unwrap_or_default();
     assert!(
+        suggestion.contains("on an installed host, `install.sh --upgrade` migrates"),
+        "{suggestion}"
+    );
+    assert!(
         suggestion.contains("warden migrate v4-to-v5 --check"),
         "{suggestion}"
     );
     assert!(suggestion.contains("install.sh --upgrade"), "{suggestion}");
+    assert!(
+        suggestion.contains("\"Schema-4 config kept by uninstall.sh\" in docs/UPGRADE_RECOVERY.md"),
+        "{suggestion}"
+    );
+    assert!(include_str!("../../../docs/UPGRADE_RECOVERY.md")
+        .contains("\n## Schema-4 config kept by uninstall.sh\n"));
 }
 
 #[test]

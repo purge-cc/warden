@@ -8,10 +8,8 @@
 //! would leave `gate.0.store(false, …)` compiling inside
 //! `refresh_with_mode`, which is exactly the mutation the type exists to
 //! forbid. Declared here, no other module can reach the atomic at all.
-//! That placement is enforced at build time by
-//! `scripts/check_readiness_gate_placement.sh` (wired into `make test`
-//! and `make test-fast`) — not by the doctests below, which cannot see a
-//! module boundary; see their corrected doc comment for why.
+//! That placement is enforced by a source lint, not by the doctests below,
+//! which cannot see a module boundary; see their corrected doc comment for why.
 //!
 //! See `_docs/features/boot_list_persistence.md` §2.4 for why the gate is
 //! one-way, why it is seeded in `start.rs` rather than in the manager, and
@@ -79,10 +77,8 @@ use std::sync::Arc;
 /// cannot reach the field too; a doctest has no way to observe that,
 /// since every in-crate module looks identical from outside the crate.
 /// That property comes from *where this type lives* (see the module doc
-/// above) and is pinned at build time instead by
-/// `scripts/check_readiness_gate_placement.sh` (run by `make test` and
-/// `make test-fast`), which fails if a `ReadinessGate` declaration
-/// exists anywhere but this file. Move the declaration into `manager.rs`
+/// above) and is pinned instead by a source lint, which fails if a
+/// `ReadinessGate` declaration exists anywhere but this file. Move the declaration into `manager.rs`
 /// behind a path-preserving `pub use` and this doctest keeps passing
 /// while `gate.0.store(false, …)` compiles again inside
 /// `refresh_with_mode`.

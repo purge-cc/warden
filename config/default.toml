@@ -101,7 +101,7 @@ schema_version = 5
 # update_interval_secs = 43200
 
 # Maximum size (bytes) for a single blocklist download. Aborts mid-stream.
-# Default: 512 MiB. Lower on constrained hardware (Pi: 50-100 MB).
+# Default: 512 MiB. Lower on constrained hardware (e.g. 50-100 MB).
 # max_body_bytes = 536870912
 
 # Maximum entries per list. A list over this cap is refused for the cycle and keeps
@@ -199,7 +199,10 @@ schema_version = 5
 # How often to recompute top-N from frequency maps (seconds).
 # top_n_interval_secs = 10
 
-# Maximum number of devices to track.
+# Maximum number of devices to track (0 turns per-device tracking off).
+# Past the cap, each new device evicts the least recently seen of 8
+# sampled devices, whose counters restart; DNS answers are not affected.
+# Raise it above the number of active devices: about 1 KiB per device.
 # max_devices = 1024
 
 # Enable query logging to file.
@@ -214,7 +217,13 @@ schema_version = 5
 # log_mode = "all"
 # Example: log_mode = { sampled = { allowed_rate = 0.1 } }
 
-# Per-day query log overflow size (MB); normal rotation is daily.
+# Per-day query log overflow size (MiB); normal rotation is daily at UTC
+# midnight. A day holds the daily file plus query_log_max_files overflow
+# files: at the defaults about 800 MiB, about 4.9 million queries (about
+# 57 queries/s on average). Past that, the oldest file of the day is
+# removed without a log line. For more, raise this size or the file
+# count, or set log_mode to "blocked_only" or sampled. With
+# retention_days = 7 the log can use up to about 6.25 GiB of disk.
 # query_log_max_size_mb = 100
 
 # Max number of per-day overflow files; retention_days controls history.
@@ -245,10 +254,12 @@ schema_version = 5
 # enabled = true
 
 # Response Rate Limiting — prevents DNS amplification attacks.
-# Tracks response rate per destination /24 subnet.
+# Each destination network (the querying client's /24 for IPv4, /48 for
+# IPv6) gets responses_per_second x window_secs responses per window,
+# 1500 by default. A source inside server.allow_from gets its own budget.
 # [security.rrl]
 # enabled = true
-# responses_per_second = 5
+# responses_per_second = 100
 # window_secs = 15
 # slip_rate = 2              # 1-in-N throttled responses get TC flag
 

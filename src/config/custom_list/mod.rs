@@ -133,31 +133,107 @@ impl std::fmt::Display for UnsupportedPackTree {
         }
         write!(
             f,
-            "; packs/ accepts only single-link regular <id>.txt files"
+            "; every packs/<id>.txt must be a single-link regular file"
         )
     }
 }
 
 impl std::error::Error for UnsupportedPackTree {}
 
+/// Lead of the warning that names ignored `packs/` entries.
+pub(crate) const IGNORED_PACK_ENTRIES: &str =
+    "packs/ holds entries that are not packs and are ignored";
+
+/// `packs/` entries whose names are not pack names. Admission records them,
+/// whatever their type, and never reads, archives or promotes them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IgnoredPackEntries {
+    paths: Vec<PathBuf>,
+    omitted: usize,
+}
+
+impl IgnoredPackEntries {
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    pub fn omitted(&self) -> usize {
+        self.omitted
+    }
+
+    pub fn len(&self) -> usize {
+        self.paths.len() + self.omitted
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The paths as an operator sees them. The names are untrusted, so no
+    /// control or bidi character reaches a terminal or the journal.
+    pub fn display_paths(&self) -> impl Iterator<Item = String> + '_ {
+        self.paths
+            .iter()
+            .map(|path| crate::tui::text::terminal_safe(&path.display().to_string()).into_owned())
+    }
+
+    /// The one sentence the journal and `warden config lint` show.
+    pub fn warning(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut names = self.display_paths().collect::<Vec<_>>().join(", ");
+        if self.omitted != 0 {
+            names.push_str(&format!(" (and {} more)", self.omitted));
+        }
+        Some(format!(
+            "{IGNORED_PACK_ENTRIES}: {names}. Warden reads, backs up and restores only \
+             <id>.txt files directly in packs/"
+        ))
+    }
+}
+
+/// The flat `packs/` inventory admission accepted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlatPackInventory {
+    files: Vec<PathBuf>,
+    ignored: IgnoredPackEntries,
+}
+
+impl FlatPackInventory {
+    /// Every `packs/<id>.txt`, sorted.
+    pub fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    pub fn ignored(&self) -> &IgnoredPackEntries {
+        &self.ignored
+    }
+}
+
 /// Validate a trusted staging tree before it is offered to restore.
 ///
 /// The path may be absent. If present, `packs/` itself must be a real
-/// directory and every immediate member must be a single-link regular file
-/// named from a valid Custom List id. Nested trees and special files are not
-/// interpreted or recursively cleaned up.
-pub fn validate_flat_pack_tree(config_root: &Path) -> Result<Vec<PathBuf>, UnsupportedPackTree> {
+/// directory and every immediate member named from a valid Custom List id
+/// must be a single-link regular file. Members with any other name are
+/// recorded as ignored, whatever their type, and never entered. A write-stage
+/// name stays refused: it marks an interrupted write.
+pub fn validate_flat_pack_tree(
+    config_root: &Path,
+) -> Result<FlatPackInventory, UnsupportedPackTree> {
     validate_flat_pack_tree_with_cap(config_root, MAX_PACK_MEMBERS)
 }
 
 fn validate_flat_pack_tree_with_cap(
     config_root: &Path,
     max_members: usize,
-) -> Result<Vec<PathBuf>, UnsupportedPackTree> {
+) -> Result<FlatPackInventory, UnsupportedPackTree> {
     let dir = pack_dir(config_root);
     let metadata = match std::fs::symlink_metadata(&dir) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std_io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std_io::ErrorKind::NotFound => {
+            return Ok(FlatPackInventory::default())
+        }
         Err(_) => return Err(unsupported([PathBuf::from("packs")], 0)),
     };
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -166,6 +242,7 @@ fn validate_flat_pack_tree_with_cap(
 
     let entries = std::fs::read_dir(&dir).map_err(|_| unsupported([PathBuf::from("packs")], 0))?;
     let mut files = Vec::new();
+    let mut ignored = IgnoredPackEntries::default();
     let mut rejected = Vec::new();
     let mut omitted = 0;
     let mut limit_exceeded = false;
@@ -182,6 +259,10 @@ fn validate_flat_pack_tree_with_cap(
             }
         };
         let relative = PathBuf::from("packs").join(entry.file_name());
+        if is_ignored_pack_name(&entry.file_name()) {
+            push_unsupported(&mut ignored.paths, &mut ignored.omitted, relative);
+            continue;
+        }
         let accepted = entry.file_type().ok().is_some_and(|kind| kind.is_file())
             && entry
                 .metadata()
@@ -198,20 +279,27 @@ fn validate_flat_pack_tree_with_cap(
             push_unsupported(&mut rejected, &mut omitted, relative);
         }
     }
-    finish_pack_inventory(files, rejected, omitted, limit_exceeded, max_members)
+    finish_pack_inventory(
+        files,
+        ignored,
+        rejected,
+        omitted,
+        limit_exceeded,
+        max_members,
+    )
 }
 
 /// Descriptor-relative form used while a config tree guard is held.
 pub(crate) fn validate_flat_pack_tree_under_tree(
     tree: super::tree_io::TreeIo<'_>,
-) -> Result<Vec<PathBuf>, UnsupportedPackTree> {
+) -> Result<FlatPackInventory, UnsupportedPackTree> {
     validate_flat_pack_tree_under_tree_with_cap(tree, MAX_PACK_MEMBERS, None)
 }
 
 pub(crate) fn validate_flat_pack_tree_under_tree_with_overlay(
     tree: super::tree_io::TreeIo<'_>,
     overlay: Option<&PackOverlay>,
-) -> Result<Vec<PathBuf>, UnsupportedPackTree> {
+) -> Result<FlatPackInventory, UnsupportedPackTree> {
     validate_flat_pack_tree_under_tree_with_cap(
         tree,
         MAX_PACK_MEMBERS,
@@ -223,13 +311,15 @@ fn validate_flat_pack_tree_under_tree_with_cap(
     tree: super::tree_io::TreeIo<'_>,
     max_members: usize,
     ignored_stages: Option<&BTreeSet<PathBuf>>,
-) -> Result<Vec<PathBuf>, UnsupportedPackTree> {
+) -> Result<FlatPackInventory, UnsupportedPackTree> {
     let root = tree
         .backup_root_directory()
         .map_err(|_| unsupported([PathBuf::from("packs")], 0))?;
     let (_, metadata) = match tree.backup_inspect_optional_child(&root, OsStr::new("packs")) {
         Ok(Some(entry)) => entry,
-        Ok(None) if ignored_stages.is_none_or(BTreeSet::is_empty) => return Ok(Vec::new()),
+        Ok(None) if ignored_stages.is_none_or(BTreeSet::is_empty) => {
+            return Ok(FlatPackInventory::default())
+        }
         Ok(None) => {
             return Err(unsupported(
                 ignored_stages.into_iter().flatten().cloned(),
@@ -245,13 +335,16 @@ fn validate_flat_pack_tree_under_tree_with_cap(
         .backup_child_directory(&root, OsStr::new("packs"))
         .map_err(|_| unsupported([PathBuf::from("packs")], 0))?;
     let mut names = Vec::new();
+    let mut ignored = IgnoredPackEntries::default();
     let mut rejected = Vec::new();
     let mut omitted = 0;
     let mut valid_names = 0;
     let mut seen_stages = BTreeSet::new();
     super::tree_io::for_each_dir_name(&dir, |name| {
         let relative = PathBuf::from("packs").join(name);
-        if ignored_stages.is_some_and(|ignored| ignored.contains(&relative)) {
+        if is_ignored_pack_name(name) {
+            push_unsupported(&mut ignored.paths, &mut ignored.omitted, relative);
+        } else if ignored_stages.is_some_and(|stages| stages.contains(&relative)) {
             let accepted = tree
                 .backup_inspect_child(&dir, name)
                 .ok()
@@ -272,8 +365,8 @@ fn validate_flat_pack_tree_under_tree_with_cap(
         Ok(())
     })
     .map_err(|_| unsupported([PathBuf::from("packs")], 0))?;
-    if let Some(ignored) = ignored_stages {
-        for missing in ignored.difference(&seen_stages) {
+    if let Some(stages) = ignored_stages {
+        for missing in stages.difference(&seen_stages) {
             push_unsupported(&mut rejected, &mut omitted, missing.clone());
         }
     }
@@ -294,7 +387,24 @@ fn validate_flat_pack_tree_under_tree_with_cap(
             push_unsupported(&mut rejected, &mut omitted, relative);
         }
     }
-    finish_pack_inventory(files, rejected, omitted, limit_exceeded, max_members)
+    finish_pack_inventory(
+        files,
+        ignored,
+        rejected,
+        omitted,
+        limit_exceeded,
+        max_members,
+    )
+}
+
+/// A `packs/` entry name that is neither a pack name nor in the writer's
+/// stage namespace. Admission, revision capture, backup and the transaction
+/// pack scan skip such an entry, whatever its type, without entering it.
+pub(crate) fn is_ignored_pack_name(name: &OsStr) -> bool {
+    !valid_pack_name(name)
+        && !name
+            .as_bytes()
+            .starts_with(super::write_lock::WRITE_STAGE_PREFIX.as_bytes())
 }
 
 fn is_write_stage_name(name: &str) -> bool {
@@ -335,15 +445,17 @@ fn unsupported(paths: impl IntoIterator<Item = PathBuf>, omitted: usize) -> Unsu
 
 fn finish_pack_inventory(
     mut files: Vec<PathBuf>,
+    mut ignored: IgnoredPackEntries,
     mut rejected: Vec<PathBuf>,
     omitted: usize,
     limit_exceeded: bool,
     member_limit: usize,
-) -> Result<Vec<PathBuf>, UnsupportedPackTree> {
+) -> Result<FlatPackInventory, UnsupportedPackTree> {
     files.sort();
+    ignored.paths.sort();
     rejected.sort();
     if rejected.is_empty() && !limit_exceeded {
-        Ok(files)
+        Ok(FlatPackInventory { files, ignored })
     } else {
         Err(UnsupportedPackTree {
             paths: rejected,
@@ -792,7 +904,7 @@ mod tests {
         std::fs::write(dir.path().join("packs/zeta.txt"), b"").unwrap();
         std::fs::write(dir.path().join("packs/alpha.txt"), b"").unwrap();
         assert_eq!(
-            validate_flat_pack_tree(dir.path()).unwrap(),
+            validate_flat_pack_tree(dir.path()).unwrap().files(),
             [
                 PathBuf::from("packs/alpha.txt"),
                 PathBuf::from("packs/zeta.txt")
@@ -824,7 +936,7 @@ mod tests {
         }
 
         rejected(|root| {
-            std::fs::create_dir(root.join("packs/sub")).unwrap();
+            std::fs::create_dir(root.join("packs/sub.txt")).unwrap();
         });
         rejected(|root| {
             std::os::unix::fs::symlink("target.txt", root.join("packs/link.txt")).unwrap();
@@ -840,6 +952,79 @@ mod tests {
             // SAFETY: the test owns this temporary path and passes a valid mode.
             assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         });
+    }
+
+    #[test]
+    fn editor_and_backup_files_in_packs_are_ignored_and_reported() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("config.toml"), "schema_version = 4\n").unwrap();
+        let packs = root.path().join("packs");
+        std::fs::create_dir(&packs).unwrap();
+        for name in ["a.txt", ".a.txt.swp", "a.txt~", "#a.txt#", "a.txt.bak"] {
+            std::fs::write(packs.join(name), b"").unwrap();
+        }
+        let guard =
+            super::super::write_lock::acquire_for_read(&root.path().join("config.toml")).unwrap();
+
+        let expected = ["#a.txt#", ".a.txt.swp", "a.txt.bak", "a.txt~"]
+            .map(|name| PathBuf::from("packs").join(name));
+        for inventory in [
+            validate_flat_pack_tree(root.path()).unwrap(),
+            validate_flat_pack_tree_under_tree(guard.tree_io()).unwrap(),
+        ] {
+            assert_eq!(inventory.files(), [PathBuf::from("packs/a.txt")]);
+            assert_eq!(inventory.ignored().paths(), expected);
+            let warning = inventory.ignored().warning().unwrap();
+            assert!(
+                warning.starts_with(
+                    "packs/ holds entries that are not packs and are ignored: \
+                     packs/#a.txt#, packs/.a.txt.swp, packs/a.txt.bak, packs/a.txt~."
+                ),
+                "{warning}"
+            );
+        }
+    }
+
+    #[test]
+    fn entries_without_a_pack_name_are_ignored_without_recursion() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("config.toml"), "schema_version = 4\n").unwrap();
+        let packs = root.path().join("packs");
+        std::fs::create_dir_all(packs.join("sub")).unwrap();
+        // A nested link that a recursive scan would refuse.
+        std::os::unix::fs::symlink("/etc/passwd", packs.join("sub/inner.txt")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", packs.join("link")).unwrap();
+        let guard =
+            super::super::write_lock::acquire_for_read(&root.path().join("config.toml")).unwrap();
+
+        for inventory in [
+            validate_flat_pack_tree(root.path()).unwrap(),
+            validate_flat_pack_tree_under_tree(guard.tree_io()).unwrap(),
+        ] {
+            assert!(inventory.files().is_empty());
+            assert_eq!(
+                inventory.ignored().paths(),
+                [PathBuf::from("packs/link"), PathBuf::from("packs/sub")]
+            );
+        }
+        assert!(IgnoredPackEntries::default().warning().is_none());
+    }
+
+    #[test]
+    fn ignored_names_cannot_drive_a_terminal_or_split_a_journal_line() {
+        let ignored = IgnoredPackEntries {
+            paths: vec![PathBuf::from("packs/a\u{1b}[2J\nforged\u{202e}")],
+            omitted: 0,
+        };
+        let warning = ignored.warning().unwrap();
+        assert!(
+            warning.contains("packs/a\u{fffd}[2J\u{fffd}forged\u{fffd}."),
+            "{warning:?}"
+        );
+        assert_eq!(
+            ignored.display_paths().collect::<Vec<_>>(),
+            ["packs/a\u{fffd}[2J\u{fffd}forged\u{fffd}"]
+        );
     }
 
     #[test]
@@ -869,7 +1054,7 @@ mod tests {
         assert_eq!(
             validate_flat_pack_tree_under_tree_with_overlay(guard.tree_io(), Some(&overlay))
                 .unwrap(),
-            Vec::<PathBuf>::new()
+            FlatPackInventory::default()
         );
 
         let (root, guard) = guarded_root();
@@ -897,13 +1082,27 @@ mod tests {
 
     #[test]
     fn pack_tree_limit_is_exposed_separately_from_unsafe_paths() {
-        let limit = finish_pack_inventory(Vec::new(), Vec::new(), 0, true, 7).unwrap_err();
+        let limit = finish_pack_inventory(
+            Vec::new(),
+            IgnoredPackEntries::default(),
+            Vec::new(),
+            0,
+            true,
+            7,
+        )
+        .unwrap_err();
         assert_eq!(limit.member_limit_exceeded(), Some(7));
         assert!(limit.paths().is_empty());
 
-        let unsafe_path =
-            finish_pack_inventory(Vec::new(), vec![PathBuf::from("packs/nested")], 0, false, 7)
-                .unwrap_err();
+        let unsafe_path = finish_pack_inventory(
+            Vec::new(),
+            IgnoredPackEntries::default(),
+            vec![PathBuf::from("packs/nested")],
+            0,
+            false,
+            7,
+        )
+        .unwrap_err();
         assert_eq!(unsafe_path.member_limit_exceeded(), None);
     }
 }

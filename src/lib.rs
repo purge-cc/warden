@@ -22,7 +22,7 @@ pub mod config;
 pub mod dns;
 /// DNSSEC validation (RFC 4033-4035). Feature-gated (`dnssec`, default OFF) —
 /// the ring-backed crypto primitives add binary size, so the default and
-/// Raspberry Pi builds exclude it.
+/// aarch64 builds exclude it.
 #[cfg(feature = "dnssec")]
 pub mod dnssec;
 pub mod filter;

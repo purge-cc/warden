@@ -522,7 +522,7 @@ pub(crate) fn per_leaf_rows(leaf: Leaf) -> Vec<HelpRow> {
             },
             HelpRow {
                 key: "a / e / d",
-                desc: "Add / Edit / Delete (mapped rows)",
+                desc: "Add / Edit / Remove (mapped rows)",
             },
             HelpRow {
                 key: "G",
@@ -535,6 +535,14 @@ pub(crate) fn per_leaf_rows(leaf: Leaf) -> Vec<HelpRow> {
             HelpRow {
                 key: "R",
                 desc: "Clear the subnet filter",
+            },
+            HelpRow {
+                key: "Right",
+                desc: "Open the detail card",
+            },
+            HelpRow {
+                key: "PgUp/PgDn",
+                desc: "Scroll the focused detail card a page",
             },
         ],
         Leaf::Subnets => vec![
@@ -564,7 +572,7 @@ pub(crate) fn per_leaf_rows(leaf: Leaf) -> Vec<HelpRow> {
             },
             HelpRow {
                 key: "d / Delete",
-                desc: "Delete the focused subnet (tiered confirm)",
+                desc: "Remove the focused subnet (y/n confirm)",
             },
             HelpRow {
                 key: "Enter",
@@ -592,6 +600,14 @@ pub(crate) fn per_leaf_rows(leaf: Leaf) -> Vec<HelpRow> {
                 key: "i / Esc",
                 desc: "Open / close record details and audit history",
             },
+            HelpRow {
+                key: "Right",
+                desc: "Open the detail card",
+            },
+            HelpRow {
+                key: "PgUp/PgDn",
+                desc: "Scroll the focused detail card a page",
+            },
         ],
         Leaf::Profiles => vec![
             HelpRow {
@@ -608,11 +624,15 @@ pub(crate) fn per_leaf_rows(leaf: Leaf) -> Vec<HelpRow> {
             },
             HelpRow {
                 key: "d / Delete",
-                desc: "Delete the focused profile (refuses if still referenced)",
+                desc: "Remove the focused profile (refuses if still referenced)",
             },
             HelpRow {
                 key: "Right",
                 desc: "Open the profile detail panel",
+            },
+            HelpRow {
+                key: "PgUp/PgDn",
+                desc: "Scroll the focused detail card a page",
             },
             HelpRow {
                 key: "Esc",
@@ -798,6 +818,14 @@ pub(crate) fn per_leaf_rows(leaf: Leaf) -> Vec<HelpRow> {
             HelpRow {
                 key: "i / Esc",
                 desc: "Open / close full group details",
+            },
+            HelpRow {
+                key: "Right",
+                desc: "Open the detail card",
+            },
+            HelpRow {
+                key: "PgUp/PgDn",
+                desc: "Scroll the focused detail card a page",
             },
         ],
         // The document's keys moved to Leaf::File with the
@@ -1159,6 +1187,21 @@ mod tests {
         }
     }
 
+    /// Right is the only way to reach a detail card below the side-by-side
+    /// width, and PgUp/PgDn scroll it once focused: both are listed.
+    #[test]
+    fn detail_card_leaves_list_right_and_page_keys() {
+        for leaf in [Leaf::Devices, Leaf::LocalDns, Leaf::Profiles, Leaf::Groups] {
+            let rows = per_leaf_rows(leaf);
+            for key in ["Right", "PgUp/PgDn"] {
+                assert!(
+                    rows.iter().any(|row| row.key == key),
+                    "{leaf:?} help must list {key}"
+                );
+            }
+        }
+    }
+
     /// No key is wider than the column that draws it.
     ///
     /// A `Table` cell truncates in silence, and the key is rendered with a
@@ -1296,7 +1339,7 @@ mod tests {
     /// Subnets help_rows must advertise the interactive
     /// bindings, not just the scroll binding.
     #[test]
-    fn subnets_help_advertises_add_edit_delete_promote() {
+    fn subnets_help_advertises_add_edit_remove_promote() {
         let blob = flatten_rows(&per_leaf_rows(Leaf::Subnets));
         let lower = blob.to_lowercase();
         assert!(
@@ -1308,8 +1351,8 @@ mod tests {
             "Subnets help must mention edit; got:\n{blob}"
         );
         assert!(
-            lower.contains("delete"),
-            "Subnets help must mention delete; got:\n{blob}"
+            lower.contains("remove"),
+            "Subnets help must mention remove; got:\n{blob}"
         );
         assert!(
             blob.contains("Enter"),

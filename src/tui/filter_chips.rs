@@ -365,6 +365,20 @@ pub(super) fn render_card(f: &mut Frame, area: Rect, app: &App) -> Rect {
         subtitle,
         CardRole::Summary,
     );
+    // The card uppercases its title, so the lowercase key that focuses the
+    // chips is painted after it, in the title style.
+    let key_x = filter_area.x + 3 + super::text::width(title) as u16;
+    if filter_area.height > 2 && key_x + 3 < filter_area.right() {
+        f.buffer_mut().set_string(
+            key_x,
+            filter_area.y + 1,
+            "[f]",
+            Style::default()
+                .bg(T.card_title_bg(CardRole::Summary))
+                .fg(T.text_inverse)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
     render_chips(f, area, app);
     let y = filter_area.bottom().saturating_sub(1);
     Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y))
@@ -954,6 +968,35 @@ mod tests {
         activate(&mut app, 2);
         assert_eq!(app.lists.kind_filter, ListsKindFilter::All);
         assert!(app.lists.filter_text.is_none());
+    }
+
+    #[test]
+    fn filter_card_title_names_its_lowercase_f_key() {
+        use ratatui::{backend::TestBackend, Terminal};
+        for leaf in [Leaf::QueryLog, Leaf::Devices, Leaf::Lists, Leaf::Logs] {
+            let mut app = App::new();
+            app.active_leaf = leaf;
+            let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+            terminal
+                .draw(|f| {
+                    render_card(f, f.area(), &app);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let row: String = (0..80).map(|x| buf[(x, 1)].symbol()).collect();
+            let (title, _) = card_copy(leaf).unwrap();
+            let want = format!("  {} [f] ", title.to_uppercase());
+            assert!(row.starts_with(&want), "{leaf:?} title row: {row:?}");
+            let x = want.len() as u16 - 4;
+            assert_eq!(buf[(x, 1)].bg, T.card_title_bg(CardRole::Summary));
+            assert_eq!(buf[(x, 1)].fg, T.text_inverse);
+        }
+        assert!(
+            crate::tui::help::per_leaf_rows(Leaf::QueryLog)
+                .iter()
+                .any(|row| row.key == "f"),
+            "? still lists f on the Query Log"
+        );
     }
 
     #[test]

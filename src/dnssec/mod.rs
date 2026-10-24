@@ -1,7 +1,7 @@
 //! DNSSEC validation (RFC 4033-4035) — **opt-in, OFF by default**.
 //!
 //! Gated behind the `dnssec` cargo feature (default OFF) so the standard and
-//! Raspberry Pi binaries stay byte-for-byte unchanged: DNSSEC pulls in
+//! aarch64 binaries stay byte-for-byte unchanged: DNSSEC pulls in
 //! hickory-proto's ring-backed crypto primitives, which add binary size. This
 //! mirrors the §4.9 DoQ feature gate. `ring` is already the rustls crypto
 //! provider, so enabling `dnssec` adds no new crypto backend to the tree.

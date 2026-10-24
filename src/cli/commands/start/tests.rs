@@ -65,6 +65,7 @@ fn restart_only_fingerprint_tracks_only_boot_built_runtime_sections() {
     config.security.rrl.responses_per_second += 1;
     config.security.rate_limit.burst += 1;
     config.security.tunneling.window_secs += 1;
+    config.local_dns.ttl_secs += 1;
     let hot_reloadable = RestartOnlyRuntimeFingerprint::from_config(&config).unwrap();
     assert_eq!(baseline, hot_reloadable);
 
@@ -74,7 +75,6 @@ fn restart_only_fingerprint_tracks_only_boot_built_runtime_sections() {
     config.tracking.top_n_limit += 1;
     config.socket.path.push("replacement");
     config.api.metrics_enabled = !config.api.metrics_enabled;
-    config.local_dns.ttl_secs += 1;
     config.ip_blocklists.enabled = !config.ip_blocklists.enabled;
     config.anti_bypass.enabled = !config.anti_bypass.enabled;
     config.security.rrl.enabled = !config.security.rrl.enabled;
@@ -90,13 +90,39 @@ fn restart_only_fingerprint_tracks_only_boot_built_runtime_sections() {
             "tracking runtime",
             "socket",
             "api runtime",
-            "local_dns",
             "ip_blocklists",
             "anti_bypass",
             "security enabled flags",
             "resource_budget",
             "cluster",
         ]
+    );
+}
+
+/// `[local_dns]` applies on reload, so no field of it may reject a
+/// reload. A global record added from the CLI used to freeze every later
+/// reload until a restart.
+#[test]
+fn local_dns_change_is_not_restart_only() {
+    use crate::config::settings::{LocalDnsRecord, LocalDnsRecordType};
+
+    let mut config = ConfigV1::test_scaffold();
+    let baseline = RestartOnlyRuntimeFingerprint::from_config(&config).unwrap();
+    config.local_dns.records.push(LocalDnsRecord {
+        domain: "nas.example".into(),
+        record_type: LocalDnsRecordType::A,
+        value: "192.0.2.50".into(),
+        match_subdomains: true,
+        ttl_secs: Some(60),
+    });
+    config.local_dns.ttl_secs += 1;
+    config.local_dns.dynamic_ttl_secs += 1;
+    config.local_dns.nodata_for_missing_types = !config.local_dns.nodata_for_missing_types;
+    let candidate = RestartOnlyRuntimeFingerprint::from_config(&config).unwrap();
+    assert!(
+        baseline.changed_sections(&candidate).is_empty(),
+        "{:?}",
+        baseline.changed_sections(&candidate)
     );
 }
 
@@ -271,6 +297,61 @@ fn boot_recovery_error_without_fence_does_not_name_it() {
     );
     assert!(
         !error.contains(crate::config::migration_journal::TXN_DIR_NAME),
+        "{error}"
+    );
+}
+
+#[test]
+fn daemon_lease_refusal_for_an_active_relocate_names_reset_failed() {
+    let root = tempfile::tempdir().unwrap();
+    let master = root.path().join("config.toml");
+    // A temp root is its own state directory.
+    std::fs::write(
+        root.path().join(crate::config::relocate_receipt::ACTIVE),
+        b"",
+    )
+    .unwrap();
+
+    let error = format!("{:#}", acquire_daemon_lease(&master).err().unwrap());
+    assert!(error.contains("RelocateInProgress"), "{error}");
+    assert!(error.contains("config relocate --dry-run"), "{error}");
+    assert!(
+        error.contains("`systemctl reset-failed purge-warden`"),
+        "{error}"
+    );
+
+    let state = std::fs::File::open(root.path()).unwrap();
+    let _held = crate::config::runtime_lease::hold_for_relocate(&state, false)
+        .unwrap()
+        .unwrap();
+    let error = format!("{:#}", acquire_daemon_lease(&master).err().unwrap());
+    assert!(error.contains("NodeNotOffline"), "{error}");
+    assert!(!error.contains("reset-failed"), "{error}");
+}
+
+/// The raw lease call in the daemon start would drop the restart steps above
+/// without failing any other test.
+#[test]
+fn daemon_start_takes_the_lease_through_the_relocate_wrapper() {
+    let main_src = include_str!("../../../main.rs");
+    assert!(main_src.contains("cli::commands::start::acquire_daemon_lease(&config_path)"));
+    assert!(!main_src.contains("runtime_lease::acquire_for_daemon("));
+}
+
+#[test]
+fn boot_secrets_refusal_names_chmod_and_reset_failed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("secrets.toml");
+    std::fs::write(&path, b"token = \"x\"\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let error = format!("{:#}", load_boot_secrets(&path).unwrap_err());
+    assert!(error.contains("secrets file rejected"), "{error}");
+    assert!(error.contains("chmod 0600"), "{error}");
+    assert!(
+        error.contains("`systemctl reset-failed purge-warden`"),
         "{error}"
     );
 }
@@ -2917,13 +2998,133 @@ async fn schema4_node_bootstrap_refusal_reads_as_plain_text() {
         "schema_version = 4\n[server]\ndefault_profile = \"default\"\n[profiles.default]\ndisplay_name = \"Default\"\n[upstream]\nservers = [\"192.0.2.1:53\"]\n",
     )
     .unwrap();
-    let message = prepare_nodes_before_load(&path)
-        .await
-        .unwrap_err()
-        .to_string();
+    let message = format!("{:#}", prepare_nodes_before_load(&path).await.unwrap_err());
     assert!(message.contains("this candidate requires 5"), "{message}");
     assert!(message.contains("suggestion: "), "{message}");
     assert!(!message.contains("VersionMismatch"), "{message}");
+}
+
+/// A schema-5 master whose default profile mounts a pack with no file.
+#[cfg(feature = "cluster")]
+fn missing_pack_master(dir: &Path) -> PathBuf {
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        "schema_version = 5\n[server]\ndefault_profile = \"default\"\n\
+         [profiles.default]\ndisplay_name = \"Default\"\ncustom_lists = [\"minecraft\"]\n\
+         [upstream]\nservers = [\"192.0.2.1:53\"]\n\
+         [[custom_lists]]\nid = \"minecraft\"\n",
+    )
+    .unwrap();
+    path
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn boot_refusal_for_a_missing_mounted_pack_names_lint_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = missing_pack_master(dir.path());
+    let message = format!("{:#}", prepare_nodes_before_load(&path).await.unwrap_err());
+    assert!(message.contains("minecraft.txt"), "{message}");
+    assert!(
+        message.contains("the daemon does not start until the config loads"),
+        "{message}"
+    );
+    assert!(message.contains("`warden config lint`"), "{message}");
+    assert!(
+        message.contains("`systemctl reset-failed purge-warden`"),
+        "{message}"
+    );
+    assert!(
+        message.contains("`systemctl start purge-warden`"),
+        "{message}"
+    );
+    assert!(!message.contains("--safe-mode"), "{message}");
+    assert!(!message.contains("config restore"), "{message}");
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn boot_refusal_names_restore_when_an_archive_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = missing_pack_master(dir.path());
+    let backups = dir.path().join("backups");
+    std::fs::create_dir(&backups).unwrap();
+    std::fs::write(backups.join("config-20261001T000000Z.tar.gz"), b"").unwrap();
+    let message = format!("{:#}", prepare_nodes_before_load(&path).await.unwrap_err());
+    assert!(
+        message.contains("`warden config restore --list`"),
+        "{message}"
+    );
+    assert!(
+        message.contains("`warden config restore ARCHIVE`"),
+        "{message}"
+    );
+    assert!(!message.contains("--latest"), "{message}");
+    assert!(
+        message.contains("`systemctl reset-failed purge-warden`"),
+        "{message}"
+    );
+}
+
+/// The archives sit in the `[backup] dir` of the master that does not
+/// load, not in the default `backups` next to it.
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn boot_refusal_names_restore_from_the_configured_backup_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = missing_pack_master(dir.path());
+    let configured = dir.path().join("configured");
+    std::fs::create_dir(&configured).unwrap();
+    std::fs::write(configured.join("config-20261001T000000Z.tar.gz"), b"").unwrap();
+    let mut master = std::fs::read_to_string(&path).unwrap();
+    master.push_str(&format!("[backup]\ndir = {configured:?}\n"));
+    std::fs::write(&path, master).unwrap();
+    let message = format!("{:#}", prepare_nodes_before_load(&path).await.unwrap_err());
+    assert!(message.contains("minecraft.txt"), "{message}");
+    assert!(
+        message.contains("`warden config restore --list`"),
+        "{message}"
+    );
+    assert!(!dir.path().join("backups").exists());
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn secondary_bootstrap_refusal_names_the_primary_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "schema_version = 5\n[server]\nlisten = \"127.0.0.1:15354\"\n\
+             [node]\nid = \"33333333-3333-4333-8333-333333333333\"\n\
+             [cluster]\nenabled = true\nrole = \"secondary\"\npeer = \"https://192.0.2.1\"\n\
+             membership_version = 1\ncluster_id = \"11111111-1111-4111-8111-111111111111\"\n\
+             primary_node_id = \"22222222-2222-4222-8222-222222222222\"\n\
+             primary_cert_fingerprint = \"{}\"\n",
+            "a".repeat(64)
+        ),
+    )
+    .unwrap();
+    let message = format!("{:#}", prepare_nodes_before_load(&path).await.unwrap_err());
+    assert!(message.contains("node credential absent"), "{message}");
+    assert!(
+        message.contains("a complete corpus from its primary https://192.0.2.1"),
+        "{message}"
+    );
+    assert!(message.contains("serves no DNS"), "{message}");
+    assert!(
+        message.contains("`systemctl reset-failed purge-warden`"),
+        "{message}"
+    );
+    assert!(
+        message.contains("\"Cluster secondaries\" in docs/UPGRADE_RECOVERY.md"),
+        "{message}"
+    );
+    assert!(
+        include_str!("../../../../docs/UPGRADE_RECOVERY.md").contains("\n## Cluster secondaries\n")
+    );
 }
 
 #[cfg(feature = "cluster")]

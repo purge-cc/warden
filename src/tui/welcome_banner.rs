@@ -143,8 +143,8 @@ pub enum BannerKind {
 pub const WELCOME_DESC: &str = "First launch — three things to set up";
 
 /// Evergreen first-run welcome copy: the three things standing between a
-/// fresh install and a filtered network, each naming the leaf and key that
-/// satisfies it.
+/// fresh install and a filtered network, each naming the screen, key or
+/// command that satisfies it.
 ///
 /// **Why this is not per-profile local DNS records.** That is a feature
 /// with no bearing on minute one. Two of the three things below are load
@@ -156,9 +156,9 @@ pub const WELCOME_DESC: &str = "First launch — three things to set up";
 ///
 /// **Every `g <letter>` is derived from [`Leaf::mnemonic`], never typed.**
 /// A hint typed by hand is a hint that survives the binding it describes —
-/// which is exactly how `[5]` outlived the `5` key. The leaf-local keys
-/// (`a` on Lists, `e` on File) have no such table and are pinned by
-/// test instead; see `welcome_copy_advertises_only_live_leaf_local_keys`.
+/// which is exactly how `[5]` outlived the `5` key. The leaf-local key
+/// (`a` on Lists) has no such table and is pinned by test instead; see
+/// `welcome_copy_advertises_only_live_leaf_local_keys`.
 ///
 /// **State-independent by construction.** This runs before the config is
 /// loaded — `run_app` builds the banner from `startup_warning` alone, and
@@ -176,21 +176,19 @@ pub fn welcome_copy() -> String {
          1  Upstreams — where warden forwards what it does not block. It \
          ships with none and names no provider for you: without one, \
          nothing resolves. {dash} (g {d}) shows what is set, on the \
-         \"Upstream\" row. {file} (g {f}), then  e  opens the config in \
-         $EDITOR to change it.\n\
+         \"Upstream\" row. To change it from a shell, \
+         run warden config edit, then warden reload.\n\
          \n\
          2  Lists — until one is subscribed warden resolves normally and \
          blocks nothing. {lists} (g {i}), then  a  to choose the purge.cc \
          catalog or add one by URL.\n\
          \n\
          3  Point your clients here — warden sees no query until your \
-         router's DHCP, or each machine, names this box as its DNS server. \
-         {dash} (g {d}) shows the \"Listen\" address; {qlog} (g {q}) fills \
-         as queries arrive.",
+         router's DHCP, or each machine, names this box as its DNS server: \
+         use this machine's address on your network, port 53 by default. \
+         {qlog} (g {q}) fills as queries arrive.",
         dash = Leaf::Dashboard.label(),
         d = Leaf::Dashboard.mnemonic(),
-        file = Leaf::File.label(),
-        f = Leaf::File.mnemonic(),
         lists = Leaf::Lists.label(),
         i = Leaf::Lists.mnemonic(),
         qlog = Leaf::QueryLog.label(),
@@ -535,7 +533,7 @@ mod tests {
     #[test]
     fn welcome_copy_uses_the_live_leaf_mnemonics() {
         let copy = welcome_copy();
-        for leaf in [Leaf::Dashboard, Leaf::File, Leaf::Lists, Leaf::QueryLog] {
+        for leaf in [Leaf::Dashboard, Leaf::Lists, Leaf::QueryLog] {
             let hint = format!("(g {})", leaf.mnemonic());
             assert!(
                 copy.contains(&hint),
@@ -552,6 +550,29 @@ mod tests {
         for dead in ["local DNS records", "[5]", "What's new in 0.4.7"] {
             assert!(!copy.contains(dead), "retired copy resurfaced: {dead:?}");
         }
+    }
+
+    /// Every `(g X)` jump the copy names must reach a leaf that navigation
+    /// shows; a hidden leaf makes the hint a key that does nothing.
+    #[test]
+    fn welcome_copy_names_only_visible_leaves() {
+        let copy = welcome_copy();
+        let app = crate::tui::app::App::new();
+        let mut hits = 0;
+        for (i, _) in copy.match_indices("(g ") {
+            let ch = copy[i + 3..].chars().next().unwrap();
+            let leaf = Leaf::from_mnemonic(ch)
+                .unwrap_or_else(|| panic!("copy names (g {ch}), which is no leaf:\n{copy}"));
+            assert!(
+                crate::tui::leaf_visible(leaf, &app),
+                "copy names (g {ch}) for {leaf:?}, which navigation hides:\n{copy}"
+            );
+            hits += 1;
+        }
+        assert!(
+            hits >= 3,
+            "expected at least 3 leaf jumps, found {hits}:\n{copy}"
+        );
     }
 
     /// Every leaf-local key the copy advertises must still be a binding of
@@ -571,22 +592,21 @@ mod tests {
     #[test]
     fn welcome_copy_advertises_only_live_leaf_local_keys() {
         let copy = welcome_copy();
-        for (leaf, key) in [(Leaf::Lists, "a"), (Leaf::File, "e")] {
-            assert!(
-                crate::tui::help::per_leaf_rows(leaf)
-                    .iter()
-                    .any(|r| r.key == key),
-                "copy advertises {key:?} on {leaf:?}, which is not one of its bindings"
-            );
-            // Two spaces each side: that is the copy's deliberate key
-            // highlight, and it occurs nowhere else. A single-space ` a `
-            // would also match the indefinite article — a needle that
-            // cannot tell a hit from a coincidence.
-            assert!(
-                copy.contains(&format!("  {key}  ")),
-                "the pin lists {key:?} but the copy no longer advertises it:\n{copy}"
-            );
-        }
+        let (leaf, key) = (Leaf::Lists, "a");
+        assert!(
+            crate::tui::help::per_leaf_rows(leaf)
+                .iter()
+                .any(|r| r.key == key),
+            "copy advertises {key:?} on {leaf:?}, which is not one of its bindings"
+        );
+        // Two spaces each side: that is the copy's deliberate key
+        // highlight, and it occurs nowhere else. A single-space ` a `
+        // would also match the indefinite article — a needle that
+        // cannot tell a hit from a coincidence.
+        assert!(
+            copy.contains(&format!("  {key}  ")),
+            "the pin lists {key:?} but the copy no longer advertises it:\n{copy}"
+        );
     }
 
     /// The body has to FIT, and the failure it guards is silent.

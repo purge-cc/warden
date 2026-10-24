@@ -161,7 +161,7 @@ impl EdnsClientSubnet {
 /// (`{v4: [u8; 4]} | {v6: [u8; 16]}` + 1 discriminant) and `u8` adds
 /// one more byte → ~24 bytes including padding and the outer `Option`
 /// tag. At 100k cache entries this is ~2.4 MB of extra footprint
-/// — well within the Pi-Zero-2 budget (the existing cache already
+/// — well within a small-device budget (the existing cache already
 /// dominates this in `Arc<[Record]>` payloads).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EcsPrefix {

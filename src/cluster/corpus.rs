@@ -300,7 +300,12 @@ impl CorpusStore {
         };
         {
             let _guard = store.write_lock()?;
-            store.collect_retired_caches()?;
+            if let Err(error) = store.collect_retired_caches() {
+                tracing::warn!(
+                    error = %format_args!("{error:#}"),
+                    "cannot retire unused primary parser caches"
+                );
+            }
         }
         Ok(store)
     }
@@ -360,7 +365,18 @@ impl CorpusStore {
             "CorpusUnsafeCachePath"
         );
         let directory = self.root.join(name);
-        let metadata = std::fs::symlink_metadata(&directory)?;
+        let metadata = match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // The next publication records a new cache.
+                tracing::warn!(
+                    path = %directory.display(),
+                    "recorded primary parser cache is missing; ignoring the record"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
         ensure!(
             metadata.is_dir() && !metadata.file_type().is_symlink(),
             "CorpusUnsafeCacheDirectory"
@@ -440,44 +456,60 @@ impl CorpusStore {
         self.write_json(&receipt, &identity)
     }
 
+    /// Tries every receipt, so one bad entry does not keep the other caches;
+    /// returns the first error.
     fn collect_retired_caches(&self) -> anyhow::Result<()> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::MetadataExt;
         let selected = self.primary_cache_dir()?;
+        let mut first_error = None;
         for entry in std::fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(cache) = name.strip_prefix("cache-owner-") else {
-                continue;
-            };
-            ensure!(cache.starts_with("parser-"), "CorpusUnknownCacheOwner");
-            let expected: (u64, u64) = read_json(&entry.path())?;
-            let path = self.root.join(cache);
-            if selected.as_ref() == Some(&path) {
-                continue;
+            let retired = entry
+                .map_err(anyhow::Error::from)
+                .and_then(|entry| self.retire_cache(&entry, selected.as_deref()));
+            if let Err(error) = retired {
+                first_error.get_or_insert(error);
             }
-            let lease = match open_directory(&path) {
-                Ok(lease) => lease,
-                Err(error) if is_not_found(&error) => {
-                    std::fs::remove_file(entry.path())?;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let metadata = lease.metadata()?;
-            ensure!(metadata.ino() == expected.1, "CorpusCacheOwnershipChanged");
-            verify_directory(&path)?;
-            if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::WouldBlock {
-                    continue;
-                }
-                return Err(error.into());
-            }
-            std::fs::remove_dir_all(&path)?;
-            std::fs::remove_file(entry.path())?;
         }
         self.directory.sync_all()?;
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn retire_cache(
+        &self,
+        entry: &std::fs::DirEntry,
+        selected: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(cache) = name.strip_prefix("cache-owner-") else {
+            return Ok(());
+        };
+        ensure!(cache.starts_with("parser-"), "CorpusUnknownCacheOwner");
+        let expected: (u64, u64) = read_json(&entry.path())?;
+        let path = self.root.join(cache);
+        if selected == Some(path.as_path()) {
+            return Ok(());
+        }
+        let lease = match open_directory(&path) {
+            Ok(lease) => lease,
+            Err(error) if is_not_found(&error) => {
+                std::fs::remove_file(entry.path())?;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let metadata = lease.metadata()?;
+        ensure!(metadata.ino() == expected.1, "CorpusCacheOwnershipChanged");
+        verify_directory(&path)?;
+        if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        std::fs::remove_dir_all(&path)?;
+        std::fs::remove_file(entry.path())?;
         Ok(())
     }
 
@@ -490,7 +522,12 @@ impl CorpusStore {
             .tempdir_in(&self.root)?;
         let lease = self.lease_cache_directory(workspace.path())?;
         self.record_owned_cache(workspace.path())?;
-        self.collect_retired_caches()?;
+        if let Err(error) = self.collect_retired_caches() {
+            tracing::warn!(
+                error = %format_args!("{error:#}"),
+                "cannot retire unused primary parser caches"
+            );
+        }
         Ok((workspace, lease))
     }
 

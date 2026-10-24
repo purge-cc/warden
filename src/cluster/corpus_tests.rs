@@ -522,18 +522,93 @@ fn cache_ownership_receipts_bind_the_inode_not_the_device() {
     let retired = retired.keep();
     drop(lease);
     record(&retired, 0, 1);
-    let Err(error) = CorpusStore::open(&master) else {
-        panic!("a cache with another inode must refuse");
-    };
+    let error = store.collect_retired_caches().unwrap_err();
     assert!(
         error.to_string().contains("CorpusCacheOwnershipChanged"),
         "{error:#}"
     );
+    // The open only logs the refusal; the cache stays.
+    CorpusStore::open(&master).unwrap();
     assert!(retired.is_dir());
     record(&retired, 1, 0);
     CorpusStore::open(&master).unwrap();
     assert!(!retired.exists());
     assert!(primary.is_dir());
+}
+
+/// A cache the store created, then left unleased and unselected.
+fn unleased_cache(store: &CorpusStore) -> PathBuf {
+    let (cache, lease) = store.parser_workspace().unwrap();
+    drop(lease);
+    cache.keep()
+}
+
+/// Three unleased caches, with unknown cache owners created before and after
+/// them. A cleanup that stops at the first bad entry keeps a cache unless the
+/// directory lists every receipt before every stray: never in creation order
+/// or its reverse, 1 in 35 for a random order.
+fn caches_among_strays(store: &CorpusStore) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let stray = |name: &str| {
+        let path = store.root.join(format!("cache-owner-stray-{name}"));
+        std::fs::write(&path, b"").unwrap();
+        path
+    };
+    let first = stray("a");
+    // Held leases keep each cache from the cleanup of the next workspace.
+    let leased: Vec<_> = (0..3).map(|_| store.parser_workspace().unwrap()).collect();
+    let strays = vec![first, stray("b"), stray("c"), stray("d")];
+    let caches = leased
+        .into_iter()
+        .map(|(cache, _lease)| cache.keep())
+        .collect();
+    (caches, strays)
+}
+
+#[test]
+fn open_survives_an_unknown_cache_owner_and_retires_the_rest() {
+    let root = tempfile::tempdir().unwrap();
+    let master = root.path().join("config.toml");
+    let store = CorpusStore::open(&master).unwrap();
+    let (caches, strays) = caches_among_strays(&store);
+    CorpusStore::open(&master).unwrap();
+    assert!(strays.iter().all(|stray| stray.is_file()));
+    assert!(caches.iter().all(|cache| !cache.exists()), "{caches:?}");
+}
+
+#[test]
+fn parser_workspace_survives_an_unknown_cache_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CorpusStore::open(&root.path().join("config.toml")).unwrap();
+    let (caches, _) = caches_among_strays(&store);
+    let (workspace, _lease) = store.parser_workspace().unwrap();
+    assert!(workspace.path().is_dir());
+    assert!(caches.iter().all(|cache| !cache.exists()), "{caches:?}");
+}
+
+#[test]
+fn open_with_a_corrupt_primary_cache_record_retires_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let master = root.path().join("config.toml");
+    let store = CorpusStore::open(&master).unwrap();
+    let retired = unleased_cache(&store);
+    std::fs::write(store.root.join("primary-cache.json"), b"not json").unwrap();
+    CorpusStore::open(&master).unwrap();
+    assert!(retired.is_dir());
+}
+
+#[test]
+fn a_primary_cache_record_naming_a_missing_directory_counts_as_none() {
+    let root = tempfile::tempdir().unwrap();
+    let master = root.path().join("config.toml");
+    let store = CorpusStore::open(&master).unwrap();
+    let primary = unleased_cache(&store);
+    store.set_primary_cache_dir(&primary).unwrap();
+    std::fs::remove_dir_all(&primary).unwrap();
+    assert_eq!(store.primary_cache_dir().unwrap(), None);
+    CorpusStore::open(&master).unwrap();
+    let next = unleased_cache(&store);
+    store.set_primary_cache_dir(&next).unwrap();
+    assert_eq!(store.primary_cache_dir().unwrap(), Some(next));
 }
 
 #[tokio::test]

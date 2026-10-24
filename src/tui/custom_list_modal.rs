@@ -1139,8 +1139,16 @@ fn form_body(form: &Form, width: u16) -> (modal_form::ScrollBody, Option<(usize,
     );
 
     rows.spacer();
-    rows.line(modal_form::prose_row(
-        &ProseRow::plain(format!("Path          {}", form.pack_path_preview())),
+    // A tail fit keeps the file name, the part the id decides.
+    rows.line(modal_form::value_row(
+        "path",
+        &crate::tui::text::fit_tail(
+            &form.pack_path_preview(),
+            modal_form::value_budget(width, false),
+        ),
+        false,
+        ValueKind::Identity,
+        None,
         width,
     ));
 
@@ -1232,7 +1240,7 @@ pub fn remove_notice(rc: &RemoveConfirm) -> NoticeSpec {
         ],
         choices: Vec::new(),
         error: None,
-        hint: "the declaration and pack file, including all its rules, will be deleted".to_string(),
+        hint: "the declaration is removed; its pack file and rules will be deleted".to_string(),
         keys: "[Enter] confirm   [Esc] cancel".to_string(),
         actions: vec![
             Action::new("  [Esc] Cancel  ", false, ActionKind::Neutral, "")
@@ -1419,7 +1427,9 @@ mod tests {
         };
         let spec = remove_notice(&rc);
         assert!(
-            spec.hint.contains("pack file") && spec.hint.contains("will be deleted"),
+            spec.hint.contains("is removed")
+                && spec.hint.contains("pack file")
+                && spec.hint.contains("will be deleted"),
             "got hint: {}",
             spec.hint
         );
@@ -1645,5 +1655,40 @@ mod tests {
         assert!(out.contains("APPENDS"), "{out}");
         assert!(out.contains("Add"), "{out}");
         assert!(!out.contains("REPLACES LINE"), "{out}");
+    }
+
+    /// Cell column where `value` starts on the first row that also shows `label`.
+    fn value_column(screen: &str, label: &str, value: &str) -> usize {
+        let row = screen
+            .lines()
+            .find(|l| l.contains(label) && l.contains(value))
+            .unwrap_or_else(|| panic!("no {label:?} row showing {value:?}:\n{screen}"));
+        row[..row.find(value).unwrap()].chars().count()
+    }
+
+    /// The derived path is one more value of the form, so it starts in the
+    /// value column of the rows above it.
+    #[test]
+    fn the_path_preview_lines_up_with_the_values_above_it() {
+        let modal = CustomListModal::open_add("/var/lib/purge-warden/packs".into());
+        let out = render(&modal, 80, 30);
+        assert_eq!(
+            value_column(&out, "path", "/var/lib/purge-warden/packs/<id>.txt"),
+            value_column(&out, "display name", "blank = the id"),
+            "{out}"
+        );
+    }
+
+    /// The file name is the useful end of a long path, so the cut lands on
+    /// the head.
+    #[test]
+    fn a_long_pack_path_keeps_its_file_name() {
+        let modal = CustomListModal::open_add(format!("/{}", "d".repeat(119)));
+        let out = render(&modal, 80, 30);
+        let row = out
+            .lines()
+            .find(|l| l.contains("path") && l.contains("<id>.txt"))
+            .unwrap_or_else(|| panic!("the file name must stay visible:\n{out}"));
+        assert!(row.contains("\u{2026}d"), "the head is cut instead:\n{row}");
     }
 }

@@ -127,6 +127,10 @@ impl NodeTransport {
     }
 
     /// Bind the configured administrative API endpoint with Nodes routes gated off.
+    ///
+    /// The bind is free (Linux): `api.listen` may name an address the host
+    /// gets after the start (a late DHCP lease), and the start must not fail
+    /// on it. The listener accepts once the address is assigned.
     pub async fn start_api(&self) -> anyhow::Result<()> {
         let Some(api) = &self.api else {
             return Ok(());
@@ -143,7 +147,13 @@ impl NodeTransport {
             .clone();
         let gate = Arc::new(NodeGate::default());
         let router = api_router.merge(gated_nodes(node_router, Arc::clone(&gate)));
-        let handle = spawn_router(api.endpoint, api.tls.clone(), router, "REST API").await?;
+        let handle = spawn_router(api.endpoint, api.tls.clone(), router, "REST API", true).await?;
+        if !crate::cli::commands::init::upstream::is_local_address(api.endpoint.ip()) {
+            tracing::warn!(
+                endpoint = %api.endpoint,
+                "api.listen address is not assigned to this host yet; the API will accept connections once it is"
+            );
+        }
         let replaced = self.listeners.lock().await.insert(
             api.endpoint,
             Listener {
@@ -204,7 +214,43 @@ impl NodeListenerControl for NodeTransport {
         }))
     }
 
+    /// Strict bind for a new socket: a Nodes operation that names an address
+    /// this host does not hold must fail, not hand out an endpoint nobody
+    /// reaches. An endpoint already served by the API or by a restored
+    /// listener is reused as is.
     async fn prepare(&self, spec: NodeListenerSpec) -> anyhow::Result<()> {
+        self.listen(spec, false).await
+    }
+
+    /// Free bind, as `start_api`: a stored listener on an address the host
+    /// gets after the start accepts once the address is assigned.
+    async fn restore(&self, spec: NodeListenerSpec) -> anyhow::Result<()> {
+        self.listen(spec, true).await
+    }
+
+    async fn retire(&self, endpoint: SocketAddr) -> anyhow::Result<()> {
+        let mut listeners = self.listeners.lock().await;
+        if listeners
+            .get(&endpoint)
+            .is_some_and(|listener| listener.api)
+        {
+            if let Some(listener) = listeners.get(&endpoint) {
+                listener.node_gate.set(None);
+            }
+            return Ok(());
+        }
+        let listener = listeners.remove(&endpoint);
+        drop(listeners);
+        if let Some(listener) = listener {
+            listener.handle.abort();
+            let _ = listener.handle.await;
+        }
+        Ok(())
+    }
+}
+
+impl NodeTransport {
+    async fn listen(&self, spec: NodeListenerSpec, free_bind: bool) -> anyhow::Result<()> {
         let tls = Some(TlsMaterial::from_node(&spec));
         let mut listeners = self.listeners.lock().await;
         if let Some(listener) = listeners.get(&spec.endpoint) {
@@ -232,6 +278,7 @@ impl NodeListenerControl for NodeTransport {
             tls.clone(),
             gated_nodes(node_router, Arc::clone(&gate)),
             "Nodes HTTPS",
+            free_bind,
         )
         .await?;
         listeners.insert(
@@ -243,26 +290,6 @@ impl NodeListenerControl for NodeTransport {
                 handle,
             },
         );
-        Ok(())
-    }
-
-    async fn retire(&self, endpoint: SocketAddr) -> anyhow::Result<()> {
-        let mut listeners = self.listeners.lock().await;
-        if listeners
-            .get(&endpoint)
-            .is_some_and(|listener| listener.api)
-        {
-            if let Some(listener) = listeners.get(&endpoint) {
-                listener.node_gate.set(None);
-            }
-            return Ok(());
-        }
-        let listener = listeners.remove(&endpoint);
-        drop(listeners);
-        if let Some(listener) = listener {
-            listener.handle.abort();
-            let _ = listener.handle.await;
-        }
         Ok(())
     }
 }
@@ -288,6 +315,7 @@ async fn spawn_router(
     tls: Option<TlsMaterial>,
     router: Router,
     label: &'static str,
+    free_bind: bool,
 ) -> anyhow::Result<JoinHandle<()>> {
     let handle = if let Some(tls) = tls {
         crate::upstream::install_ring_crypto_provider_once();
@@ -297,8 +325,7 @@ async fn spawn_router(
         )
         .await
         .map_err(|error| anyhow::anyhow!("failed to load TLS config: {error}"))?;
-        let listener = std::net::TcpListener::bind(endpoint)?;
-        listener.set_nonblocking(true)?;
+        let listener = bind_listener(endpoint, free_bind)?;
         let server = axum_server::from_tcp_rustls(listener, config)?;
         tracing::info!(%endpoint, tls = true, service = label, "HTTPS listener ready");
         tokio::spawn(async move {
@@ -313,7 +340,7 @@ async fn spawn_router(
             }
         })
     } else {
-        let listener = tokio::net::TcpListener::bind(endpoint).await?;
+        let listener = tokio::net::TcpListener::from_std(bind_listener(endpoint, free_bind)?)?;
         tracing::info!(%endpoint, tls = false, service = label, "HTTP listener ready");
         tokio::spawn(async move {
             match axum::serve(
@@ -330,6 +357,42 @@ async fn spawn_router(
         })
     };
     Ok(handle)
+}
+
+/// Bind a non-blocking listener with `SO_REUSEADDR`, as the std and tokio
+/// binds do. `free_bind` adds `IP_FREEBIND` or `IPV6_FREEBIND` on Linux,
+/// like systemd's `FreeBind=`: the bind succeeds for an address the host
+/// does not hold yet.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn bind_listener(endpoint: SocketAddr, free_bind: bool) -> std::io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(
+        Domain::for_address(endpoint),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    if free_bind {
+        let set = if endpoint.is_ipv4() {
+            socket.set_freebind_v4(true)
+        } else {
+            socket.set_freebind_v6(true)
+        };
+        // Best effort, as `FreeBind=` (`IPV6_FREEBIND` needs Linux 4.15):
+        // without it the bind is strict, as before.
+        if let Err(error) = set {
+            tracing::warn!(
+                %endpoint,
+                %error,
+                "free bind unavailable; the address must be assigned before the bind"
+            );
+        }
+    }
+    socket.bind(&endpoint.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
 }
 
 #[cfg(test)]
@@ -567,5 +630,71 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// `api.listen` or a stored Nodes listener may name an address the host
+    /// gets after the start (a late DHCP lease): the API bind and the
+    /// restore succeed. A Nodes operation that names such an address still
+    /// fails.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn api_and_restore_bind_an_address_assigned_after_start_but_operations_refuse_it() {
+        let mut endpoints = vec![SocketAddr::from(([192, 0, 2, 1], 0))];
+        if std::net::TcpListener::bind("[::1]:0").is_ok() {
+            endpoints.push("[2001:db8::1]:0".parse().unwrap());
+        } else {
+            eprintln!("IPv6 is not available: IPv6 case skipped");
+        }
+        for endpoint in endpoints {
+            let certificate =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let certificate_path = directory.path().join("api.crt");
+            let private_key_path = directory.path().join("api.key");
+            std::fs::write(&certificate_path, certificate.cert.pem()).unwrap();
+            std::fs::write(&private_key_path, certificate.key_pair.serialize_pem()).unwrap();
+            let api = ApiConfig {
+                enabled: true,
+                listen: endpoint,
+                tls_cert: Some(certificate_path),
+                tls_key: Some(private_key_path),
+                ..Default::default()
+            };
+            let transport = NodeTransport::new(Some(&api)).unwrap();
+            transport
+                .install_api_router(Router::new().route("/api", get(|| async {})))
+                .unwrap();
+            transport
+                .install_node_router(Router::new().route("/nodes", get(|| async {})))
+                .unwrap();
+            transport
+                .start_api()
+                .await
+                .unwrap_or_else(|error| panic!("{endpoint}: {error:#}"));
+            assert_eq!(transport.listener_view(endpoint).await, Some((true, false)));
+            transport.shutdown().await;
+
+            let nodes = NodeTransport::new(None).unwrap();
+            nodes
+                .install_node_router(Router::new().route("/nodes", get(|| async {})))
+                .unwrap();
+            let error = nodes
+                .prepare(node_spec(endpoint, "management"))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::AddrNotAvailable),
+                "{endpoint}: {error:#}"
+            );
+            nodes
+                .restore(node_spec(endpoint, "management"))
+                .await
+                .unwrap_or_else(|error| panic!("{endpoint}: {error:#}"));
+            assert_eq!(nodes.listener_view(endpoint).await, Some((false, true)));
+            nodes.shutdown().await;
+        }
     }
 }

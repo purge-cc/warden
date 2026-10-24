@@ -30,7 +30,20 @@ impl NodeCorpusRuntime {
         if !authoritative {
             return Ok(None);
         }
-        let store = Arc::new(CorpusStore::open(master)?);
+        let store = match CorpusStore::open(master) {
+            Ok(store) => Arc::new(store),
+            // A host without a cluster needs no corpus to answer DNS.
+            Err(error) if !config.cluster.enabled => {
+                tracing::error!(
+                    error = %format_args!("{error:#}"),
+                    "node corpus store unusable; DNS continues without it: list bodies come \
+                     only from the lists directory, the IP filter is built from the config, \
+                     and this host cannot pair until the store opens"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let secondary = if config.cluster.enabled
             && config.cluster.membership_version == Some(1)
             && config.cluster.role == ClusterRole::Secondary
@@ -669,8 +682,10 @@ fn parse_auxiliary_source(
     Ok(ips)
 }
 
-/// Prepare each stored Nodes listener. A listener that cannot be restored
-/// is logged and reported; the others still start.
+/// Restore each stored Nodes listener. A listener that cannot be restored
+/// is logged and reported; the others still start. A listener on an
+/// address this host does not hold yet is restored, accepts once the
+/// address is assigned, and is reported until then (see `step`).
 // ponytail: no retry before the next start; a retry needs a check against
 // the current Nodes state, because a later operation may have retired it.
 pub(super) async fn restore_listeners(
@@ -681,8 +696,16 @@ pub(super) async fn restore_listeners(
     let mut problems = Vec::new();
     for spec in specs {
         let endpoint = spec.endpoint;
-        match listeners.prepare(spec).await {
-            Ok(()) => ready.push(endpoint),
+        match listeners.restore(spec).await {
+            Ok(()) => {
+                if !crate::cli::commands::init::upstream::is_local_address(endpoint.ip()) {
+                    tracing::warn!(
+                        %endpoint,
+                        "Nodes listener address is not assigned to this host yet; peers can reach this node at this endpoint once it is"
+                    );
+                }
+                ready.push(endpoint);
+            }
             Err(error) => {
                 tracing::error!(
                     %endpoint,
@@ -712,6 +735,10 @@ pub(super) struct NodeRuntimeSupervisor {
     acknowledged: bool,
     pending_ready: Vec<std::net::SocketAddr>,
     unrestored: Vec<String>,
+    /// Restored listeners whose address this host does not hold yet.
+    // ponytail: one a later operation retires stays here until its address
+    // is assigned or the next start, as `unrestored` does.
+    unassigned: Vec<std::net::SocketAddr>,
     /// Last logged failure per stage, so a repeat logs at debug only.
     last_error: std::collections::HashMap<&'static str, String>,
 }
@@ -732,6 +759,7 @@ impl NodeRuntimeSupervisor {
             acknowledged: false,
             pending_ready: Vec::new(),
             unrestored: Vec::new(),
+            unassigned: Vec::new(),
             last_error: std::collections::HashMap::new(),
         }
     }
@@ -747,6 +775,7 @@ impl NodeRuntimeSupervisor {
                     self.record("start", None);
                     (self.pending_ready, self.unrestored) =
                         restore_listeners(self.listeners.as_ref(), plan.listeners).await;
+                    self.unassigned = self.pending_ready.clone();
                 }
                 Err(error) => {
                     problems.push(format!("Nodes runtime start pending: {error:#}"));
@@ -803,6 +832,12 @@ impl NodeRuntimeSupervisor {
             problems.push("readiness waiting for acknowledgement".into());
         }
         problems.extend(self.unrestored.iter().cloned());
+        self.unassigned.retain(|endpoint| {
+            !crate::cli::commands::init::upstream::is_local_address(endpoint.ip())
+        });
+        problems.extend(self.unassigned.iter().map(|endpoint| {
+            format!("Nodes listener {endpoint}: address not assigned to this host yet")
+        }));
         self.controller.set_runtime_problems(problems.clone());
         problems
     }
@@ -910,6 +945,45 @@ mod tests {
             .unwrap();
         assert!(auxiliary.is_empty());
         assert!(!filter.unwrap().is_empty());
+    }
+
+    #[test]
+    fn load_without_a_cluster_runs_without_a_store_that_cannot_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let unprotected = |path: &Path| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        };
+        let mut config = ConfigV1::test_scaffold();
+        let root = tempfile::tempdir().unwrap();
+        let master = root.path().join("config.toml");
+        let corpus = root.path().join(".warden-node-corpus");
+        std::fs::create_dir(&corpus).unwrap();
+        unprotected(&corpus);
+        assert!(NodeCorpusRuntime::load(&master, &config, true)
+            .unwrap()
+            .is_none());
+
+        // A store that breaks after a good boot: the next reload runs without it.
+        let booted = tempfile::tempdir().unwrap();
+        let booted_master = booted.path().join("config.toml");
+        assert!(NodeCorpusRuntime::load(&booted_master, &config, true)
+            .unwrap()
+            .is_some());
+        unprotected(&booted.path().join(".warden-node-corpus"));
+        assert!(NodeCorpusRuntime::load(&booted_master, &config, true)
+            .unwrap()
+            .is_none());
+
+        config.cluster.enabled = true;
+        for master in [&master, &booted_master] {
+            let Err(error) = NodeCorpusRuntime::load(master, &config, true) else {
+                panic!("a cluster host ran without its corpus store");
+            };
+            assert!(
+                format!("{error:#}").contains("CorpusUnprotectedDirectory"),
+                "{error:#}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1312,6 +1386,29 @@ mod tests {
         let problems = supervisor.step().await;
         assert!(problems.is_empty(), "{problems:?}");
         assert!(supervisor.pending_ready.is_empty());
+    }
+
+    #[tokio::test]
+    async fn supervisor_reports_a_restored_listener_until_its_address_is_assigned() {
+        let (directory, controller, listeners) = supervised_node();
+        controller
+            .handle(
+                crate::cluster::node_control::NodeControlCommand::TokenPrepare {
+                    listen: Some("192.0.2.1:19301".parse().unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+        let mut supervisor = supervisor(&directory, &controller, &listeners);
+        let expected = vec![
+            "Nodes listener 192.0.2.1:19301: address not assigned to this host yet".to_string(),
+        ];
+        assert_eq!(supervisor.step().await, expected);
+        // Checked on each pass: an address that is assigned drops out.
+        supervisor
+            .unassigned
+            .push("127.0.0.1:19301".parse().unwrap());
+        assert_eq!(supervisor.step().await, expected);
     }
 
     fn artifact() -> ArtifactIdentity {

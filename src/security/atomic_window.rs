@@ -21,7 +21,7 @@
 //! would let a count overflow bleed into the window-start and stick the
 //! window in a never-expiring state — a hard prefix DoS. Overflow is
 //! theoretical at realistic deployment loads (60 s window × 83 kpps
-//! single-prefix on the Pi defender ≈ 5 M; far below `u32::MAX` ≈ 4.29 B)
+//! single-prefix on a small-device defender ≈ 5 M; far below `u32::MAX` ≈ 4.29 B)
 //! but the layout choice removes the failure mode regardless.
 //!
 //! # Ordering

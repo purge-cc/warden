@@ -301,7 +301,10 @@ operator recovery; retained migration evidence must not be discarded.
 Use these commands only to recover from exit 75 or from a killed upgrade, never
 as a replacement for `install.sh --upgrade`. To accept findings, pass the
 choices file to `install.sh --upgrade` as
-[Migration findings](#migration-findings) shows. Run these commands as root,
+[Migration findings](#migration-findings) shows. A host where `uninstall.sh`
+kept only the configuration has its own route: see
+[Schema-4 config kept by uninstall.sh](#schema-4-config-kept-by-uninstallsh).
+Run these commands as root,
 with the daemon, the backup service and the backup timer stopped. Use the unpacked candidate ELF
 from the release bundle, not `/usr/local/bin/warden`, and give the installed
 master with `--config`:
@@ -339,6 +342,94 @@ confirmed `--rollback`, if the upgrade printed
 installed binary or unit, run `systemctl daemon-reload` and
 `systemctl reset-failed purge-warden.service`, then start
 `purge-warden.service` and, if it is enabled, `purge-warden-backup.timer`.
+
+## Schema-4 config kept by uninstall.sh
+
+`uninstall.sh` without `--purge` keeps the configuration. When the kept
+configuration is schema 4, a later install of this release refuses it: the
+installer prints `This kept config has schema 4` and exits 6 before any service
+action. `install.sh --upgrade` cannot run on that host, because nothing else of
+purge-warden is installed. The steps below migrate the kept configuration to
+schema 5 with the candidate ELF, so that the next install adopts it.
+
+[Manual schema-4 recovery](#manual-schema-4-recovery) forbids these commands as
+a replacement for `install.sh --upgrade`. That rule is for an installed host,
+where the upgrade transaction also swaps the binary and the unit and proves the
+new daemon healthy. Here no binary, unit or daemon exists, the host serves no
+DNS, and the commands change only the configuration. A schema-3 configuration
+has no documented route: remove it with `uninstall.sh --purge` and install
+again.
+
+Open one root shell (`sudo -i`) and run every step in it: the steps share the
+`work` variable. `<master>` is the path the installer printed after `Config:`:
+`/etc/purge-warden/config.toml`, or `/var/lib/purge-warden/config.toml` for a
+configuration kept by an older release. `<candidate-elf>` is the `warden`
+executable of the unpacked bundle: `/usr/local/lib/purge-warden/warden` after
+`get.sh` with the default install directory.
+
+1. Back up both trees. The archive holds the admin token and the device
+   inventory, so it is created readable by root only:
+
+   ```bash
+   (umask 077 && cd / && tar -czf /root/purge-warden-kept.tar.gz $(ls -d etc/purge-warden var/lib/purge-warden 2>/dev/null))
+   ```
+
+   After the finalize in step 5, this archive is the only way back to
+   schema 4. To use it, remove both trees, so that no file of the migration
+   stays, then unpack it:
+
+   ```bash
+   rm -rf /etc/purge-warden /var/lib/purge-warden
+   tar -xzpf /root/purge-warden-kept.tar.gz -C /
+   restorecon -R $(ls -d /etc/purge-warden /var/lib/purge-warden 2>/dev/null)   # SELinux hosts only
+   ```
+
+2. Create a work directory and check the migration:
+
+   ```bash
+   work=$(mktemp -d /var/tmp/purge-warden-kept-v4-to-v5.XXXXXX)
+   <candidate-elf> --config <master> migrate v4-to-v5 --check
+   ```
+
+   The output must end with `apply blocked: false`. If it reports
+   `apply blocked: true`, review the findings as
+   [Migration findings](#migration-findings) shows, and pass the same
+   `--choices <file>` to `--check` and `--plan`. A blocking finding that
+   allows only `defer` ends this route: remove the configuration with
+   `uninstall.sh --purge` and install again.
+
+3. Write the plan, then apply it with the hash that `--plan` prints in
+   parentheses:
+
+   ```bash
+   <candidate-elf> --config <master> migrate v4-to-v5 --plan "$work/plan.json"
+   <candidate-elf> --config <master> migrate v4-to-v5 --apply-plan "$work/plan.json" --expect-plan-hash <hash> >"$work/receipt.json"
+   ```
+
+   `receipt.json` must contain `"persistence": "committed"`.
+
+4. Lint the migrated configuration:
+
+   ```bash
+   <candidate-elf> --config <master> config lint
+   ```
+
+   If the lint fails, do not finalize. Roll back with the `--rollback` command
+   of [Manual schema-4 recovery](#manual-schema-4-recovery), using the
+   `receipt_id` and `candidate_config_revision` fields of `receipt.json`. It
+   must answer `"restored"`: the configuration is then schema 4 again, as
+   before step 3. The rest of that section does not apply here.
+
+5. Finalize with the `receipt_id` of `receipt.json`. It must answer
+   `"finalized"`:
+
+   ```bash
+   <candidate-elf> --config <master> migrate v4-to-v5 --finalize <receipt_id>
+   ```
+
+6. Run the same install command again. It adopts the schema-5 configuration
+   and verifies the service. After it passes, delete the work directory:
+   `rm -rf -- "$work"`.
 
 ## End states after exit 75
 
@@ -643,6 +734,34 @@ reads. The daemon retries recovery in the background, first after 5 seconds,
 then at doubling intervals up to 1 minute. Fix the cause and the next retry
 makes changes available again. In safe mode the daemon does not retry: restart
 it once the cause is fixed.
+
+## Interrupted relocate
+
+`.warden-relocate.json` in `/var/lib/purge-warden` records a
+`config relocate` run that stopped part way. While it exists the node stays
+fenced: the daemon, safe mode included, refuses to start with
+`RelocateInProgress`, and systemd marks the unit failed after repeated
+restarts. Do not delete the file: the rollback reads it to move each entry
+back.
+
+To recover:
+
+1. As root, run `<binary> config relocate --dry-run`, where `<binary>` is the
+   path the refusal names, not the `warden` wrapper. It changes nothing and
+   names the command that ends the run:
+   - after an interrupted move to `/etc/purge-warden`, it exits 1 and its last
+     line is
+     `An incomplete run keeps this node fenced. Roll it back first: <binary> config relocate --reverse`;
+   - after an interrupted `--reverse` run, it lists the steps the rollback
+     would undo, then `run it with: <binary> config relocate`;
+   - when the run stopped while it committed, it prints
+     `The forward run moved everything and stopped while it committed. The next real run in either direction only finishes the commit.`
+     (or `reverse`); then run `<binary> config relocate` to finish it.
+   If its first line ends with `the fence stays up`, the receipt failed its
+   file check: follow the lines it prints instead.
+2. Run that command as root.
+3. Run `systemctl reset-failed purge-warden`, then
+   `systemctl start purge-warden`.
 
 ## Evidence kept after a rollback
 

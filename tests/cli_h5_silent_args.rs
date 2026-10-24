@@ -179,7 +179,7 @@ fn config_show_accepts_resolved_with_section() {
 // `ListsAction::Refresh` dispatches into. The operator-facing verb is
 // `lists refresh`; `warden update` was retired and exits 2.
 //
-// Nothing in the gate catches that: `scripts/check_phantom_verbs.sh` scans
+// Nothing in the gate catches that: the phantom-verb lint scans
 // documentation files, not `src/`, so a retired verb spelled into clap help
 // is invisible to every check this repo runs. This test is a narrow guard
 // for the one string, not the general help lint — that belongs to whoever

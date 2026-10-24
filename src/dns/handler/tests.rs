@@ -4082,3 +4082,38 @@ async fn punycode_block_entry_blocks_the_query_with_security_off() {
     assert_eq!(sink.answers().len(), 1, "expected the block answer");
     assert_eq!(sink.answers()[0].data, RData::A(A(Ipv4Addr::UNSPECIFIED)));
 }
+
+/// The daemon builds the global table even with no records, so a
+/// reload can swap the first one in. An empty table must answer exactly like
+/// no table, for every qtype the global probe handles (PTR included).
+#[tokio::test]
+async fn empty_global_local_table_behaves_like_none() {
+    use crate::config::settings::LocalDnsConfig;
+
+    let queries = [
+        ("nas.example", RecordType::A),
+        ("nas.example", RecordType::AAAA),
+        ("nas.example", RecordType::MX),
+        ("50.2.0.192.in-addr.arpa", RecordType::PTR),
+    ];
+    let mut outcomes = Vec::new();
+    for local in [
+        None,
+        Some(Arc::new(LocalRecords::build(&LocalDnsConfig::default()))),
+    ] {
+        let upstream = Arc::new(RecordingUpstream::default());
+        let handler = handler_with(permissive_test_resolver(), Arc::clone(&upstream), 30, local);
+        let mut seen = Vec::new();
+        for (qname, qtype) in queries {
+            let sink = drive(&handler, &net_name_request(qname, qtype)).await;
+            seen.push((sink.rcode(), sink.answers(), upstream.calls()));
+        }
+        outcomes.push(seen);
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+    assert_eq!(
+        outcomes[1].last().map(|(_, _, calls)| *calls),
+        Some(queries.len()),
+        "every query must reach the upstream"
+    );
+}

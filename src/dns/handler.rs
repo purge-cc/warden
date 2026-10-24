@@ -5,7 +5,7 @@
 //! All operations are zero-lock; the filter engine and profile resolver use ArcSwap for reads.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -340,8 +340,8 @@ pub struct ForwardHandler {
     /// (handed out by [`Self::dynamic_ttl_handle`]) and stores the new
     /// value directly. A plain `u32` here would make the setting
     /// boot-only, which is the one behaviour an operator editing a TTL
-    /// would never expect — `local_dns.ttl_secs` already hot-reloads via
-    /// `LocalRecords::swap`.
+    /// would never expect — `local_dns.ttl_secs` hot-reloads via
+    /// `LocalRecords::swap` in the same reload.
     ///
     /// Read once per *matched* network-name query (a single relaxed load),
     /// never on the general hot path.
@@ -350,13 +350,12 @@ pub struct ForwardHandler {
     /// `network_name` answers NODATA (instead of falling through to
     /// upstream) for a qtype other than A. Same anti-leak rationale as the
     /// static `local_dns` `NodataSynthesis` path.
-    /// Default `true`, matching the config default. Plain `bool`, not an
-    /// `Arc<Atomic*>` like `dynamic_ttl_secs`: no reload path exists for
-    /// any of `[local_dns]` today (`LocalRecords::swap` is never called in
-    /// production either — verified separately), so
-    /// this setting is boot-only, consistent with the rest of the section
-    /// rather than a regression against it.
-    nodata_for_missing_types_network_name: bool,
+    /// Default `true`, matching the config default. `Arc<AtomicBool>` for
+    /// the same reason as `dynamic_ttl_secs`: the reload path stores the new
+    /// value through [`Self::nodata_for_missing_types_network_name_handle`]
+    /// in the same step that swaps the static table, so the whole
+    /// `[local_dns]` section applies on reload.
+    nodata_for_missing_types_network_name: Arc<AtomicBool>,
     /// Append-only handle to the daemon audit log. `Some(writer)` in
     /// production (wired by `cli::commands::start`); `None` in unit tests
     /// that don't care about audit. Used by `emit_cname_block_audit` to
@@ -438,7 +437,7 @@ impl ForwardHandler {
             cname_max_depth,
             local_records_hits: None,
             dynamic_ttl_secs: Arc::new(AtomicU32::new(DEFAULT_DYNAMIC_TTL_SECS)),
-            nodata_for_missing_types_network_name: true,
+            nodata_for_missing_types_network_name: Arc::new(AtomicBool::new(true)),
             audit_writer: None,
             filter_ready: ReadinessGate::new(true),
             gate_refusal_logged: std::sync::atomic::AtomicBool::new(false),
@@ -510,9 +509,17 @@ impl ForwardHandler {
     /// [`Self::with_dynamic_ttl_secs`]. Unset, the handler defaults to
     /// `true` — the config default — so a caller that forgets this only
     /// gets it wrong for operators who deliberately opted out.
-    pub fn with_nodata_for_missing_types_network_name(mut self, enabled: bool) -> Self {
-        self.nodata_for_missing_types_network_name = enabled;
+    pub fn with_nodata_for_missing_types_network_name(self, enabled: bool) -> Self {
+        self.nodata_for_missing_types_network_name
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
         self
+    }
+
+    /// Hand out a clone of the shared `nodata_for_missing_types` cell for
+    /// device `network_name` answers, so a config reload can apply it
+    /// without a daemon restart. Same pattern as [`Self::dynamic_ttl_handle`].
+    pub fn nodata_for_missing_types_network_name_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.nodata_for_missing_types_network_name)
     }
 
     /// Hand out a clone of the shared source-ACL cell. The handler is
@@ -1429,7 +1436,10 @@ impl ForwardHandler {
                             return Ok(send_nxdomain(request, response_handle).await);
                         }
                     }
-                } else if self.nodata_for_missing_types_network_name {
+                } else if self
+                    .nodata_for_missing_types_network_name
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
                     // qtype ≠ A on a configured network_name (AAAA is the
                     // common case — see the comment above this block for
                     // the local-01-shaped race this closes). NODATA rather

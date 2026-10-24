@@ -741,7 +741,7 @@ pub fn load_config_v5_collect(
 ///
 /// With `overlay = None` this is byte-for-byte identical to the pre-overlay
 /// [`load_config`]: every overlay branch short-circuits, the size guard uses
-/// `metadata`, and no extra members load. The daemon, the Pi build, and the
+/// `metadata`, and no extra members load. The daemon, the aarch64 build, and the
 /// `cluster` build always pass `None`.
 pub fn load_config_with_overlay(
     master_path: &Path,
@@ -1523,9 +1523,11 @@ fn load_config_v5_inner(
         .with_entity("schema_version");
         if version == 4 {
             error = error.with_suggestion(
-                "`install.sh --upgrade` migrates a schema-4 config in the same transaction; \
-                 to review the changes first, run `warden migrate v4-to-v5 --check` as root \
-                 with the candidate binary",
+                "on an installed host, `install.sh --upgrade` migrates a schema-4 config in \
+                 the same transaction; to review the changes first, run \
+                 `warden migrate v4-to-v5 --check` as root with the candidate binary; on a \
+                 host where uninstall.sh kept only this config, see \"Schema-4 config kept \
+                 by uninstall.sh\" in docs/UPGRADE_RECOVERY.md",
             );
         }
         return Err(vec![ConfigError::VersionMismatch(error)]);
@@ -1553,7 +1555,7 @@ fn load_config_v5_inner(
                 .with_entity("custom_list_limits"),
         )]
     })?;
-    crate::config::custom_list::validate_flat_pack_tree_under_tree_with_overlay(
+    let packs = crate::config::custom_list::validate_flat_pack_tree_under_tree_with_overlay(
         tree,
         pack_overlay,
     )
@@ -1567,11 +1569,10 @@ fn load_config_v5_inner(
         vec![ConfigError::ValidationFailed(
             ErrorContext::new(error.to_string())
                 .with_entity("custom_lists".to_string())
-                .with_suggestion(
-                    "replace links/special entries with plain files and move nested content out of packs/",
-                ),
+                .with_suggestion(UNSAFE_PACK_TREE_SUGGESTION),
         )]
     })?;
+    warn_ignored_pack_entries(&packs, warns);
     let pack_bodies = crate::config::custom_list::read_pack_bodies_under_tree(
         tree,
         &config.custom_lists,
@@ -1833,7 +1834,7 @@ fn load_config_inner(
         // The `auth_token_ref` cross-check is preserved: it rides
         // on the `secrets` argument above, which the single pass now carries.
         // That check fires on the shipped single-file layout or on nobody.
-        let custom_lists = build_custom_list_store(tree, &config, pack_overlay)?;
+        let custom_lists = build_custom_list_store(tree, &config, pack_overlay, warns)?;
         return Ok(LoadedConfig {
             config,
             master_path: canonical_master,
@@ -1863,7 +1864,7 @@ fn load_config_inner(
     );
     match verdict {
         Ok(()) => {
-            let custom_lists = build_custom_list_store(tree, &config, pack_overlay)?;
+            let custom_lists = build_custom_list_store(tree, &config, pack_overlay, warns)?;
             Ok(LoadedConfig {
                 config,
                 master_path: canonical_master,
@@ -1898,6 +1899,22 @@ pub(crate) fn project_loaded_v5(loaded: LoadedConfigV5) -> Result<LoadedConfig, 
     })
 }
 
+const UNSAFE_PACK_TREE_SUGGESTION: &str =
+    "make packs/ a plain directory and each packs/<id>.txt a plain file with one link; \
+     editor and backup files such as .<id>.txt.swp, <id>.txt~ and <id>.txt.bak are ignored";
+
+fn warn_ignored_pack_entries(
+    packs: &crate::config::custom_list::FlatPackInventory,
+    warns: &mut AuditWarnings,
+) {
+    if let Some(msg) = packs.ignored().warning() {
+        if warns.emit() {
+            tracing::warn!(target: "audit", "{msg}");
+        }
+        warns.push(msg);
+    }
+}
+
 /// Read the pack files once per load, against the master's own parent.
 ///
 /// `root` is the one fence the whole include graph is confined to, so a
@@ -1913,28 +1930,27 @@ fn build_custom_list_store(
     tree: TreeIo<'_>,
     config: &ConfigV1,
     overlay: Option<&crate::config::custom_list::PackOverlay>,
+    warns: &mut AuditWarnings,
 ) -> Result<crate::config::custom_list::CustomListStore, Vec<ConfigError>> {
-    crate::config::custom_list::validate_flat_pack_tree_under_tree_with_overlay(tree, overlay)
-        .map_err(|error| {
-            mark_editor_operational_failure();
-            // The scanner records a member-limit refusal separately from
-            // path-shape violations, so this preserves the distinction
-            // without parsing display text.
-            mark_guarded_load_failure(
-                if error.member_limit_exceeded().is_some() {
+    let packs =
+        crate::config::custom_list::validate_flat_pack_tree_under_tree_with_overlay(tree, overlay)
+            .map_err(|error| {
+                mark_editor_operational_failure();
+                // The scanner records a member-limit refusal separately from
+                // path-shape violations, so this preserves the distinction
+                // without parsing display text.
+                mark_guarded_load_failure(if error.member_limit_exceeded().is_some() {
                     GuardedLoadKind::BudgetExceeded
                 } else {
                     GuardedLoadKind::UnsafePath
-                },
-            );
-            vec![ConfigError::ValidationFailed(
-                ErrorContext::new(error.to_string())
-                    .with_entity("custom_lists".to_string())
-                    .with_suggestion(
-                        "replace links/special entries with plain files and move nested content out of packs/",
-                    ),
-            )]
-        })?;
+                });
+                vec![ConfigError::ValidationFailed(
+                    ErrorContext::new(error.to_string())
+                        .with_entity("custom_lists".to_string())
+                        .with_suggestion(UNSAFE_PACK_TREE_SUGGESTION),
+                )]
+            })?;
+    warn_ignored_pack_entries(&packs, warns);
     crate::config::custom_list::build_store_under_tree(
         tree,
         &config.custom_lists,

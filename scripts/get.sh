@@ -50,6 +50,8 @@ WANT_VERSION="${PURGE_VERSION:-}"
 INSTALL_DIR="${PURGE_INSTALL_DIR:-/usr/local/lib/purge-warden}"
 ALLOW_PACKAGE_OVERLAP="${PURGE_ALLOW_PACKAGE_OVERLAP:-}"
 DRY_RUN="${PURGE_DRY_RUN:-}"
+# Set when --dry-run is already in the arguments the installer will get.
+DRY_RUN_ARG=""
 
 # Set by the resolve/detect functions, read by everything after them.
 TARGET=""
@@ -107,7 +109,7 @@ require_root() {
 
 require_tools() {
 	# bash is checked first and named explicitly: the installer this script
-	# hands off to is 2300 lines of bash and cannot run under sh. A host
+	# hands off to is a bash script and cannot run under sh. A host
 	# without it fails here with one sentence instead of a page of syntax
 	# errors from a half-parsed script.
 	have bash || die "bash is required — the installer is a bash program.
@@ -397,6 +399,20 @@ This is a broken release, not a broken host. Nothing was installed."
 	if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
 		[ -d "$INSTALL_DIR" ] && [ ! -L "$INSTALL_DIR" ] ||
 			die "$INSTALL_DIR exists but is not a real directory; refusing to replace it"
+		# Ask the staged installer before the swap, which the exec in
+		# run_installer cannot undo: a refusal keeps the installed release's bundle.
+		# Installers before 0.44.5 exit 2 on --preflight-only, so a pinned older
+		# release is asked only if its script has the option's case label (a
+		# comment that names the flag does not count).
+		if grep -q '^[[:space:]]*--preflight-only)' "$STAGING_DIR/scripts/install.sh"; then
+			preflight_out=$(PURGE_BUNDLE_DIR=$INSTALL_DIR bash "$STAGING_DIR/scripts/install.sh" --preflight-only "$@" 2>&1) || {
+				preflight_rc=$?
+				printf '%s\n' "$preflight_out"
+				exit "$preflight_rc"
+			}
+		else
+			log "The staged installer predates the preflight check: it decides after the swap."
+		fi
 		BACKUP_DIR=$(mktemp -d "$parent/.${leaf}.previous.XXXXXX") ||
 			die "cannot reserve a backup path beside $INSTALL_DIR"
 		rmdir "$BACKUP_DIR" || die "cannot prepare a backup path beside $INSTALL_DIR"
@@ -428,8 +444,12 @@ run_installer() {
 	[ -n "$DRY_RUN" ] && installer_root=$STAGING_DIR
 	step "Handing off to the installer"
 	set -- --binary "$installer_root/warden" "$@"
-	[ -n "$DRY_RUN" ] && set -- "$@" --dry-run
-	log "bash $installer_root/scripts/install.sh $*"
+	[ -n "$DRY_RUN" ] && [ -z "$DRY_RUN_ARG" ] && set -- "$@" --dry-run
+	log "bash $installer_root/scripts/install.sh $*${DRY_RUN:+ (staged copy, deleted when this dry run ends)}"
+	# The installer's hints name this path, not its own: a dry run's staged
+	# copy is gone when get.sh exits.
+	PURGE_BUNDLE_DIR=$INSTALL_DIR
+	export PURGE_BUNDLE_DIR
 	[ -n "$DRY_RUN" ] && {
 		bash "$installer_root/scripts/install.sh" "$@"
 		return $?
@@ -442,7 +462,7 @@ run_installer() {
 
 # --dry-run must reach unpack_bundle too, not only the installer: without it
 # the old bundle is replaced before the installer sees the flag.
-read_dry_run_flag() { for arg do case $arg in --dry-run) DRY_RUN=1 ;; esac; done; }
+read_dry_run_flag() { for arg do case $arg in --dry-run) DRY_RUN=1 DRY_RUN_ARG=1 ;; esac; done; }
 
 main() {
 	read_dry_run_flag "$@"
@@ -453,7 +473,7 @@ main() {
 	resolve_version
 	artifact_name
 	download_and_verify
-	unpack_bundle
+	unpack_bundle "$@"
 	run_installer "$@"
 }
 

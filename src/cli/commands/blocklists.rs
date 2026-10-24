@@ -2116,7 +2116,7 @@ pub fn format_list_edit_ok(id: &str) -> String {
 }
 
 /// Delete flow success — list removed and daemon reload landed.
-pub const LIST_DELETE_OK: &str = "List '{id}' deleted; reload OK";
+pub const LIST_DELETE_OK: &str = "List '{id}' removed; reload OK";
 
 pub fn format_list_delete_ok(id: &str) -> String {
     LIST_DELETE_OK.replace("{id}", id)
@@ -2124,7 +2124,7 @@ pub fn format_list_delete_ok(id: &str) -> String {
 
 /// Confirm-step mismatch — operator typed something other than the
 /// exact list id, abort the destructive op and bounce to Edit mode.
-pub const LIST_DELETE_CONFIRM_FAILED: &str = "Confirmation failed; list not deleted";
+pub const LIST_DELETE_CONFIRM_FAILED: &str = "Confirmation failed; list not removed";
 
 /// Save / delete completed on disk but the daemon was unreachable for
 /// the hot reload — TOML is durable, daemon will pick up on next start.
@@ -2784,7 +2784,7 @@ fn snapshot_local_import_source_with_test_cap(
 /// its tag axis outright (the struct has only `needs_consent`), the flag
 /// left the clap tree, and the `uncategorized` auto-promotion the asymmetry
 /// rested on no longer runs. A doc naming a flag the binary does not have is
-/// the phantom-verb defect `scripts/check_phantom_verbs.sh` gates for,
+/// the phantom-verb defect,
 /// reached from the other side.
 ///
 /// What still gates an allow-direction list is the **consent** rule

@@ -6,9 +6,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
-use hickory_proto::rr::rdata::{A, AAAA};
+use hickory_proto::rr::rdata::{A, AAAA, PTR};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
-use purge_warden::config::schema::{ConfigV5, Id, ProfileV5};
+use purge_warden::config::schema::{ConfigV5, DeviceV5, Id, ProfileV5};
 use purge_warden::operator_rules::{
     BatchRequest, Operation, PageRequest, RuleAction, TransportLimits, CONTRACT_VERSION,
 };
@@ -670,6 +670,228 @@ async fn primary_bookkeeping_failure_still_serves_dns() {
         "log:\n{log}"
     );
     assert!(!log.contains("CorpusUnprotectedDirectory"), "log:\n{log}");
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+/// Boot a daemon that blocks `domain` from a local list, with `plant`
+/// (name, contents) written into the node corpus directory first.
+#[cfg(feature = "cluster")]
+async fn boot_with_corpus_entry(
+    fixture: &Fixture,
+    domain: &str,
+    plant: Option<(&str, &[u8])>,
+) -> Daemon {
+    use std::os::unix::fs::DirBuilderExt;
+    // Boot reads the catalog from disk before it fetches; seed it to stay offline.
+    purge_warden::lists::catalog::Catalog::fallback()
+        .save_to_disk(&fixture.root.path().join("lists"))
+        .unwrap();
+    import_local_while_stopped(fixture, "e2e-corpus-entry", domain);
+    if let Some((name, contents)) = plant {
+        let corpus = fixture.root.path().join(".warden-node-corpus");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&corpus)
+            .unwrap();
+        std::fs::write(corpus.join(name), contents).unwrap();
+    }
+    let mut daemon = Daemon::spawn(fixture);
+    daemon.wait_ready(fixture).await;
+    assert_blocked(fixture, domain, RecordType::A).await;
+    daemon
+}
+
+/// A corpus cache cleanup that cannot retire an entry is garbage
+/// collection: it must not stop the start or a later reload.
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stray_corpus_cache_entry_still_serves_dns() {
+    const DOMAIN: &str = "stray.e2e-blocklist.test";
+    const NAME: &str = "stray-nas.example";
+    let record = RData::A(A(Ipv4Addr::new(192, 0, 2, 51)));
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let mut daemon =
+        boot_with_corpus_entry(&fixture, DOMAIN, Some(("cache-owner-stray", b""))).await;
+    let log = daemon.log();
+    assert!(log.contains("CorpusUnknownCacheOwner"), "log:\n{log}");
+
+    assert_cli_ok(&fixture.cli(&["local-dns", "add", NAME, "A", "192.0.2.51"]));
+    wait_answer(&fixture, &daemon, NAME, RecordType::A, |m| {
+        m.answers.first().map(|a| &a.data) == Some(&record)
+    })
+    .await;
+    assert_blocked(&fixture, DOMAIN, RecordType::A).await;
+    let log = daemon.log();
+    assert!(!log.contains("reload rejected"), "log:\n{log}");
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+/// A recorded cache that is not JSON withholds the recorded cache, not DNS.
+/// A later reload is still refused on such a host, so none is asserted.
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_primary_cache_record_still_serves_dns() {
+    const DOMAIN: &str = "corrupt-record.e2e-blocklist.test";
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let mut daemon =
+        boot_with_corpus_entry(&fixture, DOMAIN, Some(("primary-cache.json", b"not json"))).await;
+    let log = daemon.log();
+    assert!(
+        log.contains("recorded node list cache unusable"),
+        "log:\n{log}"
+    );
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+/// On a host without a cluster, a corpus store that breaks while the
+/// daemon runs must not reject the next reload.
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corpus_store_broken_after_boot_still_reloads() {
+    use std::os::unix::fs::PermissionsExt;
+    const DOMAIN: &str = "broken-store.e2e-blocklist.test";
+    const NAME: &str = "broken-nas.example";
+    let record = RData::A(A(Ipv4Addr::new(192, 0, 2, 52)));
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let mut daemon = boot_with_corpus_entry(&fixture, DOMAIN, None).await;
+    std::fs::set_permissions(
+        fixture.root.path().join(".warden-node-corpus"),
+        std::fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
+
+    assert_cli_ok(&fixture.cli(&["local-dns", "add", NAME, "A", "192.0.2.52"]));
+    wait_answer(&fixture, &daemon, NAME, RecordType::A, |m| {
+        m.answers.first().map(|a| &a.data) == Some(&record)
+    })
+    .await;
+    assert_blocked(&fixture, DOMAIN, RecordType::A).await;
+    let log = daemon.log();
+    assert!(
+        log.contains("node corpus store unusable")
+            && log.contains("CorpusUnprotectedDirectory")
+            && !log.contains("reload rejected"),
+        "log:\n{log}"
+    );
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+/// Poll `domain` until `want` accepts the answer. A CLI edit only queues
+/// its reload, so the CLI exit does not mean the change is live yet.
+async fn wait_answer(
+    fixture: &Fixture,
+    daemon: &Daemon,
+    domain: &str,
+    record_type: RecordType,
+    want: impl Fn(&Message) -> bool,
+) -> Message {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let message = dns_query(fixture.dns_addr, domain, record_type).await;
+        if want(&message) {
+            return message;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{domain} {record_type}: unexpected answer {message:?}; log:\n{}",
+            daemon.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn assert_cli_ok(output: &Output) {
+    assert!(
+        output.status.success(),
+        "CLI failed; stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A global `warden local-dns add` applies on reload, with no
+/// restart, and the reloads after it still apply. The daemon used to treat
+/// `[local_dns]` as restart-only: the record was not served and every later
+/// reload was refused until a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_local_dns_applies_on_reload_and_later_reloads_still_apply() {
+    const NAME: &str = "nas.example";
+    const DEVICE_NAME: &str = "printer.example";
+    let record = RData::A(A(Ipv4Addr::new(192, 0, 2, 50)));
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let mut daemon = Daemon::spawn(&fixture);
+    daemon.wait_ready(&fixture).await;
+    assert_allowed(&fixture, NAME, RecordType::A).await;
+
+    assert_cli_ok(&fixture.cli(&["local-dns", "add", NAME, "A", "192.0.2.50"]));
+    wait_answer(&fixture, &daemon, NAME, RecordType::A, |m| {
+        m.answers.first().map(|a| &a.data) == Some(&record)
+    })
+    .await;
+    let ptr = dns_query(fixture.dns_addr, "50.2.0.192.in-addr.arpa", RecordType::PTR).await;
+    assert_answer(
+        &ptr,
+        RData::PTR(PTR(Name::from_ascii("nas.example.").unwrap())),
+    );
+    // NODATA for a type the name does not hold, instead of the upstream AAAA.
+    let aaaa = dns_query(fixture.dns_addr, NAME, RecordType::AAAA).await;
+    assert_eq!(aaaa.metadata.response_code, ResponseCode::NoError);
+    assert!(aaaa.answers.is_empty(), "{:?}", aaaa.answers);
+
+    // A later reload applies: the rest of `[local_dns]` and a device
+    // network name, from one hand edit and `warden reload`.
+    let mut config: ConfigV5 =
+        toml::from_str(&std::fs::read_to_string(&fixture.config).unwrap()).unwrap();
+    config.local_dns.nodata_for_missing_types = false;
+    config.local_dns.dynamic_ttl_secs = 77;
+    config.devices.push(DeviceV5 {
+        id: Id::new("printer").unwrap(),
+        display_name: "Printer".into(),
+        ip: Some("192.0.2.60".parse().unwrap()),
+        mac: None,
+        mac_aliases: vec![],
+        profile: None,
+        groups: vec![],
+        owner: None,
+        device_type: None,
+        department: None,
+        notes: None,
+        unfiltered: false,
+        network_name: Some(DEVICE_NAME.into()),
+        network_name_wildcard: false,
+    });
+    std::fs::write(&fixture.config, toml::to_string_pretty(&config).unwrap()).unwrap();
+    assert_cli_ok(&fixture.cli(&["reload"]));
+    let device_a = RData::A(A(Ipv4Addr::new(192, 0, 2, 60)));
+    let device = wait_answer(&fixture, &daemon, DEVICE_NAME, RecordType::A, |m| {
+        m.answers.first().map(|a| &a.data) == Some(&device_a)
+    })
+    .await;
+    assert_eq!(device.answers[0].ttl, 77, "dynamic_ttl_secs must apply");
+    // With the flag off, both the static name and the device name forward
+    // a type they do not hold.
+    assert_allowed(&fixture, NAME, RecordType::AAAA).await;
+    assert_allowed(&fixture, DEVICE_NAME, RecordType::AAAA).await;
+
+    assert_cli_ok(&fixture.cli(&["local-dns", "remove", NAME]));
+    wait_answer(&fixture, &daemon, NAME, RecordType::A, |m| {
+        m.answers.first().map(|a| &a.data) == Some(&RData::A(A(UPSTREAM_A)))
+    })
+    .await;
+    assert!(
+        !daemon.log().contains("config reload rejected"),
+        "log:\n{}",
+        daemon.log()
+    );
     daemon.stop().await;
     upstream_task.abort();
 }

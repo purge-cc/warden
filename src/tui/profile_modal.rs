@@ -2150,7 +2150,7 @@ fn remove_notice(rc: &RemoveConfirm) -> modal_form::NoticeSpec {
         ],
         choices: Vec::new(),
         error: None,
-        hint: "the daemon validator decides — this only asks it to delete".into(),
+        hint: "the daemon validator decides — this only asks it to remove".into(),
         keys: "[y] confirm \u{b7} [n / Esc] cancel".into(),
         actions: Vec::new(),
     }

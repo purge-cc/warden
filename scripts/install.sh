@@ -3,7 +3,8 @@
 # install.sh — purge-warden installer for Debian/Ubuntu and Fedora/RHEL
 #
 # Takes a fresh machine to a running, LAN-filtering DNS server in one step.
-# Run as root from a git clone of the purge-warden repo.
+# Run as root from the unpacked release bundle (or a source checkout, for
+# development).
 #
 # Quick start:
 #   sudo ./scripts/install.sh                      # auto-detect everything
@@ -111,12 +112,26 @@ fi
 
 log() { printf '%s▸%s %s\n' "$C_B" "$C_R" "$*"; }
 ok() { printf '%s✓%s %s\n' "$C_G" "$C_R" "$*"; }
+# For an ok line that reports what a preceding run() did. A dry run did
+# nothing, and its [dry] line already said what would happen.
+ok_after_run() { [[ $DRY_RUN == "true" ]] || ok "$*"; }
 warn() { printf '%s⚠%s %s\n' "$C_Y" "$C_R" "$*" >&2; }
 err() { printf '%s✗%s %s\n' "$C_E" "$C_R" "$*" >&2; }
 step() { printf '\n%s── %s ──%s\n' "$C_B" "$*" "$C_R"; }
 die() {
 	err "$*"
 	exit 1
+}
+
+# The EXIT trap once the log tee runs. Closing fd 1/2 sends the tee EOF, and
+# the wait lets it write the last lines before the installer is gone. Every
+# exit needs it, not only the end of main: a refusal's message is its last
+# lines.
+drain_log_tee() {
+	[[ -n $LOG_TEE_PID ]] || return 0
+	exec 1>&- 2>&-
+	wait "$LOG_TEE_PID" 2>/dev/null || true
+	LOG_TEE_PID=""
 }
 
 # Guard the space-separated form of a value-taking flag.
@@ -144,16 +159,17 @@ die() {
 require_value() {
 	local flag=$1
 	shift
+	# Under get.sh, $0 can be a staged copy deleted on exit: name the kept bundle's.
 	if [[ $# -lt 2 ]]; then
 		err "$flag requires a value"
-		printf '\n  Either: %s%s <value>%s\n  or:     %s%s=<value>%s\n\n  Run: %s --help\n\n' \
-			"$C_B" "$flag" "$C_R" "$C_B" "$flag" "$C_R" "$0"
+		printf '\n  Either: %s%s <value>%s\n  or:     %s%s=<value>%s\n\n  Run: %s%s --help\n\n' \
+			"$C_B" "$flag" "$C_R" "$C_B" "$flag" "$C_R" "${PURGE_BUNDLE_DIR:-$0}" "${PURGE_BUNDLE_DIR:+/scripts/install.sh}"
 		exit 2
 	fi
 	if [[ $2 == --* ]]; then
 		err "$flag requires a value, but the next argument is another flag: $2"
-		printf '\n  Its value was dropped. Use %s%s=<value>%s to keep flag and\n  value in one argument.\n\n  Run: %s --help\n\n' \
-			"$C_B" "$flag" "$C_R" "$0"
+		printf '\n  Its value was dropped. Use %s%s=<value>%s to keep flag and\n  value in one argument.\n\n  Run: %s%s --help\n\n' \
+			"$C_B" "$flag" "$C_R" "${PURGE_BUNDLE_DIR:-$0}" "${PURGE_BUNDLE_DIR:+/scripts/install.sh}"
 		exit 2
 	fi
 }
@@ -170,7 +186,12 @@ MODE=""
 BINARY_PATH=""
 UPGRADE="false"
 DRY_RUN="false"
+PREFLIGHT_ONLY="false"
 YES="false"
+# Decided in preflight, acted on after every refusal (see decide_port_53).
+DISABLE_STUB="false"
+# A fresh install over a config uninstall.sh kept (see check_existing_install).
+ADOPT_CONFIG="false"
 # Saved once during upgrade preflight; later upgrade phases must not resolve
 # the master again after the transaction boundary.
 UPGRADE_CONFIG=""
@@ -190,7 +211,7 @@ LOG_TEE_PID=""
 # and 0 means the transaction completed before the signal was acted on. A
 # signal just before the gate started also leaves $? at 0, so 0 counts only
 # with evidence: the candidate ELF installed and no .s6-old file left.
-trap 'rc=$?; set +e; err "installer failed at line ${BASH_LINENO[0]} (exit $rc)"; if [[ $UPGRADE_TRANSACTION_FINALIZED == "true" ]]; then printf "  The S6 candidate transaction already finalized; the candidate remains installed/running. Do not attempt config rollback or an old-daemon restart; repair this post-commit failure directly.\n" >&2; fi; printf "\n  Last command: %s\n" "${BASH_COMMAND}" >&2; [[ -n $LOG_FILE ]] && printf "  Full log: %s\n" "$LOG_FILE" >&2; [[ $UPGRADE_GATE_RUNNING == "true" ]] || printf "  If reproducible, run with --dry-run first.\n" >&2; printf "  Share the output of:\n    journalctl -u purge-warden -n 50 --no-pager\n\n" >&2; exit $rc' ERR
+trap 'rc=$?; set +e; err "installer failed at line ${BASH_LINENO[0]} (exit $rc)"; if [[ $UPGRADE_TRANSACTION_FINALIZED == "true" ]]; then printf "  The S6 candidate transaction already finalized; the candidate remains installed/running. Do not attempt config rollback or an old-daemon restart; repair this post-commit failure directly.\n" >&2; fi; printf "\n  Last command: %s\n" "${BASH_COMMAND}" >&2; [[ -n $LOG_FILE ]] && printf "  Full log: %s\n" "$LOG_FILE" >&2; printf "  Share the output of:\n    journalctl -u purge-warden -n 50 --no-pager\n\n" >&2; exit $rc' ERR
 on_signal() {
 	local rc=$?
 	if [[ $UPGRADE_GATE_RUNNING == "true" && $UPGRADE_TRANSACTION_FINALIZED != "true" ]]; then
@@ -225,7 +246,8 @@ print_help() {
 Usage: sudo $0 [OPTIONS]
 
 Install purge-warden on Debian 12+ / Ubuntu 22.04+ / Fedora 40+ / RHEL 9+.
-Must be run as root from a git clone of the purge-warden repo.
+Run as root from the unpacked release bundle (or a source checkout, for
+development).
 
 OPTIONS:
   --lan-cidr <cidr[,cidr...]>
@@ -257,15 +279,36 @@ OPTIONS:
                           If neither flag is given, ./target/release/warden
                           is auto-detected when running from a repo clone.
 
-  --upgrade               Update an existing install: stop, replace binary
-                          and unit file, re-apply config patches, restart.
-                          Leaves your edits to config.toml alone.
+  --upgrade               Update an existing install through the upgrade
+                          check: it stops the service, migrates an
+                          older-schema config in one transaction, replaces
+                          the binary and units, then restarts, or refuses
+                          before changing anything. Leaves your edits to
+                          config.toml alone.
 
   --dry-run               Show all actions without making changes.
 
-  --yes, -y               Non-interactive; accept prompts with default answer.
+  --yes, -y               Non-interactive: answer yes to every prompt. That
+                          accepts the terms and, when systemd-resolved holds
+                          port 53, disables its stub listener. Without a
+                          terminal, a host where systemd-resolved holds
+                          port 53 needs --yes.
 
   --help, -h              Show this help and exit.
+
+EXIT STATUS:
+  0   Success.
+  2   Invalid arguments.
+      --upgrade: a prerequisite of the upgrade check is missing or
+      wrong, such as the dig tool or a setting; nothing was changed,
+      the message says which.
+  3   Fresh install: installed, but the service was still loading its
+      blocklists when the wait ended, so DNS was not verified. Nothing
+      failed: watch it with journalctl -u purge-warden -f.
+      --upgrade: the upgrade check refused the new version before
+      anything was changed; the message says why.
+  5   Installed, but DNS resolution or filtering failed verification.
+  Any other non-zero status: refused or failed; the message says which.
 
 EXAMPLES:
   # Simplest: auto-detect LAN + use pre-built binary at target/release/warden
@@ -274,7 +317,10 @@ EXAMPLES:
   # Build from source on the target, explicit LAN CIDR
   sudo $0 --build-from-source --lan-cidr 192.168.1.0/24 --yes
 
-  # Upgrade an existing install (after git pull + cargo build --release)
+  # Upgrade an existing install from the unpacked release bundle
+  sudo $0 --upgrade --binary ./warden
+
+  # ... or from a source checkout, after git pull + cargo build --release
   sudo $0 --upgrade
 
   # Preview without touching anything
@@ -284,13 +330,17 @@ EOF
 
 # Returns 1 for BOTH "the operator declined" and "the read failed". Callers
 # cannot tell those apart, so every caller must establish that /dev/tty is
-# openable before getting here — see the guard in main().
+# openable before getting here — see have_tty().
 confirm() {
 	local prompt="$1" ans
 	printf '%s [y/N] ' "$prompt"
 	read -r ans </dev/tty || return 1
 	[[ $ans =~ ^[Yy] ]]
 }
+
+# Can confirm() read an answer? An actual OPEN of /dev/tty, not `-r` and not
+# `-t 0`: see the terms prompt in main() for why.
+have_tty() { (: </dev/tty) 2>/dev/null; }
 
 run() {
 	if [[ $DRY_RUN == "true" ]]; then
@@ -389,6 +439,13 @@ port_53_holder() {
 	ss -tulnp 2>/dev/null | awk '$5 ~ /:53$/ {print; exit}'
 }
 
+# The ss line for a :53 listener that is not a systemd-resolved stub
+# address, or empty. Turning the stub off frees only 127.0.0.53 and .54, in
+# the scoped and unscoped forms resolved_stub_active matches.
+port_53_other_holder() {
+	ss -tulnp 2>/dev/null | awk '$5 ~ /:53$/ && $5 !~ /^127\.0\.0\.5[34](%[^:]+)?:53$/ {print; exit}'
+}
+
 # The needle must tolerate the INTERFACE SCOPE. `ss` renders a loopback
 # listener as `127.0.0.53%lo:53`, not `127.0.0.53:53` — measured on
 # the lab host (Fedora 44, systemd 259, iproute2 6.17.0), where the
@@ -409,7 +466,7 @@ port_53_holder() {
 # same setting is the thing holding port 53.
 resolved_stub_active() {
 	systemctl is-active --quiet systemd-resolved.service 2>/dev/null || return 1
-	ss -tulnp 2>/dev/null | grep -qE '127\.0\.0\.5[34](%[^:[:space:]]+)?:53'
+	ss -tulnp 2>/dev/null | grep -E '127\.0\.0\.5[34](%[^:[:space:]]+)?:53' >/dev/null
 }
 
 # Silencing the stub listener frees port 53, but it also kills the only
@@ -457,8 +514,8 @@ repoint_resolv_conf_off_stub() {
 	fi
 
 	if [[ $DRY_RUN == "true" ]]; then
-		printf '  %s[dry]%s relink %s → %s\n' \
-			"$C_Y" "$C_R" "$SYSTEM_RESOLV_CONF" "$RESOLVED_UPLINK_RESOLV"
+		printf '  %s[dry]%s after the restart: relink %s → %s, only if it still resolves to %s\n' \
+			"$C_Y" "$C_R" "$SYSTEM_RESOLV_CONF" "$RESOLVED_UPLINK_RESOLV" "$RESOLVED_STUB_RESOLV"
 		return 0
 	fi
 	ln -sf "$RESOLVED_UPLINK_RESOLV" "$SYSTEM_RESOLV_CONF"
@@ -466,6 +523,7 @@ repoint_resolv_conf_off_stub() {
 }
 
 disable_resolved_stub() {
+	step "Phase 3.8: Disable the systemd-resolved stub listener"
 	if [[ $DRY_RUN == "true" ]]; then
 		printf '  %s[dry]%s write %s (DNSStubListener=no)\n' "$C_Y" "$C_R" "$RESOLVED_DROPIN"
 		printf '  %s[dry]%s systemctl restart systemd-resolved\n' "$C_Y" "$C_R"
@@ -481,8 +539,10 @@ disable_resolved_stub() {
 	EOF
 	systemctl restart systemd-resolved.service
 	# Order matters: resolved must have reloaded before we trust the uplink
-	# file, and the symlink must be correct before Phase 2 resolves anything.
+	# file, and the symlink must be correct before Phase 5: warden init reads
+	# the upstream from /etc/resolv.conf.
 	repoint_resolv_conf_off_stub
+	ok "disabled systemd-resolved stub listener"
 }
 
 # On an SELinux host a file's security context is derived from policy for
@@ -527,7 +587,7 @@ open_dns_in_firewall() {
 	fi
 	run firewall-cmd --permanent --add-service=dns
 	run firewall-cmd --reload
-	ok "firewalld: opened 53/tcp + 53/udp in the default zone"
+	ok_after_run "firewalld: opened 53/tcp + 53/udp in the default zone"
 }
 
 # First line of a dig answer that is an ADDRESS rather than dig's prose.
@@ -678,82 +738,24 @@ preflight() {
 	# Network reachability — catches air-gapped hosts and broken DNS before
 	# the package manager wastes 30 seconds on a doomed download. getent uses
 	# the system resolver (pre-installed everywhere) so we don't depend on
-	# curl/dig yet. The host is the one whose packages we are about to fetch:
-	# probing a Debian mirror on Fedora would test a name this install never
-	# resolves again, and pass or fail for the wrong reason.
-	local connectivity_host
+	# curl/dig yet. The host is the one every install needs on any distro:
+	# the first start downloads the blocklists from it, so a host that cannot
+	# resolve it cannot filter. A per-distro mirror table went stale (Alma and
+	# RHEL do not fetch from Fedora's mirrors).
+	local connectivity_host="lists.purge.cc"
 	if [[ $UPGRADE == "true" && $DRY_RUN == "true" ]]; then
 		log "upgrade preview: skipping DNS/network probe (the transaction preview is order-only)"
-	elif [[ $DISTRO_FAMILY == "rhel" ]]; then
-		connectivity_host="mirrors.fedoraproject.org"
-	else
-		connectivity_host="deb.debian.org"
 	fi
 	if [[ $UPGRADE != "true" || $DRY_RUN != "true" ]] && ! timeout 5 getent hosts "$connectivity_host" >/dev/null 2>&1; then
 		err "cannot resolve $connectivity_host"
-		printf '\n  The installer needs internet to fetch %s packages and blocklist catalogs.\n' "$PKG_MGR"
+		printf '\n  The installer needs internet: %s fetches packages, and the first start\n' "$PKG_MGR"
+		printf '  downloads the blocklists from %s.\n' "$connectivity_host"
 		printf '  Check your network: %sip -4 route show%s, %sip -4 addr show%s\n' "$C_D" "$C_R" "$C_D" "$C_R"
 		printf '  Check DNS:          %scat /etc/resolv.conf%s\n\n' "$C_D" "$C_R"
 		exit 1
 	fi
 	if [[ $UPGRADE != "true" || $DRY_RUN != "true" ]]; then
 		ok "DNS and network reachable ($connectivity_host)"
-	fi
-
-	# Detect + resolve port 53 conflict
-	if [[ $UPGRADE != "true" ]]; then
-		# The LAN CIDR only feeds `warden init --allow-from`, so an upgrade
-		# never needs it. Resolve and validate it before the stub listener is
-		# touched: a refused install must leave systemd-resolved as it was.
-		if [[ -z $LAN_CIDR ]]; then
-			local detected
-			detected=$(detect_lan_cidr || true)
-			if [[ -n $detected ]]; then
-				LAN_CIDR="$detected"
-				ok "LAN CIDR auto-detected from default route: $LAN_CIDR"
-			else
-				err "could not auto-detect LAN CIDR"
-				printf '\n  Pass --lan-cidr <cidr>, e.g. --lan-cidr 10.0.0.0/24\n'
-				printf '  You can find your LAN with: ip -4 route show\n\n'
-				exit 1
-			fi
-		fi
-		validate_cidr_list "$LAN_CIDR" ||
-			die "invalid CIDR: $LAN_CIDR (expected a.b.c.d/prefix, or several comma-separated)"
-
-		local p53
-		p53=$(port_53_holder)
-		if [[ -n $p53 ]]; then
-			if resolved_stub_active; then
-				warn "systemd-resolved is holding 127.0.0.53:53 (stub listener)"
-				if [[ $YES == "true" ]] || confirm "Disable the stub listener so purge-warden can bind port 53?"; then
-					disable_resolved_stub
-					ok "disabled systemd-resolved stub listener"
-				else
-					die "cannot proceed while another service holds port 53"
-				fi
-			else
-				err "port 53 is already in use:"
-				printf '\n  %s\n\n' "$p53"
-				printf '  Stop the other service before running this installer.\n'
-				printf '  Common offenders: dnsmasq, bind9, named, pihole, unbound.\n'
-				# systemd-resolved belongs on this list even though the branch
-				# above is supposed to catch it: it is the DEFAULT holder on
-				# Fedora, RHEL and Ubuntu, and the one time this message was
-				# actually read by an operator, resolved was the holder and the
-				# detector had missed it. A message that omits the most likely
-				# culprit sends the reader hunting for daemons that are not
-				# installed.
-				if systemctl is-active --quiet systemd-resolved.service 2>/dev/null; then
-					printf '  systemd-resolved is ACTIVE here and is the likely holder —\n'
-					printf '  check with: %sss -tulnp | grep :53%s\n' "$C_D" "$C_R"
-				fi
-				printf '\n'
-				exit 1
-			fi
-		else
-			ok "port 53 is free"
-		fi
 	fi
 
 	# `warden init --upstream` takes plain-DNS addr:port and nothing else; DoH
@@ -791,8 +793,14 @@ preflight() {
 			ok "found pre-built binary: $BINARY_PATH"
 		else
 			err "no binary available"
-			printf '\n  Either pass --build-from-source to build here,\n'
-			printf '  or build first with: %scd %s && cargo build --release%s\n\n' "$C_D" "$REPO_ROOT" "$C_R"
+			if [[ -f $REPO_ROOT/Cargo.toml ]]; then
+				printf '\n  Either pass --build-from-source to build here,\n'
+				printf '  or build first with: %scd %s && cargo build --release%s\n\n' "$C_D" "$REPO_ROOT" "$C_R"
+			else
+				# A release bundle has no source tree to build.
+				printf '\n  Pass the binary with --binary PATH. In this release bundle:\n'
+				printf '    %ssudo %s %s--binary %s/warden%s\n\n' "$C_B" "$0" "${ORIG_ARGS:+$ORIG_ARGS }" "$REPO_ROOT" "$C_R"
+			fi
 			exit 1
 		fi
 	elif [[ $MODE == "binary" ]]; then
@@ -820,19 +828,117 @@ preflight() {
 	fi
 
 	check_existing_install
+	# The LAN CIDR only feeds `warden init --allow-from`. An upgrade and an
+	# adopted config both keep their config, so neither needs it; hence after
+	# check_existing_install, which decides adoption.
+	if [[ $UPGRADE != "true" && $ADOPT_CONFIG != "true" ]]; then
+		if [[ -z $LAN_CIDR ]]; then
+			local detected
+			detected=$(detect_lan_cidr || true)
+			if [[ -n $detected ]]; then
+				LAN_CIDR="$detected"
+				ok "LAN CIDR auto-detected from default route: $LAN_CIDR"
+			else
+				err "could not auto-detect LAN CIDR"
+				printf '\n  Pass --lan-cidr <cidr>, e.g. --lan-cidr 10.0.0.0/24\n'
+				printf '  You can find your LAN with: ip -4 route show\n\n'
+				exit 1
+			fi
+		fi
+		validate_cidr_list "$LAN_CIDR" ||
+			die "invalid CIDR: $LAN_CIDR (expected a.b.c.d/prefix, or several comma-separated)"
+	fi
+	[[ $UPGRADE == "true" ]] || decide_port_53
 }
 
-# Is there an install here, and is it a WHOLE one? Echoes none | half | full.
+# Who holds port 53, and may the installer free it? Fresh installs only: an
+# upgrade replaces the daemon that already holds it.
+#
+# This only DECIDES. main() disables the stub after every refusal (the
+# existing-install check, the terms, the config lint), so a refused install
+# leaves systemd-resolved as the operator left it. Hence it runs last in
+# preflight.
+decide_port_53() {
+	local p53
+	p53=$(port_53_holder)
+	if [[ -n $p53 ]]; then
+		if resolved_stub_active; then
+			# Before any question: with the stub off, another holder keeps
+			# the port, and the daemon fails only after the host changed.
+			local other
+			other=$(port_53_other_holder)
+			if [[ -n $other ]]; then
+				err "port 53 is already in use:"
+				printf '\n  %s\n\n' "$other"
+				printf '  Turning off the systemd-resolved stub listener would not free it.\n'
+				printf '  Stop the other service before running this installer.\n'
+				printf '  Common offenders: dnsmasq, bind9, named, pihole, unbound.\n\n'
+				exit 1
+			fi
+			warn "systemd-resolved is holding 127.0.0.53:53 (stub listener)"
+			if [[ $YES == "true" ]]; then
+				DISABLE_STUB=true
+			elif [[ $DRY_RUN == "true" ]]; then
+				printf '  %s[dry]%s would ask to disable the systemd-resolved stub listener (a run without a terminal needs --yes)\n' "$C_Y" "$C_R"
+				DISABLE_STUB=true
+			elif ! have_tty; then
+				# confirm() would fail its read and report a "no"; say what
+				# is missing instead.
+				err "no terminal to ask whether to disable the systemd-resolved stub listener — nothing was changed"
+				printf '\n  purge-warden needs port 53, and systemd-resolved holds it with its stub\n'
+				printf '  listener (127.0.0.53:53). Re-run with %s--yes%s to let the installer disable it:\n' "$C_B" "$C_R"
+				printf '    quick start:  %scurl -fsSL https://get.purge.cc | sudo sh -s -- --yes%s\n' "$C_B" "$C_R"
+				printf '    this script:  %ssudo %s %s--yes%s\n' "$C_B" "$0" "${ORIG_ARGS:+$ORIG_ARGS }" "$C_R"
+				printf '  To undo it later, uninstall purge-warden with\n'
+				printf '    %ssudo %s/scripts/uninstall.sh --restore-resolved%s\n\n' "$C_B" "$REPO_ROOT" "$C_R"
+				exit 1
+			elif confirm "Disable the stub listener so purge-warden can bind port 53?"; then
+				DISABLE_STUB=true
+			else
+				err "systemd-resolved still holds port 53 — nothing was changed"
+				printf '\n  purge-warden needs port 53. Run the install again and answer y, or\n'
+				printf '  pass %s--yes%s, to let the installer disable the systemd-resolved stub\n' "$C_B" "$C_R"
+				printf '  listener. To undo it later, uninstall purge-warden with\n'
+				printf '    %ssudo %s/scripts/uninstall.sh --restore-resolved%s\n\n' "$C_B" "$REPO_ROOT" "$C_R"
+				exit 1
+			fi
+		else
+			err "port 53 is already in use:"
+			printf '\n  %s\n\n' "$p53"
+			printf '  Stop the other service before running this installer.\n'
+			printf '  Common offenders: dnsmasq, bind9, named, pihole, unbound.\n'
+			# systemd-resolved belongs on this list even though the branch
+			# above is supposed to catch it: it is the DEFAULT holder on
+			# Fedora, RHEL and Ubuntu, and the one time this message was
+			# actually read by an operator, resolved was the holder and the
+			# detector had missed it. A message that omits the most likely
+			# culprit sends the reader hunting for daemons that are not
+			# installed.
+			if systemctl is-active --quiet systemd-resolved.service 2>/dev/null; then
+				printf '  systemd-resolved is ACTIVE here and is the likely holder —\n'
+				printf '  check with: %sss -tulnp | grep :53%s\n' "$C_D" "$C_R"
+			fi
+			printf '\n'
+			exit 1
+		fi
+	else
+		ok "port 53 is free"
+	fi
+}
+
+# Is there an install here, and is it a WHOLE one? Echoes one of
+# none | user-only | half | config-only | full.
 #
 # `-x $BINARY_DEST || -x $WRAPPER_DEST` because the binary has lived at both:
 # pre-§4.40-exec hosts hold the raw ELF at $WRAPPER_DEST, and a detector that
 # only looks in libexec calls such a box empty and walks into it silently.
 #
-# HALF is the binary and nothing else — no unit, no config at either path, no
-# daemon user. That is precisely what an installer that died after Phase 4
-# leaves behind, and it is the ONE combination where a fresh install is the
-# repair. Every other combination is a real install and keeps the refusal:
-# each of the three other terms is state a fresh run would overwrite.
+# HALF is the binary and nothing else — no unit, no config at either path.
+# That is precisely what an installer that died after Phase 4 leaves behind,
+# and a fresh install is the repair. CONFIG-ONLY is what uninstall.sh leaves
+# without --purge, and a fresh install adopts it. Every other combination
+# with a unit or a config is a real install and keeps the refusal: a fresh
+# run would overwrite it.
 classify_existing_install() {
 	local binary=false unit=false config=false user=false
 
@@ -857,7 +963,14 @@ classify_existing_install() {
 	# It also made `half` unreachable in almost every case it was written for:
 	# `warden init` creates the account in Phase 5, so any run dying after
 	# that point set user=true and never reached the branch that repairs it.
-	if [[ $unit == "true" || $config == "true" ]]; then
+	#
+	# A kept config is adopted only with its account: warden init creates
+	# the account, and a fresh install skips init when a config exists.
+	if [[ $unit == "true" ]]; then
+		printf 'full'
+	elif [[ $config == "true" && $binary == "false" && $user == "true" ]]; then
+		printf 'config-only'
+	elif [[ $config == "true" ]]; then
 		printf 'full'
 	elif [[ $binary == "true" ]]; then
 		printf 'half'
@@ -868,14 +981,60 @@ classify_existing_install() {
 	fi
 }
 
+# uninstall.sh --purge from 0.44.0 or older left the daemon home behind. The
+# account warden init creates next may get the old owner uid, and with it the
+# files. Only warns: the directory may hold something the operator wants.
+warn_orphan_daemon_home() {
+	getent passwd purge-warden >/dev/null 2>&1 && return 0
+	resolve_installed_config >/dev/null && return 0
+	local dir uid owner
+	for dir in /home/purge-warden /home/purge-shield; do
+		[[ -d $dir && ! -L $dir ]] || continue
+		uid=$(stat -c %u -- "$dir") || continue
+		if owner=$(getent passwd "$uid" 2>/dev/null); then
+			warn "$dir belongs to the account ${owner%%:*}"
+			printf '\n  Check its files before you remove anything there.\n\n'
+		else
+			warn "$dir is owned by uid $uid, which no account has"
+			printf '\n  The account this install creates may get uid %s, and with it\n' "$uid"
+			printf '  these files. Keep them if you want them; otherwise remove them:\n'
+			printf '    %ssudo rm -rf --one-file-system %s%s\n' "$C_B" "$dir" "$C_R"
+			if [[ $dir == "/home/purge-warden" ]]; then
+				# The account's own home: under another uid it cannot write there.
+				printf '  If you keep them and the account gets another uid, it cannot write\n'
+				printf '  this home. Then, after the install, run\n'
+				printf '    %ssudo chown -R purge-warden:purge-warden %s%s\n' "$C_B" "$dir" "$C_R"
+			fi
+			printf '\n'
+		fi
+	done
+}
+
 # Decide whether this run may proceed. Split out of preflight so it can be
 # exercised: preflight also detects the distro, resolves a binary source and
 # measures disk, none of which a gate can stand up.
+#
+# The hints name ${PURGE_BUNDLE_DIR:-$REPO_ROOT}: get.sh sets it to the bundle
+# that outlives its run. It is text in a hint, never a path read or run.
+#
+# Read-only, with no prompt: --preflight-only runs it before get.sh swaps
+# the bundle, and a refusal there must leave the host as it was.
 check_existing_install() {
 	if [[ $UPGRADE == "true" ]]; then
 		check_upgrade_prerequisites
 		return 0
 	fi
+
+	# A config path that holds no config (a dangling link, a directory)
+	# resolves to nothing, and Phase 5 would refuse to seed over it after
+	# the stub change. Refuse here, before anything is changed.
+	if ! resolve_installed_config >/dev/null; then
+		local path
+		for path in "$CONFIG_PATH" "$LEGACY_CONFIG_PATH"; do
+			[[ ! -e $path && ! -L $path ]] || die "refusing to seed while a config path exists at $path; inspect or repair it first"
+		done
+	fi
+	warn_orphan_daemon_home
 
 	local state
 	state=$(classify_existing_install)
@@ -910,15 +1069,74 @@ check_existing_install() {
 			"$C_B" "$C_R"
 		return 0
 		;;
+	config-only)
+		ADOPT_CONFIG=true
+		warn "a kept purge-warden config was found, and nothing else is installed"
+		printf '\n  Config:  %s\n' "$(resolve_installed_config)"
+		printf '  Binary:  (missing)\n  Unit:    (missing)\n'
+		printf '\n  This is what uninstall.sh leaves without --purge.\n'
+		printf '  Continuing as a FRESH install that KEEPS this config: it is checked\n'
+		printf '  against the new binary first, and --lan-cidr, --listen, --upstream\n'
+		printf '  and --lists do not change it. The admin token and the list cache\n'
+		if [[ $YES != "true" ]] && have_tty; then
+			printf '  are kept too. To start from scratch instead, answer n at the\n'
+			printf '  prompt and run\n'
+		else
+			printf '  are kept too. To start from scratch instead, run this afterwards\n'
+			printf '  and install again:\n'
+		fi
+		printf '    %s%s/scripts/uninstall.sh --purge%s\n\n' "$C_B" "${PURGE_BUNDLE_DIR:-$REPO_ROOT}" "$C_R"
+		return 0
+		;;
 	esac
 
 	err "an existing purge-warden install was detected"
 	printf '\n  Binary:  %s\n' "$(installed_binary_path)"
 	printf '  Unit:    %s\n' "$([[ -f $UNIT_DEST ]] && echo "$UNIT_DEST" || echo "(missing)")"
 	printf '  Config:  %s\n' "$(resolve_installed_config || echo "(missing)")"
-	printf '\n  To update it, re-run with --upgrade:\n'
-	printf '    %ssudo %s --upgrade%s\n\n' "$C_B" "$0" "$C_R"
-	printf '  To start fresh, run %s%s/scripts/uninstall.sh%s first.\n\n' "$C_B" "$REPO_ROOT" "$C_R"
+	if [[ ! -f $UNIT_DEST && ! -x $BINARY_DEST && ! -x $WRAPPER_DEST ]]; then
+		# Only a config: config-only but for the missing account, which a
+		# fresh install would never create (see classify_existing_install).
+		# Recreate it with the uid that owns the config, so the daemon can
+		# read it. Not uid 0, and not a uid another account holds.
+		local cfg_uid uid_arg=""
+		cfg_uid=$(stat -c %u -- "$(resolve_installed_config)" 2>/dev/null) || cfg_uid=""
+		if [[ $cfg_uid =~ ^[1-9][0-9]*$ ]] && ! getent passwd "$cfg_uid" >/dev/null 2>&1; then
+			uid_arg="--uid $cfg_uid "
+		fi
+		printf '\n  The purge-warden account is missing, so this kept config cannot be\n'
+		printf '  adopted. Recreate the account and run the install again:\n'
+		printf '    %suseradd --system --no-create-home --shell /usr/sbin/nologin %spurge-warden%s\n' \
+			"$C_B" "$uid_arg" "$C_R"
+		printf '  or start from scratch with\n'
+		printf '    %s%s/scripts/uninstall.sh --purge%s\n\n' "$C_B" "${PURGE_BUNDLE_DIR:-$REPO_ROOT}" "$C_R"
+		exit 1
+	fi
+	if ! resolve_installed_config >/dev/null && ! config_may_be_hidden; then
+		# --upgrade refuses a host without a config, and there is none to keep.
+		# A preview that cannot read the config directory is not that host.
+		printf '\n  No config is installed, so --upgrade cannot update it. To reinstall,\n'
+		printf '  run %s%s/scripts/uninstall.sh%s, then this installer again.\n' "$C_B" "${PURGE_BUNDLE_DIR:-$REPO_ROOT}" "$C_R"
+	elif upgrade_layout_complete; then
+		printf '\n  To update it, re-run with --upgrade:\n'
+		# --upgrade needs a binary: get.sh's one-liner brings its own, and a
+		# bundle has no target/release/warden for the default to find.
+		if [[ -n ${PURGE_BUNDLE_DIR:-} ]]; then
+			printf '    %scurl -fsSL https://get.purge.cc | sudo sh -s -- --upgrade%s\n\n' "$C_B" "$C_R"
+		elif [[ -x $REPO_ROOT/warden && ! -f $REPO_ROOT/Cargo.toml ]]; then
+			printf '    %ssudo %s --upgrade --binary %s/warden%s\n\n' "$C_B" "$0" "$REPO_ROOT" "$C_R"
+		else
+			printf '    %ssudo %s --upgrade%s\n\n' "$C_B" "$0" "$C_R"
+		fi
+		printf '  To reinstall and keep the config, run %s%s/scripts/uninstall.sh%s first.\n' "$C_B" "${PURGE_BUNDLE_DIR:-$REPO_ROOT}" "$C_R"
+	else
+		# --upgrade would refuse this layout; uninstall.sh without --purge
+		# leaves the config and the account, which a fresh install adopts.
+		printf '\n  This install is incomplete; --upgrade cannot repair it. To reinstall\n'
+		printf '  and keep the config, run %s%s/scripts/uninstall.sh%s (without --purge),\n' "$C_B" "${PURGE_BUNDLE_DIR:-$REPO_ROOT}" "$C_R"
+		printf '  then this installer again.\n'
+	fi
+	printf '  To start from scratch, run it with %s--purge%s.\n\n' "$C_B" "$C_R"
 	exit 1
 }
 
@@ -1005,6 +1223,18 @@ show_plan() {
 		printf '\n'
 		return 0
 	fi
+	# An adopted config skips `warden init` too.
+	if [[ $ADOPT_CONFIG == "true" ]]; then
+		printf '               (kept from a previous install: --lan-cidr, --listen,\n'
+		printf '               --upstream and --lists are not applied to it)\n'
+	fi
+	if [[ $DISABLE_STUB == "true" ]]; then
+		printf '  Port 53:     disable the systemd-resolved stub listener (%s)\n' "$RESOLVED_DROPIN"
+	fi
+	if [[ $ADOPT_CONFIG == "true" ]]; then
+		printf '  Run user:    purge-warden (existing account, reused)\n\n'
+		return 0
+	fi
 	printf '  LAN CIDR:    %s (→ server.allow_from)\n' "$LAN_CIDR"
 	printf '  Listen on:   %s\n' "$LISTEN"
 	# An empty field here reads as "none", and the truth is the opposite: with
@@ -1041,7 +1271,7 @@ install_runtime_deps() {
 		run apt-get update
 		run apt-get install -y ca-certificates dnsutils
 	fi
-	ok "runtime dependencies installed"
+	ok_after_run "runtime dependencies installed"
 }
 
 install_build_deps() {
@@ -1087,7 +1317,7 @@ install_build_deps() {
 				sh -s -- -y --default-toolchain stable --profile default >&2
 			export PATH="$HOME/.cargo/bin:$PATH"
 		fi
-		ok "rustup installed"
+		ok_after_run "rustup installed"
 	fi
 }
 
@@ -1123,8 +1353,6 @@ install_binary() {
 	restore_selinux_context "$LIBEXEC_DIR" "$BINARY_DEST"
 	if [[ $DRY_RUN != "true" ]]; then
 		ok "installed: $("$BINARY_DEST" --version)"
-	else
-		ok "would install $BINARY_PATH → $BINARY_DEST"
 	fi
 }
 
@@ -1148,6 +1376,47 @@ lint_existing_config() {
 		ok "existing config loads under the new binary: $cfg"
 	else
 		err "existing config at $cfg is not loadable by the new binary"
+		if [[ $ADOPT_CONFIG == "true" ]]; then
+			# The upgrade gate's read-only schema probe. The lint error above
+			# may suggest --upgrade, which needs the binary and units that
+			# uninstall.sh removed.
+			local probe schema="an unknown schema"
+			if probe=$("$BINARY_PATH" migrate v3-to-v4 --from-config "$cfg" --check 2>/dev/null); then
+				case $probe in
+				'config is already schema 4 and valid') schema="schema 4" ;;
+				'schema-3 config is ready for v3-to-v4 migration ('*) schema="schema 3" ;;
+				esac
+			else
+				# Read-only rerun, as the gate does: v3-to-v4 refuses schema 5 with
+				# this prefix, which a test in src/cli/commands/migrate/v3_to_v4.rs pins.
+				probe=$("$BINARY_PATH" migrate v3-to-v4 --from-config "$cfg" --check 2>&1 >/dev/null) || :
+				[[ $probe != *'cannot check schema_version = 5;'* ]] || schema="schema 5"
+			fi
+			if [[ $schema == "schema 5" ]]; then
+				printf '\n  No installer service action has run. This kept config has schema 5,\n'
+				printf '  the schema this install adopts. The lint error above names what to\n'
+				printf '  repair: fix it, then re-run this installer. --upgrade cannot run\n'
+				printf '  here: nothing else of purge-warden is installed.\n'
+			else
+				printf '\n  No installer service action has run. This kept config has %s,\n' "$schema"
+				printf '  and this install adopts only a schema-5 config. --upgrade cannot run\n'
+				printf '  here: nothing else of purge-warden is installed.\n'
+				[[ $schema != "an unknown schema" ]] ||
+					printf '  The lint error above may name what to repair: if it does, fix it,\n  then re-run this installer.\n'
+				if [[ $schema == "schema 4" ]]; then
+					local recovery_doc="${PURGE_BUNDLE_DIR:-$REPO_ROOT}/docs/UPGRADE_RECOVERY.md"
+					printf '  To keep it, migrate it to schema 5 first, then install again: follow\n  %s\n' \
+						"\"Schema-4 config kept by uninstall.sh\" in $recovery_doc."
+				fi
+			fi
+			printf '  To start from scratch instead, run\n'
+			printf '    %s%s/scripts/uninstall.sh --purge%s\n' "$C_B" "$REPO_ROOT" "$C_R"
+			printf '  and install again. It deletes /etc/purge-warden and /var/lib/purge-warden:\n'
+			printf '  the config with its device inventory, the admin token, the list cache,\n'
+			printf '  the statistics and any backups kept in those trees. It also removes the\n'
+			printf '  purge-warden user and its home.\n\n'
+			exit 6
+		fi
 		printf '\n  No installer service action has run. Repair or migrate this config\n'
 		printf '  with its separately reviewed procedure, then re-run this installer.\n\n'
 		exit 6
@@ -1294,7 +1563,7 @@ migrate_admin_token_to_fhs() {
 	ok "migrated admin token: $XDG_TOKEN → $FHS_TOKEN (mode 0600, owner purge-warden)"
 }
 
-# ── Phase 5.6: Daemon-user home directory ─────────────────────────────
+# ── Phase 5.4: Daemon-user home directory ─────────────────────────────
 
 # `warden init` creates purge-warden as a system user, and `useradd
 # --system` does NOT create a home directory — but /etc/passwd still names
@@ -1334,6 +1603,12 @@ ensure_daemon_home() {
 	local home=""
 	home=$(getent passwd purge-warden | cut -d: -f6) || home=""
 	if [[ -z $home ]]; then
+		# In a preview warden init only printed, so its account is missing.
+		if [[ $DRY_RUN == "true" ]]; then
+			printf '  %s[dry]%s after warden init creates purge-warden: create its home (install -d -o purge-warden -g purge-warden -m 0700)\n' \
+				"$C_Y" "$C_R"
+			return 0
+		fi
 		warn "user purge-warden not found — skipping (warden init should have created it)"
 		return 0
 	fi
@@ -1417,22 +1692,36 @@ legacy_purge_shield_present() {
 	return 1
 }
 
+# The layout check_upgrade_prerequisites accepts before it looks at the
+# config: a regular executable libexec ELF and the three regular unit files.
+upgrade_layout_complete() {
+	[[ -f $BINARY_DEST && ! -L $BINARY_DEST && -x $BINARY_DEST ]] && is_elf_binary "$BINARY_DEST" || return 1
+	local unit
+	for unit in "$UNIT_DEST" "$BACKUP_UNIT_DEST" "$BACKUP_TIMER_DEST"; do
+		[[ -f $unit && ! -L $unit ]] || return 1
+	done
+}
+
 check_upgrade_prerequisites() {
 	# An interrupted upgrade transaction keeps the old ELF and unit as .s6-old.
 	local hint=""
 	if [[ -e $BINARY_DEST.s6-old || -L $BINARY_DEST.s6-old || -e $UNIT_DEST.s6-old || -L $UNIT_DEST.s6-old ]]; then
-		local recovery_doc="$REPO_ROOT/docs/UPGRADE_RECOVERY.md"
+		local recovery_doc="${PURGE_BUNDLE_DIR:-$REPO_ROOT}/docs/UPGRADE_RECOVERY.md"
 		hint=". A .s6-old file remains from an upgrade that was killed (SIGKILL, power loss or crash) or failed. First look for a non-empty receipt.json in the newest /var/tmp/purge-warden-v4-to-v5.* directory, created by that upgrade: if one exists, follow \"Manual schema-4 recovery\" in $recovery_doc. Otherwise, if $BINARY_DEST.s6-old --config <master> config lint passes, stop purge-warden-backup.timer, purge-warden-backup.service and purge-warden.service, move $BINARY_DEST.s6-old back to $BINARY_DEST and $UNIT_DEST.s6-old back to $UNIT_DEST (each that exists), put the publication store back from the newest /var/tmp/purge-warden-store.* directory created by that upgrade, only if ls -ld shows it as drwx------ root root and it holds .warden-cluster-publications (see \"Publication store snapshot\" in $recovery_doc), run systemctl daemon-reload, start purge-warden.service and, if systemctl is-enabled reports it enabled, purge-warden-backup.timer, then rerun --upgrade. If lint fails, follow \"End states after exit 75\" in $recovery_doc"
 	fi
+	# Without that evidence, uninstall.sh without --purge keeps the config and
+	# the account, and a fresh install adopts them.
+	local route=""
+	[[ -n $hint ]] || route=". To reinstall and keep the config, run ${PURGE_BUNDLE_DIR:-$REPO_ROOT}/scripts/uninstall.sh (without --purge), then this installer without --upgrade"
 	if [[ ! -f $BINARY_DEST || -L $BINARY_DEST || ! -x $BINARY_DEST ]] || ! is_elf_binary "$BINARY_DEST"; then
 		if [[ -f $WRAPPER_DEST && ! -L $WRAPPER_DEST ]] && is_elf_binary "$WRAPPER_DEST"; then
 			die "--upgrade refuses the pre-libexec raw-ELF layout at $WRAPPER_DEST; perform the separately reviewed legacy layout conversion first"
 		fi
-		die "--upgrade requires the current executable libexec ELF at $BINARY_DEST; this is a binary-only or partial installation requiring inspection (use a fresh install only to repair a true half-install)$hint"
+		die "--upgrade requires the current executable libexec ELF at $BINARY_DEST; this is a binary-only or partial installation requiring inspection (a fresh install repairs only a lone binary, or adopts a config kept by uninstall.sh)$hint$route"
 	fi
 	local required
 	for required in "$UNIT_DEST" "$BACKUP_UNIT_DEST" "$BACKUP_TIMER_DEST"; do
-		[[ -f $required && ! -L $required ]] || die "--upgrade requires the installed regular unit $required; this partial installation requires inspection$hint"
+		[[ -f $required && ! -L $required ]] || die "--upgrade requires the installed regular unit $required; this partial installation requires inspection$hint$route"
 	done
 	[[ -z $hint ]] || die "--upgrade refuses pre-existing .s6-old recovery evidence; nothing was changed$hint"
 	local resolve_rc=0
@@ -1445,7 +1734,8 @@ check_upgrade_prerequisites() {
 		if [[ $DRY_RUN == "true" ]] && config_may_be_hidden; then
 			die "cannot determine the installed master; rerun the preview with sudo"
 		fi
-		die "--upgrade requires one installed regular master config at $CONFIG_PATH or $LEGACY_CONFIG_PATH; this partial installation requires inspection"
+		# Nothing at either path, so no config is lost by starting over.
+		die "--upgrade requires one installed regular master config at $CONFIG_PATH or $LEGACY_CONFIG_PATH; this partial installation requires inspection. To reinstall, run ${PURGE_BUNDLE_DIR:-$REPO_ROOT}/scripts/uninstall.sh, then this installer without --upgrade"
 	fi
 	if legacy_purge_shield_present; then
 		die "--upgrade refuses purge-shield artifacts or stale paths; complete the separately reviewed legacy product/layout conversion first"
@@ -1505,8 +1795,14 @@ ensure_admin_token() {
 
 	local cfg="${1:-}"
 	if [[ -z $cfg ]] && ! cfg=$(resolve_installed_config); then
-		warn "no config found — skipping token generation"
-		return 0
+		# As in prepare_backup_dir: a fresh preview has not created the
+		# config that warden init writes at $CONFIG_PATH.
+		if [[ $DRY_RUN == "true" ]]; then
+			cfg="$CONFIG_PATH"
+		else
+			warn "no config found — skipping token generation"
+			return 0
+		fi
 	fi
 
 	if [[ $DRY_RUN == "true" ]]; then
@@ -1659,7 +1955,7 @@ install_unit() {
 	else
 		run systemctl enable --now purge-warden.service
 	fi
-	ok "purge-warden.service enabled and started"
+	ok_after_run "purge-warden.service enabled and started"
 
 	# ── Auto-backup oneshot + timer (Sprint 4, v0.20.0) ─────────────
 	# The .timer fires every hour; the .service runs `warden config
@@ -1669,7 +1965,7 @@ install_unit() {
 	install_backup_unit_files
 	run systemctl daemon-reload
 	run systemctl enable --now purge-warden-backup.timer
-	ok "purge-warden-backup.timer enabled (hourly wakeup, gated by [backup] auto_interval)"
+	ok_after_run "purge-warden-backup.timer enabled (hourly wakeup, gated by [backup] auto_interval)"
 }
 
 # File-copy half shared by fresh orchestration and the post-finalize upgrade
@@ -1968,11 +2264,14 @@ verify() {
 	# Bounded by the unit's health, not by patience alone: once the service
 	# stops being active there is nothing left to arrive, so stop waiting
 	# instead of spending the rest of the window on a dead daemon.
-	local ceiling=${PURGE_LISTENER_TIMEOUT:-300}
+	#
+	# Real seconds, not loop passes: a pass is a dig of up to 1s plus the
+	# sleep, so counting passes waited up to twice the ceiling.
+	local ceiling=${PURGE_LISTENER_TIMEOUT:-600}
 	log "waiting for DNS listener to accept queries (up to ${ceiling}s; a first run"
 	log "downloads and builds the blocklists before it binds)"
-	local waited=0 listening=false died=false
-	while ((waited < ceiling)); do
+	local start=$SECONDS elapsed=0 listening=false died=false
+	while ((elapsed < ceiling)); do
 		if dig @127.0.0.1 +time=1 +tries=1 +norec localhost >/dev/null 2>&1; then
 			listening=true
 			break
@@ -1982,23 +2281,38 @@ verify() {
 			break
 		fi
 		if [[ $IS_TTY == "true" ]]; then
-			printf '\r  %swaiting…%s %ds' "$C_D" "$C_R" "$waited"
+			printf '\r  %swaiting…%s %ds' "$C_D" "$C_R" "$elapsed"
 		fi
 		sleep 1
-		waited=$((waited + 1))
+		elapsed=$((SECONDS - start))
 	done
+	elapsed=$((SECONDS - start))
 	if [[ $IS_TTY == "true" ]]; then printf '\r\033[K'; fi
+	# Neither failure may fall through to the checks below: they would probe
+	# a closed port and blame upstream.
 	if [[ $listening == "true" ]]; then
-		ok "DNS listener ready (after ${waited}s)"
+		ok "DNS listener ready (after ${elapsed}s)"
 	elif [[ $died == "true" ]]; then
-		warn "purge-warden stopped while starting up — it is not listening.
-    journalctl -u purge-warden -n 50"
+		err "purge-warden stopped while starting up — it is not listening"
+		printf '\n  Find out why: %sjournalctl -u purge-warden -n 50%s\n\n' "$C_D" "$C_R"
+		exit 5
 	else
-		warn "DNS listener not ready after ${ceiling}s. The service is still
-    running, so it is most likely still downloading blocklists on a slow
-    link — watch it finish with:
-      journalctl -u purge-warden -f
-    Raise the wait with PURGE_LISTENER_TIMEOUT=<seconds> if this recurs."
+		# Still running, so still loading. A status of its own (3, see
+		# --help): nothing failed, and the operator can watch it finish.
+		warn "DNS listener not ready after ${elapsed}s, and purge-warden is still running"
+		printf '\n  The first start downloads and builds the blocklists before it answers\n'
+		printf '  DNS; on a slow link that takes longer than this wait. This is not an\n'
+		printf '  upstream failure.\n'
+		printf '    Watch it finish:          %sjournalctl -u purge-warden -f%s\n' "$C_D" "$C_R"
+		printf '    Ready when this answers:  %sdig @127.0.0.1 example.com%s\n' "$C_D" "$C_R"
+		printf '    Then check filtering:     %sdig @127.0.0.1 doubleclick.net%s (expect 0.0.0.0)\n' "$C_D" "$C_R"
+		printf '    Wait longer next time:    %sPURGE_LISTENER_TIMEOUT=<seconds>%s (this run waited %ss)\n' "$C_D" "$C_R" "$elapsed"
+		if [[ -n ${LOG_FILE:-} ]]; then
+			printf '    Full install log:         %s\n' "$LOG_FILE"
+		fi
+		printf '\n  Everything is installed; the DNS checks and the final summary were\n'
+		printf '  skipped. Exit status 3.\n\n'
+		exit 3
 	fi
 
 	# EVERY capture below is protected, and that is the contract of this
@@ -2030,7 +2344,7 @@ verify() {
 	# known-listed domain after the window is a non-filtering install,
 	# which is exactly what this phase exists to catch.
 	log "waiting for first blocklist download + ingest (up to ${BLOCK_VERIFY_TIMEOUT_SECS}s)"
-	local block_raw="" block_ip="" block_waited=0 blocked=false
+	local block_raw="" block_ip="" block_start=$SECONDS block_waited=0 blocked=false
 	while ((block_waited < BLOCK_VERIFY_TIMEOUT_SECS)); do
 		block_raw=$(dig @127.0.0.1 doubleclick.net +short +time=3 2>&1) || true
 		block_ip=$(first_ipv4 "$block_raw") || true
@@ -2043,7 +2357,7 @@ verify() {
 				"$C_D" "$C_R" "$block_waited" "${block_ip:-<no answer>}"
 		fi
 		sleep 5
-		block_waited=$((block_waited + 5))
+		block_waited=$((SECONDS - block_start))
 	done
 	if [[ $IS_TTY == "true" ]]; then printf '\r\033[K'; fi
 	if [[ $blocked != "true" ]]; then
@@ -2438,6 +2752,11 @@ main() {
 				DRY_RUN="true"
 				shift
 				;;
+			# Not in --help: get.sh runs it before it replaces the active bundle.
+			--preflight-only)
+				PREFLIGHT_ONLY="true"
+				shift
+				;;
 			--yes | -y)
 				YES="true"
 				shift
@@ -2448,11 +2767,18 @@ main() {
 				;;
 			*)
 				err "unknown argument: $1"
-				printf '\nRun: %s --help\n\n' "$0"
+				# As in require_value: under get.sh, name the kept bundle's installer.
+				printf '\nRun: %s%s --help\n\n' "${PURGE_BUNDLE_DIR:-$0}" "${PURGE_BUNDLE_DIR:+/scripts/install.sh}"
 				exit 2
 				;;
 		esac
 	done
+
+	# The refusal checks alone, before sudo and the log tee: no host change.
+	if [[ $PREFLIGHT_ONLY == "true" ]]; then
+		check_existing_install
+		exit 0
+	fi
 
 	# Auto-escalate to root via sudo (smoother than "re-run with sudo").
 	# Re-exec with the ORIGINAL argv so the second pass parses the same flags.
@@ -2499,6 +2825,7 @@ main() {
 		# naming them in the trap would undo that at exec. Measured.
 		exec > >(trap '' TTIN TTOU HUP TERM PIPE; exec tee -a "$LOG_FILE") 2>&1
 		LOG_TEE_PID=$!
+		trap drain_log_tee EXIT
 		log "logging to $LOG_FILE"
 	else
 		warn "DRY RUN — no changes will be made"
@@ -2524,7 +2851,7 @@ main() {
 	# logs "aborted by user" and exits 0. A piped install on a headless host
 	# would report success and install nothing. Measured, not theorised.
 	if [[ $YES != "true" && $DRY_RUN != "true" ]]; then
-		if [[ ! -t 0 ]] && ! (: </dev/tty) 2>/dev/null; then
+		if ! have_tty; then
 			warn "no TTY detected — proceeding with defaults (use --yes to silence)"
 		elif ! confirm "Accept these terms and proceed with the install?"; then
 			log "aborted by user"
@@ -2563,6 +2890,9 @@ main() {
 			build_binary
 		fi
 		lint_existing_config
+		if [[ $DISABLE_STUB == "true" ]]; then
+			disable_resolved_stub
+		fi
 		install_binary
 		run_warden_init
 		ensure_daemon_home
@@ -2573,14 +2903,12 @@ main() {
 		install_operator_wrapper
 		verify
 		verify_operator_path
-		print_next_steps
-	fi
-
-	# Drain the tee subprocess so the log captures every byte we wrote.
-	# Closing fd 1/2 sends EOF to the FIFO; wait joins on tee's exit.
-	if [[ -n ${LOG_TEE_PID:-} ]]; then
-		exec 1>&- 2>&-
-		wait "$LOG_TEE_PID" 2>/dev/null || true
+		if [[ $DRY_RUN == "true" ]]; then
+			step "Dry run complete"
+			printf '\n  Nothing on this host was changed. Run the same command without\n  --dry-run to install.\n\n'
+		else
+			print_next_steps
+		fi
 	fi
 }
 

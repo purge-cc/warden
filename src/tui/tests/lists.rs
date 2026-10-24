@@ -667,7 +667,7 @@ fn s53_build_edit_modal_returns_none_when_no_canonical_id() {
 #[test]
 fn s53_edit_field_tab_cycle_wraps_through_button_row() {
     // Variant-A redesign: the Edit-mode collapsed cycle ends on the
-    // Save button (button row Delete → Cancel → Save), not the old
+    // Save button (button row Remove → Cancel → Save), not the old
     // inline Delete row. Walk the full cycle once and land back on
     // DisplayName — guards against a forgotten variant in `cycle()`.
     let mut f = EditField::DisplayName;
@@ -1502,25 +1502,25 @@ fn edit_modal_expanded_reveals_advanced_fields() {
 }
 
 #[test]
-fn edit_modal_add_mode_has_cancel_and_save_but_no_delete_button() {
+fn edit_modal_add_mode_has_cancel_and_save_but_no_remove_button() {
     let s = render_edit_modal_to_string(&build_add_modal());
     assert!(s.contains("Save"), "Save button absent:\n{s}");
     assert!(s.contains("Cancel"), "Cancel button absent:\n{s}");
     assert!(
-        !s.contains("Delete"),
-        "Add mode must not offer a Delete button:\n{s}"
+        !s.contains("  Remove  "),
+        "Add mode must not offer a Remove button:\n{s}"
     );
 }
 
 #[test]
-fn edit_modal_edit_mode_offers_delete_button() {
+fn edit_modal_edit_mode_offers_remove_button() {
     let mut modal = build_add_modal();
     modal.mode = EditModalMode::Edit;
     modal.blocklist_id = "privacy-ads".into();
     let s = render_edit_modal_to_string(&modal);
     assert!(
-        s.contains("Delete"),
-        "Edit mode must offer a Delete button:\n{s}"
+        s.contains("  Remove  "),
+        "Edit mode must offer a Remove button:\n{s}"
     );
 }
 
@@ -1929,7 +1929,7 @@ fn buttons_use_neutral_surfaces_and_highlight_the_focused_action() {
     // with the action colour, and destructive focus uses the red action token.
     let row = modal_form::action_row(
         &[
-            modal_form::Action::new("  Delete  ", true, modal_form::ActionKind::Destructive, ""),
+            modal_form::Action::new("  Remove  ", true, modal_form::ActionKind::Destructive, ""),
             modal_form::Action::new("  Cancel  ", false, modal_form::ActionKind::Neutral, ""),
             modal_form::Action::new("  Save  ", false, modal_form::ActionKind::Primary, ""),
         ],
@@ -1957,7 +1957,7 @@ fn buttons_use_neutral_surfaces_and_highlight_the_focused_action() {
         .iter()
         .find(|span| span.style.bg == Some(T.red_glow))
         .unwrap();
-    assert!(focused.content.contains("Delete"));
+    assert!(focused.content.contains("Remove"));
 }
 
 #[test]

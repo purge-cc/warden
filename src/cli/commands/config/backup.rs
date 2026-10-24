@@ -59,7 +59,7 @@ use crate::config::loader::{self, GuardedLoadFailure};
 use crate::config::migration_journal;
 use crate::config::tree_io::{
     for_each_dir_name, inspect_at, plan_external_directory_from, rename_noreplace_at, same_inode,
-    unlink_at, ExternalDirectoryPlan, PinnedDirectory, TreeIo,
+    unlink_at, CappedRead, ExternalDirectoryPlan, PinnedDirectory, TreeIo,
 };
 use crate::config::write_lock::{self, reserved_component, ConfigReadLock};
 
@@ -634,7 +634,12 @@ fn inventory_directory(
     linked: &mut Vec<(String, std::fs::Metadata)>,
 ) -> anyhow::Result<()> {
     let mut names = Vec::new();
+    let packs = directory.backup_relative() == Path::new("packs");
     for_each_dir_name(directory, |name| {
+        // Admission ignores these and never reads them, so they stay out.
+        if packs && crate::config::custom_list::is_ignored_pack_name(name) {
+            return Ok(());
+        }
         let utf8 = name.to_str().ok_or_else(|| {
             anyhow::anyhow!(
                 "config directory entry {:?} is not valid UTF-8 and cannot be archived",
@@ -882,11 +887,8 @@ enum BackupAdmissionPurpose {
 }
 
 fn admit_backup(guard: &ConfigReadLock) -> anyhow::Result<BackupAdmission> {
-    admit_backup_for(
-        guard,
-        BackupAdmissionPurpose::Archive,
-        &mut std::io::stderr(),
-    )
+    // `create_backup` prints nothing: its caller, the TUI, owns the terminal.
+    admit_backup_for(guard, BackupAdmissionPurpose::Archive, &mut std::io::sink())
 }
 
 fn admit_backup_for(
@@ -898,8 +900,11 @@ fn admit_backup_for(
     let root = master.parent().context("canonical master has no parent")?;
     // Fence admission is fatal; schema diagnostics below remain best effort.
     migration_journal::refuse_normal_access(guard.tree_io())?;
-    crate::config::custom_list::validate_flat_pack_tree_under_tree(guard.tree_io())
+    let packs = crate::config::custom_list::validate_flat_pack_tree_under_tree(guard.tree_io())
         .context("backup refuses an unsupported packs/ tree")?;
+    if let Some(warning) = packs.ignored().warning() {
+        let _ = writeln!(notices, "warning: {warning}");
+    }
     match loader::load_config_v5_with_policy_overlays_under_service_read_guard(
         guard,
         master,
@@ -929,22 +934,39 @@ fn admit_backup_for(
                 "backup refuses an absent canonical master: {}",
                 guard.canonical_master().display()
             );
-            if matches!(purpose, BackupAdmissionPurpose::Archive)
-                || (matches!(purpose, BackupAdmissionPurpose::AutoArchive)
-                    && auto_interval_error.is_none())
-            {
-                let _ = writeln!(
-                    notices,
-                    "warning: {} does not currently load ({} error(s)); the archive captures {} \
+            let warning = match purpose {
+                BackupAdmissionPurpose::Archive => Some(format!(
+                    "{} does not currently load ({} error(s)); the archive captures {} \
                      as it stands, but its coverage was not verified against the declared includes.",
                     master.display(),
                     errs.len(),
                     root.display()
-                );
+                )),
+                BackupAdmissionPurpose::AutoArchive if auto_interval_error.is_none() => {
+                    Some(format!(
+                        "{} does not load ({} error(s)); the scheduled backup is skipped and \
+                         writes nothing. Run `warden config lint` to see every error.",
+                        master.display(),
+                        errs.len()
+                    ))
+                }
+                BackupAdmissionPurpose::AutoArchive | BackupAdmissionPurpose::StateOnly => None,
+            };
+            if let Some(warning) = warning {
+                let _ = writeln!(notices, "warning: {warning}");
                 let _ = writeln!(notices, "  first error: {}", errs[0]);
             }
+            let raw_master = match master_plan.read_original_capped(loader::MAX_TOTAL_BYTES) {
+                Ok(CappedRead::Contents(bytes)) => Some(bytes),
+                _ => None,
+            };
             Ok(BackupAdmission {
-                config: crate::config::schema::BackupConfig::default(),
+                // Only the directory: a tree that does not load never drives
+                // retention or the schedule.
+                config: crate::config::schema::BackupConfig {
+                    dir: Some(unverified_backup_dir(master, raw_master.as_deref())),
+                    ..Default::default()
+                },
                 include_roots: Vec::new(),
                 required_members: vec![master
                     .file_name()
@@ -968,7 +990,7 @@ fn admit_backup_for(
 /// Return the validator's interval diagnostic only when it is the sole
 /// structured config error. This is intentionally based on the typed error
 /// context rather than rendered human prose: all other validation failures
-/// remain recovery-snapshot admissions.
+/// skip a scheduled run and leave a manual backup unverified.
 fn only_auto_interval_validation_error(
     errors: &[crate::config::error::ConfigError],
 ) -> Option<String> {
@@ -1307,20 +1329,54 @@ pub fn list_backups(dir: &Path) -> Vec<BackupEntry> {
     scan_backup_dir(dir).archives
 }
 
-/// Resolve the backup directory for `config_path` by loading the master
-/// best-effort: the `[backup] dir` if the config is loadable, else the
-/// `<config-parent>/backups` default. Best-effort so a broken master can
-/// still be backed up / listed from the default location.
+/// Resolve the backup directory for `config_path`: the `[backup] dir` of a
+/// config that loads, else `unverified_backup_dir` of the raw canonical
+/// master, the directory backup admission uses for that tree, so backup,
+/// restore and the TUI read one directory while the config does not load.
 pub fn resolved_backup_dir(config_path: &Path) -> PathBuf {
-    use crate::config::schema::BackupConfig;
+    use std::io::Read;
     crate::config::loader::load_config_v5(config_path, time::OffsetDateTime::now_utc())
         .map(|loaded| loaded.config.backup.resolve_dir(&loaded.master_path))
         .unwrap_or_else(|_| {
             let canonical = crate::config::write_lock::ConfigTreeIdentity::resolve(config_path)
                 .map(|identity| identity.canonical_master)
                 .unwrap_or_else(|_| config_path.to_path_buf());
-            BackupConfig::default().resolve_dir(&canonical)
+            let raw = std::fs::File::open(&canonical).ok().and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(loader::MAX_TOTAL_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                (bytes.len() as u64 <= loader::MAX_TOTAL_BYTES).then_some(bytes)
+            });
+            unverified_backup_dir(&canonical, raw.as_deref())
         })
+}
+
+/// The backup directory of a master that does not load, from its raw bytes
+/// (`None` when they cannot be read within the loader cap):
+/// - its `[backup] dir`, when that is a non-empty string, as it is;
+/// - `<config-parent>/backups`, when `[backup]` has no `dir`, or the master
+///   holds neither `[backup]` nor `includes`, as for a config that loads;
+/// - else `backups` in the node-local state directory, where a system
+///   install keeps its archives: an include may hold `[backup]`, or the
+///   bytes are not TOML or hold an unusable `backup` or `dir`.
+fn unverified_backup_dir(canonical_master: &Path, raw_master: Option<&[u8]>) -> PathBuf {
+    let parent = canonical_master.parent().unwrap_or_else(|| Path::new("."));
+    let table = raw_master
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| text.parse::<toml::Table>().ok());
+    if let Some(table) = table {
+        match table.get("backup") {
+            Some(toml::Value::Table(backup)) => match backup.get("dir") {
+                Some(toml::Value::String(dir)) if !dir.is_empty() => return PathBuf::from(dir),
+                None => return parent.join("backups"),
+                Some(_) => {}
+            },
+            None if !table.contains_key("includes") => return parent.join("backups"),
+            _ => {}
+        }
+    }
+    crate::config::state_dir::for_config_parent(parent).join("backups")
 }
 
 /// Resolve the newest archive in `config_path`'s configured backup dir,
@@ -1861,7 +1917,7 @@ fn prune_archives_owned(
 ///
 /// Return value is the **process exit code**:
 /// - `0` — backup ran successfully, or (auto only) not due / disabled /
-///   `auto_interval` not set
+///   `auto_interval` not set / the config does not load
 /// - `75` — `EX_TEMPFAIL`, another backup is in flight (lock held)
 /// - `Err(_)` — backup failed (anyhow propagation ⇒ main exits 1)
 ///
@@ -1906,6 +1962,11 @@ pub(crate) fn run_backup_managed_to(
         },
         notices,
     )?;
+    // Restore refuses an archive of a tree that does not load, so the timer
+    // takes none and leaves the failure count alone.
+    if auto_mode && !admission.config_verified && admission.auto_interval_error.is_none() {
+        return Ok(0);
+    }
     let requested_out = match out {
         Some(p) => p.to_path_buf(),
         None => admission.config.resolve_dir(guard.canonical_master()),
@@ -1926,25 +1987,18 @@ pub(crate) fn run_backup_managed_to(
             );
             return Ok(0);
         }
-        if !admission.config_verified {
-            let _ = writeln!(
-                notices,
-                "warning: backup settings could not be verified; attempting a recovery snapshot"
-            );
-        } else {
-            match admission.config.auto_interval_parsed() {
-                Ok(None) => {
-                    let _ = writeln!(notices, "[backup] auto_interval not set; auto-backup off");
-                    return Ok(0);
-                }
-                Ok(Some(value)) => interval = Some(value),
-                Err(e) => {
-                    let _ = writeln!(
-                        notices,
-                        "warning: [backup] auto_interval invalid ({e}); treating as off"
-                    );
-                    return Ok(0);
-                }
+        match admission.config.auto_interval_parsed() {
+            Ok(None) => {
+                let _ = writeln!(notices, "[backup] auto_interval not set; auto-backup off");
+                return Ok(0);
+            }
+            Ok(Some(value)) => interval = Some(value),
+            Err(e) => {
+                let _ = writeln!(
+                    notices,
+                    "warning: [backup] auto_interval invalid ({e}); treating as off"
+                );
+                return Ok(0);
             }
         }
     }
@@ -2345,6 +2399,146 @@ mod tests {
         assert_eq!(resolved_backup_dir(&alias), real.join("backups"));
     }
 
+    /// An `/etc`-shaped config root `etc/` whose node-local state directory
+    /// is the separate `var/`, as on a system install.
+    fn mapped_root() -> (
+        tempfile::TempDir,
+        crate::config::state_dir::TestMapping,
+        PathBuf,
+        PathBuf,
+    ) {
+        let base = tempfile::tempdir().unwrap();
+        let etc = base.path().join("etc");
+        let var = base.path().join("var");
+        std::fs::create_dir(&etc).unwrap();
+        std::fs::create_dir(&var).unwrap();
+        let mapping = crate::config::state_dir::map_for_test(&etc, &var);
+        (base, mapping, etc, var)
+    }
+
+    /// Parses as TOML but does not load: the default profile does not exist.
+    const UNLOADABLE: &str = "[server]\ndefault_profile = \"missing\"\n";
+
+    fn assert_does_not_load(master: &Path) {
+        assert!(
+            loader::load_config_v5(master, time::OffsetDateTime::now_utc()).is_err(),
+            "fixture cannot discriminate: the master loads"
+        );
+    }
+
+    #[test]
+    fn unverified_backup_dir_follows_the_raw_master_rules() {
+        let master = Path::new("/etc/purge-warden/config.toml");
+        let parent = Path::new("/etc/purge-warden/backups");
+        let state = Path::new("/var/lib/purge-warden/backups");
+        let includes = "includes = [\"conf.d/*.toml\"]\n";
+        for (raw, expected) in [
+            (
+                "[backup]\ndir = \"/srv/b\"\n".to_owned(),
+                Path::new("/srv/b"),
+            ),
+            (
+                format!("{includes}[backup]\ndir = \"/srv/b\"\n"),
+                Path::new("/srv/b"),
+            ),
+            ("[backup]\nretention_count = 3\n".to_owned(), parent),
+            (format!("{includes}[backup]\n"), parent),
+            ("schema_version = 5\n".to_owned(), parent),
+            ("not valid toml = [".to_owned(), state),
+            ("backup = 1\n".to_owned(), state),
+            ("[backup]\ndir = \"\"\n".to_owned(), state),
+            ("[backup]\ndir = 7\n".to_owned(), state),
+            (includes.to_owned(), state),
+        ] {
+            assert_eq!(
+                unverified_backup_dir(master, Some(raw.as_bytes())),
+                expected,
+                "{raw:?}"
+            );
+        }
+        assert_eq!(unverified_backup_dir(master, None), state);
+        assert_eq!(
+            unverified_backup_dir(master, Some(&b"[backup]\ndir = \"/srv/\xff\"\n"[..])),
+            state
+        );
+    }
+
+    #[test]
+    fn resolved_backup_dir_reads_the_raw_dir_when_the_config_does_not_load() {
+        let (_base, _mapping, etc, var) = mapped_root();
+        let configured = var.join("configured");
+        let master = write_config(
+            &etc,
+            &format!("schema_version = 5\n[backup]\ndir = {configured:?}\n\n{UNLOADABLE}"),
+        );
+        assert_does_not_load(&master);
+        assert_eq!(resolved_backup_dir(&master), configured);
+    }
+
+    #[test]
+    fn resolved_backup_dir_falls_back_to_the_state_dir_for_an_unparsable_etc_master() {
+        let (_base, _mapping, etc, var) = mapped_root();
+        let master = write_config(&etc, "not valid toml = [");
+        assert_eq!(resolved_backup_dir(&master), var.join("backups"));
+    }
+
+    #[test]
+    fn resolved_backup_dir_uses_the_state_dir_when_an_include_may_hold_backup() {
+        let (_base, _mapping, etc, var) = mapped_root();
+        let master = write_config(
+            &etc,
+            &format!("schema_version = 5\nincludes = [\"conf.d/*.toml\"]\n\n{UNLOADABLE}"),
+        );
+        assert_does_not_load(&master);
+        assert_eq!(resolved_backup_dir(&master), var.join("backups"));
+    }
+
+    #[test]
+    fn resolved_backup_dir_keeps_the_parent_default_for_a_master_without_dir() {
+        for backup in ["", "[backup]\nretention_count = 3\n\n"] {
+            let (_base, _mapping, etc, _var) = mapped_root();
+            let master = write_config(&etc, &format!("schema_version = 5\n{backup}{UNLOADABLE}"));
+            assert_does_not_load(&master);
+            assert_eq!(
+                resolved_backup_dir(&master),
+                etc.join("backups"),
+                "{backup}"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_backup_of_a_broken_config_writes_into_the_configured_dir() {
+        let (_base, _mapping, etc, var) = mapped_root();
+        let configured = var.join("configured");
+        let master = write_config(
+            &etc,
+            &format!("schema_version = 5\n[backup]\ndir = {configured:?}\n\n{UNLOADABLE}"),
+        );
+        let mut notices = Vec::new();
+        let code = run_backup_managed_to(
+            &mut notices,
+            &master,
+            None,
+            false,
+            datetime!(2026-09-06 12:00 UTC),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let archives = list_backups(&configured);
+        assert_eq!(archives.len(), 1);
+        assert!(!etc.join("backups").exists());
+        assert!(!var.join("backups").exists());
+        assert_eq!(latest_archive(&master).unwrap(), archives[0].path);
+        let listing = restore_list_lines(&master).unwrap().join("\n");
+        assert!(
+            listing.contains(&format!("1 restore point(s) in {}", configured.display())),
+            "{listing}"
+        );
+        let notices = String::from_utf8(notices).unwrap();
+        assert!(notices.contains("archive captures"), "{notices}");
+    }
+
     #[test]
     fn an_external_alias_to_the_output_subtree_is_not_archived() {
         for configured in [false, true] {
@@ -2698,7 +2892,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_config_still_gets_manual_and_automatic_recovery_snapshots() {
+    fn invalid_config_gets_a_manual_snapshot_and_no_automatic_one() {
         for auto_mode in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let config = dir.path().join("config.toml");
@@ -2718,11 +2912,14 @@ mod tests {
             )
             .unwrap();
             assert_eq!(code, 0);
-            assert_eq!(list_backups(output.path()).len(), 1);
+            let notices = String::from_utf8(notices).unwrap();
             if auto_mode {
-                assert!(String::from_utf8(notices)
-                    .unwrap()
-                    .contains("attempting a recovery snapshot"));
+                assert!(list_backups(output.path()).is_empty());
+                assert!(notices.contains("warden config lint"), "{notices}");
+                assert!(!notices.contains("archive captures"), "{notices}");
+            } else {
+                assert_eq!(list_backups(output.path()).len(), 1);
+                assert!(notices.contains("archive captures"), "{notices}");
             }
         }
     }
@@ -4033,7 +4230,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_interval_error_with_another_validation_error_still_recovers() {
+    fn auto_interval_error_with_another_validation_error_skips_the_run() {
         let dir = tempfile::tempdir().unwrap();
         let config = write_config(
             dir.path(),
@@ -4056,9 +4253,120 @@ mod tests {
         });
         assert_eq!(notices.0, 0);
         let notices = String::from_utf8(notices.1).unwrap();
-        assert!(notices.contains("archive captures"));
-        assert!(notices.contains("attempting a recovery snapshot"));
-        assert_eq!(list_backups(&output).len(), 1);
+        assert!(notices.contains("warden config lint"), "{notices}");
+        assert!(!notices.contains("archive captures"), "{notices}");
+        assert!(!output.exists(), "a skipped run must not mkdir");
+    }
+
+    #[test]
+    fn auto_run_on_a_broken_config_writes_nothing_and_keeps_the_failure_count() {
+        let (_base, _mapping, etc, var) = mapped_root();
+        let configured = var.join("configured");
+        let master = write_config(
+            &etc,
+            &format!(
+                "schema_version = 5\n[backup]\ndir = {configured:?}\nauto_interval = \"1h\"\n\n{UNLOADABLE}"
+            ),
+        );
+        let seeded = AutoState {
+            consecutive_failures: 1,
+            last_attempt: Some(datetime!(2026-05-28 10:00:00 UTC)),
+            last_outcome: Some(AutoOutcome::Err {
+                message: "seeded".into(),
+            }),
+            disabled: false,
+        };
+        save_auto_state(&configured, &seeded).unwrap();
+        let state_before = std::fs::read(configured.join(STATE_FILE)).unwrap();
+
+        let mut notices = Vec::new();
+        let code = run_backup_managed_to(
+            &mut notices,
+            &master,
+            None,
+            true,
+            datetime!(2026-05-28 12:00:00 UTC),
+        )
+        .unwrap();
+
+        assert_eq!(code, 0);
+        assert_eq!(
+            std::fs::read(configured.join(STATE_FILE)).unwrap(),
+            state_before
+        );
+        let names = std::fs::read_dir(&configured)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [STATE_FILE], "no archive, lock or private file");
+        assert!(!etc.join("backups").exists());
+        assert!(!var.join("backups").exists());
+        let notices = String::from_utf8(notices).unwrap();
+        let warnings = notices
+            .lines()
+            .filter(|line| line.starts_with("warning:"))
+            .collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 1, "{notices}");
+        assert!(warnings[0].contains("warden config lint"), "{notices}");
+        assert!(!notices.contains("archive captures"), "{notices}");
+        assert!(!notices.contains("auto-backup off"), "{notices}");
+    }
+
+    #[test]
+    fn auto_run_on_a_broken_config_skips_before_an_unusable_dir() {
+        let (_base, _mapping, etc, var) = mapped_root();
+        let file = var.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let unusable = file.join("backups");
+        let master = write_config(
+            &etc,
+            &format!("schema_version = 5\n[backup]\ndir = {unusable:?}\n\n{UNLOADABLE}"),
+        );
+        let mut notices = Vec::new();
+        let code = run_backup_managed_to(
+            &mut notices,
+            &master,
+            None,
+            true,
+            datetime!(2026-05-28 12:00:00 UTC),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        assert!(!etc.join("backups").exists());
+    }
+
+    #[test]
+    fn backup_notices_name_ignored_pack_entries_left_out_of_the_archive() {
+        for auto_mode in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = write_config(
+                dir.path(),
+                "schema_version = 5\n[backup]\nauto_interval = \"1h\"\n\n[upstream]\nservers = [\"192.0.2.1:53\"]\n",
+            );
+            std::fs::create_dir(dir.path().join("packs")).unwrap();
+            std::fs::write(dir.path().join("packs/.x.txt.swp"), b"swap\n").unwrap();
+            let output = tempfile::tempdir().unwrap();
+            let mut notices = Vec::new();
+            let code = run_backup_managed_to(
+                &mut notices,
+                &config,
+                Some(output.path()),
+                auto_mode,
+                datetime!(2026-05-28 12:00:00 UTC),
+            )
+            .unwrap();
+            assert_eq!(code, 0);
+            let notices = String::from_utf8(notices).unwrap();
+            let line = format!(
+                "warning: {}: packs/.x.txt.swp.",
+                crate::config::custom_list::IGNORED_PACK_ENTRIES
+            );
+            assert_eq!(notices.matches(&line).count(), 1, "{notices}");
+            let archives = list_backups(output.path());
+            assert_eq!(archives.len(), 1, "auto {auto_mode}");
+            assert!(!archive_listing(&archives[0].path).contains(".x.txt.swp"));
+        }
     }
 
     #[test]
@@ -4809,6 +5117,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reset_auto_failure_on_a_broken_config_uses_the_configured_dir() {
+        let (_base, _mapping, etc, var) = mapped_root();
+        let configured = var.join("configured");
+        let master = write_config(
+            &etc,
+            &format!("schema_version = 5\n[backup]\ndir = {configured:?}\n\n{UNLOADABLE}"),
+        );
+        let seeded = AutoState {
+            consecutive_failures: 3,
+            disabled: true,
+            ..Default::default()
+        };
+        save_auto_state(&configured, &seeded).unwrap();
+
+        run_reset_auto_failure_at(&master, datetime!(2026-05-28 12:00:00 UTC)).unwrap();
+
+        let reset = load_auto_state(&configured);
+        assert_eq!(reset.consecutive_failures, 0);
+        assert!(!reset.disabled);
+        assert!(list_backups(&configured).is_empty());
+        assert!(!etc.join("backups").exists());
+        assert!(!var.join("backups").exists());
+    }
+
     // ── latest_archive (restore --latest ergonomic) ────────────────
 
     #[test]
@@ -5275,13 +5608,12 @@ mod tests {
             ),
         )
         .unwrap();
-        // Without this the fixture is vacuous: an unloadable master falls
-        // back to `<config-parent>/backups`, which is the directory the
-        // rollback copy is already in.
+        // Without this the fixture is vacuous: a listing of
+        // `<config-parent>/backups` finds the rollback copy anyway.
         assert_eq!(
             resolved_backup_dir(&config),
             elsewhere.path(),
-            "fixture cannot discriminate: the master did not load"
+            "fixture cannot discriminate: the configured dir is not the one resolved"
         );
 
         let beside = home.path().join("backups");

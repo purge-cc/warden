@@ -620,7 +620,7 @@ pub enum EcsMode {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DotUpstreamConfig {
     /// Number of persistent TLS connections per DoT server. Default 4
-    /// — two orders of magnitude below an RPi's fd budget and enough
+    /// — two orders of magnitude below a small device's fd budget and enough
     /// to hide the serialisation tax on busy LANs. Must be ≥ 1.
     #[serde(default = "default_dot_pool_size")]
     pub pool_size: usize,
@@ -903,7 +903,7 @@ pub struct CacheConfig {
     /// Minimum hits within a window for a domain to enter the prefetch set.
     #[serde(default = "default_cache_prefetch_tracker_min_hits")]
     pub prefetch_tracker_min_hits: u32,
-    /// Soft cap on tracked domains. Sized for Pi Zero 2 W (512 MB RAM)
+    /// Soft cap on tracked domains. Sized for 512 MB devices
     /// at the default; bump on bigger boxes.
     #[serde(default = "default_cache_prefetch_tracker_max_pool_size")]
     pub prefetch_tracker_max_pool_size: u32,
@@ -1171,7 +1171,7 @@ pub struct TrackingConfig {
     pub retention_days: u32,
     /// How much to log per query. `All` logs everything (desktop /
     /// server default). `BlockedOnly` logs only queries whose result
-    /// is `BLOCKED` — the Pi-recommended setting. `Sampled` always
+    /// is `BLOCKED` — the small-device recommended setting. `Sampled` always
     /// logs blocked queries and a fraction (`allowed_rate`) of allowed
     /// queries.
     #[serde(default)]
@@ -1219,7 +1219,7 @@ pub enum LogMode {
     /// Log every query. Desktop / server default.
     #[default]
     All,
-    /// Log only queries whose `result == "BLOCKED"`. Pi-recommended.
+    /// Log only queries whose `result == "BLOCKED"`. Recommended on small devices.
     BlockedOnly,
     /// Log all blocked queries and a fraction of allowed queries at
     /// the given rate. Validator requires `0.0 <= allowed_rate <= 1.0`.

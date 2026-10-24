@@ -73,7 +73,7 @@ use tracing_subscriber::{EnvFilter, Layer};
 
 /// Entries retained in the ring. At ~120 bytes per entry (a `String` plus
 /// its header, a timestamp, a `&'static str` and a discriminant) this is
-/// roughly 120 KB resident — small enough to keep on a Pi Zero, deep
+/// roughly 120 KB resident — small enough for a 512 MB device, deep
 /// enough that the operator can scroll a boot sequence and its aftermath.
 pub const LOG_RING_CAPACITY: usize = 1000;
 

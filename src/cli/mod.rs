@@ -75,11 +75,14 @@ pub enum Commands {
         /// Run as background daemon
         #[arg(long)]
         daemon: bool,
-        /// Boot with a hardcoded safe config (127.0.0.1:5335, no
-        /// filtering, IPC enabled) — used to recover control of a daemon
-        /// whose on-disk config is broken. Every query is REFUSED, so no
-        /// upstream is ever contacted.
-        /// Ignores every file under the config directory.
+        /// Boot a recovery daemon on 127.0.0.1:5335 that serves no DNS:
+        /// every query is REFUSED and no upstream is contacted. Use it to
+        /// regain CLI and IPC control while you fix a broken config.
+        ///
+        /// Ignores the on-disk policy (config files, packs and lists).
+        /// Still reads `secrets.toml` and the config tree, runs one
+        /// operator-rule recovery pass on that tree, and writes the PID
+        /// file, the runtime lease and the audit log.
         #[arg(long)]
         safe_mode: bool,
     },
@@ -976,7 +979,8 @@ pub enum ConfigAction {
         /// Scheduled-backup mode used by the `purge-warden-backup.timer`
         /// systemd unit. Honours `[backup] auto_interval`,
         /// `disable_after_failures`, and the `.auto_state` file; exits
-        /// 0 if not due / disabled / `auto_interval` is unset.
+        /// 0 if not due / disabled / `auto_interval` is unset / the config
+        /// does not load.
         #[arg(long, conflicts_with = "out")]
         auto: bool,
         /// Clear the auto-disable latch + failure counter in

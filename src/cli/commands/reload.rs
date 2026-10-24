@@ -93,10 +93,12 @@ fn report_standalone_reload(outcome: &ReloadOutcome) {
         ReloadOutcome::ReloadFailed(msg) => {
             eprintln!(
                 "reload refused by the daemon ({msg}). The running config is \
-                 unchanged. Check `journalctl -u purge-warden`, then try \
-                 `systemctl reload purge-warden` — it enters the same reload \
-                 through SIGHUP instead of IPC. Escalate to `restart` only if \
-                 that fails too: it stops DNS until the lists reload."
+                 unchanged. Check `journalctl -u purge-warden`. If it shows \
+                 `reload requires daemon restart`, only `systemctl restart \
+                 purge-warden` applies the change: `systemctl reload` is refused \
+                 the same way. Otherwise try `systemctl reload purge-warden` — it \
+                 enters the same reload through SIGHUP instead of IPC. A restart \
+                 stops DNS until the lists reload."
             );
         }
     }

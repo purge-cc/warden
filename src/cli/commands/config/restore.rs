@@ -763,6 +763,15 @@ pub fn run_restore(
                 } else {
                     println!("sent SIGHUP — daemon activation is pending");
                 }
+                // The CLI cannot see the daemon's start-time values, so this
+                // is conditional; the journal line is the proof.
+                println!(
+                    "note: if the restored config changes a setting that applies only \
+                     at daemon start (for example the listen address, cache, API, \
+                     tracking retention or a security enabled flag), the daemon refuses \
+                     this reload and every later one until `systemctl restart \
+                     purge-warden`. The journal then shows `reload requires daemon restart`."
+                );
             }
             Ok(0)
         }
@@ -1474,7 +1483,7 @@ servers = ["192.0.2.1:53"]
     }
 
     #[test]
-    fn restore_rejects_a_nested_pack_tree_before_touching_live_state() {
+    fn restore_never_promotes_a_nested_staged_pack_entry() {
         let src = tempfile::tempdir().unwrap();
         let src_config = src.path().join("config.toml");
         std::fs::write(
@@ -1489,22 +1498,82 @@ servers = ["192.0.2.1:53"]
 
         let live = tempfile::tempdir().unwrap();
         let live_config = live.path().join("config.toml");
-        let before = format!("{BASE}\n# live sentinel\n");
-        std::fs::write(&live_config, &before).unwrap();
+        std::fs::write(&live_config, format!("{BASE}\n# live sentinel\n")).unwrap();
 
-        let error = restore_archive(&live_config, &archive)
-            .expect_err("a nested pack tree must be refused");
-        assert!(error.to_string().contains("unsupported staged packs/ tree"));
-        assert_eq!(std::fs::read_to_string(&live_config).unwrap(), before);
-        assert_no_restore_artifacts(live.path());
+        assert!(matches!(
+            restore_archive(&live_config, &archive).unwrap(),
+            RestoreOutcome::Restored { changed: true, .. }
+        ));
+        assert!(live.path().join("packs/mine.txt").is_file());
         assert!(
-            std::fs::read_dir(live.path()).unwrap().all(|entry| !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains("pre-restore")),
-            "preflight must run before any live recovery artifact is created"
+            !live.path().join("packs/sub").exists(),
+            "an entry that is not a pack was promoted into the live config dir"
         );
+    }
+
+    #[test]
+    fn backup_leaves_ignored_pack_entries_out_of_the_archive() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let src = tempfile::tempdir().unwrap();
+        let config = src.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!("{BASE}\n[[custom_lists]]\nid = \"mine\"\n"),
+        )
+        .unwrap();
+        let packs = src.path().join("packs");
+        std::fs::create_dir_all(packs.join("sub")).unwrap();
+        std::fs::write(packs.join("mine.txt"), b"||ads.example.test^\n").unwrap();
+        std::fs::write(packs.join(".mine.txt.swp"), b"swap\n").unwrap();
+        std::fs::write(packs.join("sub/f"), b"nested\n").unwrap();
+        std::fs::write(packs.join(OsStr::from_bytes(b"\xffstray")), b"not UTF-8\n").unwrap();
+
+        let archive = run_backup(&config, None).expect("ignored entries must not fail backup");
+        let output = std::process::Command::new("tar")
+            .arg("-tzf")
+            .arg(&archive)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let listing = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            listing.lines().any(|line| line == "packs/mine.txt"),
+            "{listing}"
+        );
+        for left_out in [".mine.txt.swp", "packs/sub", "stray"] {
+            assert!(
+                !listing.contains(left_out),
+                "{left_out} archived: {listing}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_keeps_a_live_editor_file_in_packs() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("config.toml"), BASE).unwrap();
+        let (_output, archive) = raw_archive(source.path());
+
+        let live = tempfile::tempdir().unwrap();
+        let live_config = live.path().join("config.toml");
+        std::fs::write(
+            &live_config,
+            format!("{BASE}\n[[custom_lists]]\nid = \"mine\"\n"),
+        )
+        .unwrap();
+        std::fs::create_dir(live.path().join("packs")).unwrap();
+        std::fs::write(live.path().join("packs/mine.txt"), b"||ads.example.test^\n").unwrap();
+        let swap = live.path().join("packs/.mine.txt.swp");
+        std::fs::write(&swap, b"swap\n").unwrap();
+
+        assert_eq!(run_restore(&live_config, &archive, None).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&live_config).unwrap(), BASE);
+        assert!(
+            !live.path().join("packs/mine.txt").exists(),
+            "the previously declared pack must go with its declaration"
+        );
+        assert_eq!(std::fs::read(&swap).unwrap(), b"swap\n");
     }
 
     #[test]
@@ -2122,7 +2191,7 @@ servers = ["192.0.2.1:53"]
                     seen.set(count);
                     if count == 3 {
                         std::fs::create_dir_all(&packs).unwrap();
-                        std::fs::create_dir(packs.join("late-subtree")).unwrap();
+                        std::fs::create_dir(packs.join("late.txt")).unwrap();
                     }
                 }
             },
@@ -2136,7 +2205,7 @@ servers = ["192.0.2.1:53"]
         );
         assert_eq!(events.get(), 3);
         assert_eq!(std::fs::read_to_string(&master).unwrap(), current);
-        assert!(live.path().join("packs/late-subtree").is_dir());
+        assert!(live.path().join("packs/late.txt").is_dir());
         assert!(!live.path().join(migration_journal::TXN_DIR_NAME).exists());
     }
 

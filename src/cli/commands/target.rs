@@ -494,8 +494,7 @@ pub fn slug_id(name: &str) -> Result<String, String> {
 /// whose `<class>.d/` predates the `includes` line that should declare it.
 /// Dropping the convention would have turned this widening into a
 /// regression for both. That union is the single sanctioned owner-lookup
-/// use of the directory convention in the tree — see
-/// `scripts/check_no_hardcoded_include_dirs.sh`.
+/// use of the directory convention in the tree.
 ///
 /// The master is always first, so callers keep master-before-slice
 /// precedence (`rule undo` depends on it). Convention
@@ -816,7 +815,7 @@ pub fn client_to_v1_value(client: &crate::config::settings::ClientConfig, id: &s
 ///
 /// ## Why this is prose and not a lint
 ///
-/// `scripts/check_no_hardcoded_include_dirs.sh` fences the sibling rule
+/// A source lint fences the sibling rule
 /// ("which file owns X?") lexically, because every violation of it names
 /// a `.d` directory and a grep can find a string. Rule 1 has no such
 /// marker: `contains_key` on a merged

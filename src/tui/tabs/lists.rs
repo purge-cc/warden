@@ -1326,7 +1326,7 @@ fn format_short_timestamp(rfc3339: &str) -> String {
     }
 }
 
-// ── List edit modal (60×22 centered, 11 fields + delete) ────────────
+// ── List edit modal (60×22 centered, 11 fields + remove) ────────────
 
 /// Build the list edit modal from the focused row + the cached
 /// schema entry.
@@ -2237,7 +2237,7 @@ fn build_edit_modal_from_blocklist(
 // ── Variant-A modal-ecosystem redesign ──────────────────────────────
 // The Lists edit modal is the operator-validated reference for Archetype
 // F: banded title + one-line description, named sections, a per-field
-// focus hint and a Delete / Cancel / Save action row, while keeping
+// focus hint and a Remove / Cancel / Save action row, while keeping
 // Lists' own interaction model (↹/↑↓ move · ←/→ change values · Ctrl+S
 // save) and its real terminal cursor.
 //
@@ -2591,13 +2591,13 @@ fn edit_form_body(
         hint(EditField::Enabled),
     );
 
-    // [Delete|Discard] · Cancel · Save. Delete drops out in Add mode —
-    // nothing to delete yet.
+    // [Remove|Discard] · Cancel · Save. Remove drops out in Add mode —
+    // nothing to remove yet.
     let mut actions: Vec<modal_form::Action> = Vec::with_capacity(3);
     if !matches!(modal.mode, EditModalMode::Add) {
         let del_label = match modal.mode {
             EditModalMode::Promote { .. } => "  Discard  ",
-            _ => "  Delete  ",
+            _ => "  Remove  ",
         };
         actions.push(
             modal_form::Action::new(
@@ -2715,7 +2715,7 @@ const TYPED_PROMPT_COL: u16 = 2;
 /// silently, since there is no focus target to scroll it back.
 ///
 /// The tail spends nothing on a key legend because the two action labels
-/// *are* the keys (`Esc Back`, `Enter Delete`) — a second row restating
+/// *are* the keys (`Esc Back`, `Enter Remove`) — a second row restating
 /// them is what would have to be paid for out of the input row.
 ///
 /// `+ N more` keeps a row of its own rather than riding the names row:
@@ -2779,7 +2779,7 @@ fn delete_notice(
         choices: Vec::new(),
         error: modal.error_message.clone(),
         hint: if modal.submitting {
-            "deleting\u{2026}".to_string()
+            "removing\u{2026}".to_string()
         } else {
             "nothing is written unless what you type matches exactly".to_string()
         },
@@ -2791,7 +2791,7 @@ fn delete_notice(
             modal_form::Action::new("  Esc Back  ", false, modal_form::ActionKind::Neutral, "")
                 .on_key(crossterm::event::KeyCode::Esc),
             modal_form::Action::new(
-                "  Enter Delete  ",
+                "  Enter Remove  ",
                 false,
                 modal_form::ActionKind::Destructive,
                 "",

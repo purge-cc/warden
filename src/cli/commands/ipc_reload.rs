@@ -216,10 +216,12 @@ pub fn report_reload_outcome(outcome: &ReloadOutcome) {
         ReloadOutcome::ReloadFailed(msg) => {
             eprintln!(
                 "warning: change landed on disk but the daemon rejected the reload \
-                 ({msg}). Check `journalctl -u purge-warden`, then try \
-                 `systemctl reload purge-warden` — it enters the same reload \
-                 through SIGHUP instead of IPC. Escalate to `restart` only if \
-                 that fails too: it stops DNS until the lists reload."
+                 ({msg}). Check `journalctl -u purge-warden`. If it shows `reload \
+                 requires daemon restart`, only `systemctl restart purge-warden` \
+                 applies the change: `systemctl reload` is refused the same way. \
+                 Otherwise try `systemctl reload purge-warden` — it enters the \
+                 same reload through SIGHUP instead of IPC. A restart stops DNS \
+                 until the lists reload."
             );
         }
     }

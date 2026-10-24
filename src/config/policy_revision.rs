@@ -11,7 +11,9 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::custom_list::{pack_path, PackOverlay, MAX_PACK_BYTES, MAX_PACK_MEMBERS};
+use super::custom_list::{
+    is_ignored_pack_name, pack_path, PackOverlay, MAX_PACK_BYTES, MAX_PACK_MEMBERS,
+};
 use super::loader::{self, LoadedConfig, LoadedConfigV5, LoaderOverlay, MAX_TOTAL_BYTES};
 use super::schema::Id;
 use super::tree_io::{for_each_dir_name, CappedRead, TreeIo};
@@ -726,6 +728,9 @@ fn inspect_pack_directory(
 
     let mut orphans = Vec::new();
     for_each_dir_name(&directory, |name| {
+        if is_ignored_pack_name(name) {
+            return Ok(());
+        }
         let path = PathBuf::from("packs").join(name);
         validate_flat_pack_path(&path)?;
         let plan = tree.plan_root_file_no_follow(&path)?;
@@ -1024,6 +1029,26 @@ mod tests {
         let after = capture_loaded_policy_revision(&guard, &fixture.loaded).unwrap();
         assert_eq!(before.revision(), after.revision());
         assert_eq!(after.orphan_packs(), &[PathBuf::from("packs/orphan.txt")]);
+    }
+
+    #[test]
+    fn revision_capture_ignores_editor_files_in_packs() {
+        let fixture = fixture(&["night"]);
+        let packs = fixture.root.path().join("packs");
+        fs::create_dir_all(packs.join("sub")).unwrap();
+        fs::write(packs.join("night.txt"), b"||ads.example.test^\n").unwrap();
+        fs::write(packs.join(".night.txt.swp"), b"swap").unwrap();
+        fs::write(packs.join("sub/inner.txt"), b"nested").unwrap();
+        let guard = acquire_for_write(&fixture.master).unwrap();
+
+        let snapshot = capture_loaded_policy_revision(&guard, &fixture.loaded)
+            .expect("entries that are not packs must not fail the capture");
+        assert!(
+            snapshot.orphan_packs().is_empty(),
+            "{:?}",
+            snapshot.orphan_packs()
+        );
+        assert_eq!(snapshot.inventory().members().len(), 2);
     }
 
     #[test]

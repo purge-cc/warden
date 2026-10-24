@@ -6,7 +6,7 @@
 //! (RFC 9250 §4), reusing the pooled connection.
 //!
 //! Feature-gated behind `doq` (default OFF) so the quinn QUIC stack never
-//! bloats the default or Raspberry Pi binary.
+//! bloats the default or aarch64 binary.
 //!
 //! TLS setup is shared with DoT (`super::install_ring_crypto_provider_once` +
 //! `super::webpki_root_store`): same ring crypto provider, same bundled webpki

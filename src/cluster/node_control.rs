@@ -464,6 +464,12 @@ pub trait NodeListenerControl: Send + Sync {
         Ok(None)
     }
     async fn prepare(&self, spec: NodeListenerSpec) -> anyhow::Result<()>;
+    /// Bring a stored listener back at start. A transport may accept an
+    /// address the host does not hold yet (a late DHCP lease); operations
+    /// use `prepare`.
+    async fn restore(&self, spec: NodeListenerSpec) -> anyhow::Result<()> {
+        self.prepare(spec).await
+    }
     async fn retire(&self, endpoint: SocketAddr) -> anyhow::Result<()>;
 }
 

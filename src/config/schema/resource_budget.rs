@@ -10,7 +10,7 @@
 //!   load spikes.
 //! - `rss_warn_mb` — RSS threshold (megabytes) above which the Dashboard
 //!   colourises the Resources row yellow (>80%) or red (>100%). Default
-//!   is 50% of `/proc/meminfo` `MemTotal` (the conservative, Pi-class
+//!   is 50% of `/proc/meminfo` `MemTotal` (the conservative, small-device
 //!   friendly choice), falling back to 256 MB if `/proc/meminfo` is
 //!   unreadable. Validator enforces `rss_warn_mb >= 1`.
 //!
@@ -40,7 +40,7 @@ fn default_rss_warn_mb() -> u64 {
 
 /// 50% of `/proc/meminfo:MemTotal` in megabytes, falling back to 256 MB
 /// if the file is unreadable or malformed. The 50% factor is the
-/// conservative, Pi-class friendly default, favouring early warning over
+/// conservative, small-device friendly default, favouring early warning over
 /// headroom.
 ///
 /// Floored at 1 MB: a host reporting `MemTotal < 2048 kB` would otherwise

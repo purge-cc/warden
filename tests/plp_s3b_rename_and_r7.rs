@@ -11,7 +11,7 @@
 //! restart, so a failure aborts while the old daemon is still answering.
 //!
 //! The shell half of that (the ordering inside `make upgrade` and
-//! `install.sh`) is fenced by `scripts/check_upgrade_config_gate.sh`. This
+//! `install.sh`) is fenced by a shell lint. This
 //! file proves the half the shell cannot: that the refusal is real, that the
 //! migration removes it, and that an in-place migration leaves a file the
 //! daemon user can still read.

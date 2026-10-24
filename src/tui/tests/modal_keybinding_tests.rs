@@ -288,6 +288,216 @@ fn select_only_fields_are_profile_and_group() {
 }
 
 #[test]
+fn empty_vocab_guide_covers_the_metadata_fields_until_a_vocabulary_exists() {
+    let form = DeviceFormState::new_add();
+    for f in [
+        DeviceFormField::Owner,
+        DeviceFormField::Device,
+        DeviceFormField::Department,
+    ] {
+        assert_eq!(
+            empty_vocab_guide(&form, f),
+            Some(EMPTY_LABELS_GUIDE),
+            "{f:?}"
+        );
+    }
+    assert_eq!(empty_vocab_guide(&form, DeviceFormField::Name), None);
+    assert_eq!(empty_vocab_guide(&form, DeviceFormField::Profile), None);
+
+    let mut form =
+        DeviceFormState::new_add().with_label_vocab(vec!["Dweller".into()], Vec::new(), Vec::new());
+    assert_eq!(empty_vocab_guide(&form, DeviceFormField::Owner), None);
+    assert!(is_select_only_field(&form, DeviceFormField::Owner));
+    form.focused = DeviceFormFocus::Field(DeviceFormField::Owner);
+    open_field_picker(&mut form);
+    let picker = form.picker.expect("a declared vocabulary opens the picker");
+    assert_eq!(picker.options, ["", "Dweller"], "the clear option leads");
+}
+
+#[test]
+fn empty_vocab_guide_on_group_follows_the_picker_options() {
+    for mode in [DeviceFormMode::Add, DeviceFormMode::Edit] {
+        let mut form = DeviceFormState::new_add().with_options(vec!["default".into()], vec![]);
+        form.mode = mode;
+        form.focused = DeviceFormFocus::Field(DeviceFormField::Group);
+        assert_eq!(
+            empty_vocab_guide(&form, DeviceFormField::Group),
+            Some(EMPTY_GROUPS_GUIDE),
+            "{mode:?}: no groups and no membership"
+        );
+        open_field_picker(&mut form);
+        assert!(form.picker.is_none(), "{mode:?}: nothing to pick from");
+
+        // A membership the config no longer declares keeps the picker, so
+        // it stays visible and removable.
+        form.groups = "old".into();
+        assert_eq!(empty_vocab_guide(&form, DeviceFormField::Group), None);
+        open_field_picker(&mut form);
+        assert_eq!(
+            form.picker.take().expect("stale membership").options,
+            ["old"]
+        );
+
+        let mut form =
+            DeviceFormState::new_add().with_options(vec!["default".into()], vec!["media".into()]);
+        form.mode = mode;
+        form.focused = DeviceFormFocus::Field(DeviceFormField::Group);
+        assert_eq!(empty_vocab_guide(&form, DeviceFormField::Group), None);
+        open_field_picker(&mut form);
+        assert_eq!(form.picker.expect("declared groups").options, ["media"]);
+    }
+}
+
+fn device_form_app(form: DeviceFormState) -> App {
+    let mut app = App::known_standalone_for_test();
+    app.active_leaf = Leaf::Devices;
+    app.devices.modal = Some(DeviceModal::Form(form));
+    app
+}
+
+fn open_form(app: &App) -> &DeviceFormState {
+    match app.devices.modal.as_ref() {
+        Some(DeviceModal::Form(form)) => form,
+        _ => panic!("the device form must stay open"),
+    }
+}
+
+async fn press(app: &mut App, code: KeyCode) {
+    let poller = IpcPoller::new(Path::new("/tmp/purge-warden-device-form-guide-test.sock"));
+    handle_key(app, KeyEvent::from(code), &poller, Path::new("/dev/null")).await;
+}
+
+#[tokio::test]
+async fn enter_on_an_empty_vocabulary_field_shows_the_guide_and_never_saves() {
+    let mut form = DeviceFormState::new_add();
+    form.focused = DeviceFormFocus::Field(DeviceFormField::Department);
+    let mut app = device_form_app(form);
+
+    press(&mut app, KeyCode::Enter).await;
+    let form = open_form(&app);
+    assert_eq!(form.error_message.as_deref(), Some(EMPTY_LABELS_GUIDE));
+    assert!(!form.submitting && form.picker.is_none());
+    assert!(app.status_text().is_none(), "the guide stays in the form");
+
+    press(&mut app, KeyCode::Char('x')).await;
+    let form = open_form(&app);
+    assert_eq!(form.department, "x", "typing still works");
+    assert_eq!(form.error_message, None);
+
+    press(&mut app, KeyCode::Enter).await;
+    let form = open_form(&app);
+    assert_eq!(
+        form.error_message.as_deref(),
+        Some(EMPTY_LABELS_GUIDE),
+        "a typed value does not make Enter save"
+    );
+    assert!(!form.submitting);
+
+    press(&mut app, KeyCode::Tab).await;
+    assert_eq!(
+        open_form(&app).error_message,
+        None,
+        "the guide leaves with focus"
+    );
+}
+
+#[tokio::test]
+async fn enter_on_an_empty_group_field_shows_the_guide_in_add_and_edit() {
+    for mode in [DeviceFormMode::Add, DeviceFormMode::Edit] {
+        let mut form = DeviceFormState::new_add().with_options(vec!["default".into()], vec![]);
+        form.mode = mode;
+        form.focused = DeviceFormFocus::Field(DeviceFormField::Group);
+        let mut app = device_form_app(form);
+        press(&mut app, KeyCode::Enter).await;
+        let form = open_form(&app);
+        assert_eq!(
+            form.error_message.as_deref(),
+            Some(EMPTY_GROUPS_GUIDE),
+            "{mode:?}"
+        );
+        assert!(form.picker.is_none() && !form.submitting, "{mode:?}");
+        press(&mut app, KeyCode::BackTab).await;
+        assert_eq!(open_form(&app).error_message, None, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn enter_still_saves_from_a_text_field_and_opens_a_declared_picker() {
+    let mut form = DeviceFormState::new_add();
+    form.focused = DeviceFormFocus::Field(DeviceFormField::Name);
+    let mut app = device_form_app(form);
+    press(&mut app, KeyCode::Enter).await;
+    assert_eq!(
+        open_form(&app).error_message.as_deref(),
+        Some("name is required"),
+        "Enter on Name runs the save validation"
+    );
+    // A real validation error survives a focus move.
+    press(&mut app, KeyCode::Tab).await;
+    assert_eq!(
+        open_form(&app).error_message.as_deref(),
+        Some("name is required")
+    );
+
+    let mut form =
+        DeviceFormState::new_add().with_label_vocab(Vec::new(), Vec::new(), vec!["Studio".into()]);
+    form.focused = DeviceFormFocus::Field(DeviceFormField::Department);
+    let mut app = device_form_app(form);
+    press(&mut app, KeyCode::Enter).await;
+    let form = open_form(&app);
+    assert_eq!(form.error_message, None);
+    let picker = form
+        .picker
+        .as_ref()
+        .expect("a declared vocabulary opens the picker");
+    assert_eq!(picker.target, DeviceFormField::Department);
+}
+
+#[tokio::test]
+async fn empty_vocabulary_guide_is_drawn_as_hint_and_message_at_the_floor() {
+    fn screen(app: &mut App, height: u16) -> String {
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+        term.draw(|f| ui::render(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    for height in [24u16, 32] {
+        for (field, guide) in [
+            (DeviceFormField::Department, EMPTY_LABELS_GUIDE),
+            (DeviceFormField::Group, EMPTY_GROUPS_GUIDE),
+        ] {
+            // Owner and Type have labels, so the focused field is the
+            // only place the guide can come from.
+            let mut form = DeviceFormState::new_add()
+                .with_options(vec!["default".into()], vec![])
+                .with_label_vocab(vec!["Dweller".into()], vec!["Laptop".into()], Vec::new());
+            form.focused = DeviceFormFocus::Field(field);
+            let mut app = device_form_app(form);
+            let frame = screen(&mut app, height);
+            assert_eq!(
+                frame.matches(guide).count(),
+                1,
+                "80x{height} {field:?}: the hint shows the guide\n{frame}"
+            );
+            press(&mut app, KeyCode::Enter).await;
+            let frame = screen(&mut app, height);
+            assert!(
+                frame.contains(&format!("\u{26a0} {guide}")),
+                "80x{height} {field:?}: Enter shows the guide in the form\n{frame}"
+            );
+        }
+    }
+}
+
+#[test]
 fn open_field_picker_seeds_cursor_on_current_value() {
     let mut form = DeviceFormState::new_add().with_options(
         vec!["default".into(), "kids".into(), "guest".into()],

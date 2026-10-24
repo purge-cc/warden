@@ -225,6 +225,8 @@ pub(crate) fn overlay_open(app: &App) -> bool {
 
 /// Contextual compact legend for the root footer. The shell owns the actual
 /// spans/width elision; this leaf owns which keys are meaningful right now.
+/// The shell asks only while [`overlay_open`] holds; the table legend lives
+/// in the shell.
 pub(crate) fn footer_hint(app: &App) -> &'static str {
     if matches!(app.input_mode, InputMode::FilterDomain(_)) {
         "Tab focus · Enter apply · Esc discard · Ctrl+U clear"
@@ -236,10 +238,8 @@ pub(crate) fn footer_hint(app: &App) -> &'static str {
         "Up/Down choose · Enter apply · Esc cancel"
     } else if app.query_log.advanced_modal.is_some() {
         "Tab focus · Enter apply · Esc cancel"
-    } else if app.filter_focus.is_some() {
-        "Tab/Shift+Tab chip · Enter edit · Del clear · Esc table"
     } else {
-        "f filters · Enter hold rule · v review · i details"
+        ""
     }
 }
 

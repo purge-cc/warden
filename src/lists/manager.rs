@@ -1141,6 +1141,39 @@ impl ListManager {
                     continue;
                 }
                 let Some(manifest) = manifest_from_meta(&stem, &meta) else {
+                    // The live manager still serves a pre-manifest
+                    // `{stem}.cache`; carry it as a generation so the
+                    // candidate and the node corpus keep that body.
+                    // ponytail: reads the legacy body whole, once per host;
+                    // it is a generation after the first publication.
+                    let Some(legacy) = selected_body_path(&previous, &stem, &meta) else {
+                        continue;
+                    };
+                    let Ok(raw) = std::fs::read(&legacy) else {
+                        continue;
+                    };
+                    // Sized on the raw bytes, as `open_body_from_disk` does.
+                    if !validate_selected_body_size(&stem, &meta, raw.len()) {
+                        continue;
+                    }
+                    // As the boot load does: a file mtime can be out of
+                    // range, or before 1970, which publication refuses.
+                    let fetched_at = meta.fetched_at.unwrap_or_else(OffsetDateTime::now_utc);
+                    let staged =
+                        stage_cache_body(workspace.path(), source, &String::from_utf8_lossy(&raw))?;
+                    anyhow::ensure!(
+                        commit_staged_cache_manifest(
+                            workspace.path(),
+                            source,
+                            url,
+                            &staged,
+                            meta.etag.as_deref(),
+                            meta.last_modified.as_deref(),
+                            fetched_at,
+                        )? == ManifestCommit::Durable,
+                        "CorpusCacheCopyNotDurable"
+                    );
+                    tracing::info!(%source, "carried legacy list body into node workspace");
                     continue;
                 };
                 let Some(bytes) = meta.size else {
@@ -5200,8 +5233,11 @@ impl ListManager {
         }
     }
 
-    /// Remove legacy files and exact generation bodies for removed sources;
-    /// also reclaim active-stem generation orphans selected by no valid manifest.
+    /// Remove dead download spools; remove the meta, legacy and generation
+    /// files of a source no longer configured once the newest of them is
+    /// older than `INACTIVE_SOURCE_RETENTION`, so a dropped list can come
+    /// back offline; reclaim active-stem generation orphans selected by no
+    /// valid manifest.
     pub fn cleanup_stale_caches(&self, spool_min_age: Duration) {
         #[cfg(feature = "cluster")]
         if self.is_node_secondary() {
@@ -5241,6 +5277,11 @@ impl ListManager {
             Err(_) => return,
         };
 
+        // Per stem: the age of its newest file, and its files. A body is
+        // written once while revalidation rewrites its meta, so a per-file
+        // age would delete the body and keep the meta.
+        let now = std::time::SystemTime::now();
+        let mut inactive: HashMap<String, (Duration, Vec<(PathBuf, String)>)> = HashMap::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -5248,22 +5289,45 @@ impl ListManager {
                 .strip_suffix(".cache")
                 .or_else(|| name.strip_suffix(".meta"))
                 .or_else(|| generation_body_stem(&name));
-            if let Some(stem) = stem {
-                if !active_stems.contains(stem) {
-                    if let Err(e) = std::fs::remove_file(entry.path()) {
-                        tracing::warn!(
-                            file = %entry.path().display(),
-                            error = %e,
-                            "failed to remove stale cache file"
-                        );
-                    } else {
-                        tracing::info!(file = %name, "removed stale list cache file");
-                    }
+            let Some(stem) = stem.filter(|stem| !active_stems.contains(*stem)) else {
+                continue;
+            };
+            // An unreadable or future modification time counts as fresh.
+            let age = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .map_or(Duration::ZERO, |modified| {
+                    now.duration_since(modified).unwrap_or(Duration::ZERO)
+                });
+            let (newest, files) = inactive
+                .entry(stem.to_owned())
+                .or_insert((Duration::MAX, Vec::new()));
+            *newest = (*newest).min(age);
+            files.push((entry.path(), name.into_owned()));
+        }
+
+        for (newest, files) in inactive.into_values() {
+            if newest < INACTIVE_SOURCE_RETENTION {
+                continue;
+            }
+            for (path, name) in files {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    tracing::warn!(
+                        file = %path.display(),
+                        error = %e,
+                        "failed to remove stale cache file"
+                    );
+                } else {
+                    tracing::info!(file = %name, "removed stale list cache file");
                 }
             }
         }
     }
 }
+
+/// How long the files of a source no longer configured stay on disk,
+/// counted from the newest of them.
+const INACTIVE_SOURCE_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Remove the download spools a killed process left in `dir`: regular
 /// files named `.<stem>.download-*` at least `min_age` old. A future
@@ -5900,7 +5964,7 @@ fn cache_dir_lax_mode(_cache_dir: &Path) -> Option<u32> {
 /// **Format compatibility:** the stem layout changed in T3.4 (M-23). The
 /// previous layout had no hash suffix, so files written by older binaries
 /// will not be found under the new stem. `cleanup_stale_caches()` sweeps
-/// any orphaned files automatically on the next startup or reload, and
+/// the orphaned files at a startup or reload once they are a week old, and
 /// `refresh()` re-downloads the affected lists once (no `If-Modified-Since`
 /// headers since the in-memory cache also misses). Operators see one
 /// extra refresh cycle on first startup after the upgrade; no manual

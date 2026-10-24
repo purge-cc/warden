@@ -32,7 +32,7 @@
 //! and submit through the Phase 1 IPC verbs — see `tui/mod.rs`.
 
 use ratatui::layout::{Constraint, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table};
 use ratatui::Frame;
@@ -393,7 +393,13 @@ fn render_detail(
         CardRole::Analytics,
     ));
     let summary = profile_blocks_summary(profile, &loaded.config.blocklists, &app.lists.entries);
-    push_blocks_summary(&mut lines, &summary, profile, app.operator_catalog.as_ref());
+    push_blocks_summary(
+        &mut lines,
+        &summary,
+        profile,
+        app.operator_catalog.as_ref(),
+        content.width,
+    );
 
     lines.push(Line::default());
     lines.extend(modal_form::section_band_with_role(
@@ -419,19 +425,39 @@ fn render_detail(
     detail_panel::render(f, detail, app, Leaf::Profiles, id, lines);
     if content.height > 0 {
         let footer = Rect::new(content.x, content.bottom() - 1, content.width, 1);
-        let actions = [modal_form::Action::new(
-            "  Edit  ",
-            false,
-            modal_form::ActionKind::Primary,
-            "Enter edits this profile",
-        )
-        .on_key(crossterm::event::KeyCode::Enter)];
-        f.render_widget(
-            Paragraph::new(modal_form::action_row(&actions, footer.width)),
-            footer,
-        );
-        for (rect, key) in modal_form::action_regions(&actions, footer) {
-            mouse::register(app, rect, MouseAction::Key(key.code));
+        if crate::tui::query_rule_batch::editable(app) {
+            let actions = [
+                modal_form::Action::new(
+                    "  Remove  ",
+                    false,
+                    modal_form::ActionKind::Destructive,
+                    "d removes this profile",
+                )
+                .on_key(crossterm::event::KeyCode::Char('d')),
+                modal_form::Action::new(
+                    "  Edit  ",
+                    false,
+                    modal_form::ActionKind::Primary,
+                    "Enter edits this profile",
+                )
+                .on_key(crossterm::event::KeyCode::Enter),
+            ];
+            f.render_widget(
+                Paragraph::new(modal_form::action_row(&actions, footer.width)),
+                footer,
+            );
+            for (rect, key) in modal_form::action_regions(&actions, footer) {
+                mouse::register(app, rect, MouseAction::Key(key.code));
+            }
+        } else {
+            // A read-only node would refuse every click, so it gets the
+            // reason instead of buttons, as the Nodes card does.
+            let label = " Edit on primary ";
+            let width = (label.len() as u16).min(footer.width);
+            f.render_widget(
+                Paragraph::new(label).style(Style::default().fg(T.text_muted)),
+                Rect::new(footer.right() - width, footer.y, width, 1),
+            );
         }
     }
 }
@@ -525,12 +551,12 @@ pub fn count_profile_refs(loaded: &LoadedConfig, profile_id: &str) -> ProfileRef
     }
 }
 
-/// Human-readable reference summary for the side-card + the Delete
-/// modal's pre-check line. `"nothing — safe to delete"` when unreferenced.
+/// Human-readable reference summary for the side-card + the Remove
+/// modal's pre-check line. `"nothing — safe to remove"` when unreferenced.
 pub fn reference_summary(loaded: &LoadedConfig, profile_id: &str) -> String {
     let c = count_profile_refs(loaded, profile_id);
     if c.total() == 0 {
-        return "nothing — safe to delete".to_string();
+        return "nothing — safe to remove".to_string();
     }
     let mut parts: Vec<String> = Vec::new();
     if c.devices > 0 {
@@ -610,9 +636,9 @@ fn blocked_ttl_label(profile: &Profile) -> String {
 
 /// Section header above the summary block.
 pub const PROFILE_LABEL_WHAT_IT_BLOCKS: &str = "What it blocks";
-/// KV label for the resolved-lists line.
+/// Card label for the resolved-lists line.
 pub const PROFILE_LABEL_BLOCKLISTS: &str = "Blocklists";
-/// KV label for the demoted local-records / rewrites line.
+/// Card label for the demoted local-records / rewrites line.
 pub const PROFILE_LABEL_ALSO: &str = "Also";
 /// Blocklists-line value when `block_all` supersedes list filtering.
 pub const PROFILE_BLOCKS_ALL_QUERIES: &str = "(all queries blocked)";
@@ -624,7 +650,7 @@ pub const PROFILE_BLOCKS_LOADING: &str = "(loading…)";
 /// Count-line suffix when ≥1 resolved list has no polled count.
 pub const PROFILE_BLOCKS_PARTIAL: &str = "(partial)";
 
-/// KV label for the custom-lists mount line, sibling of `Blocklists`.
+/// Card label for the custom-lists mount line, sibling of `Blocklists`.
 /// Counts come from the daemon-owned operator-policy catalogue. The config
 /// snapshot only says what a profile mounts; it is not an authoritative pack
 /// parse and must not be presented as one.
@@ -775,56 +801,66 @@ fn blocklists_value(summary: &BlocksSummary) -> String {
     render_list_names(&names)
 }
 
+/// Value rows for one card value: the text wraps at word boundaries instead
+/// of being cut, and every continuation row sits under the value column.
+fn card_rows(label: &str, value: &str, kind: ValueKind, width: u16) -> Vec<Line<'static>> {
+    let chunks = crate::tui::text::wrap(value, modal_form::value_budget(width, false));
+    if chunks.is_empty() {
+        return vec![modal_form::value_row(label, "", false, kind, None, width)];
+    }
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            let label = if index == 0 { label } else { "" };
+            modal_form::value_row(label, chunk, false, kind, None, width)
+        })
+        .collect()
+}
+
 /// Push the "What it blocks" summary block into the detail-pane line list.
 fn push_blocks_summary(
     lines: &mut Vec<Line<'static>>,
     summary: &BlocksSummary,
     profile: &Profile,
     catalog: Option<&crate::tui::operator_policy::PolicyCatalog>,
+    width: u16,
 ) {
     // Blocklists line — names, or a block_all / empty sentence.
     let value = blocklists_value(summary);
-    let value_color = if summary.block_all {
-        T.brand_red
+    let kind = if summary.block_all {
+        ValueKind::Blocking
     } else if summary.lists.is_empty() {
-        T.text_muted
+        ValueKind::Editable
     } else {
-        T.text_primary
+        ValueKind::Identity
     };
-    lines.push(kv_str(PROFILE_LABEL_BLOCKLISTS, &value, value_color));
+    lines.extend(card_rows(PROFILE_LABEL_BLOCKLISTS, &value, kind, width));
 
     // Indented domain-count line — only when it carries information. This
     // is a continuation of Blocklists, not a line of its own, so Custom
     // lists must sit after it, not between it and its parent.
     if let Some(count) = count_line(&summary.count) {
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            Span::raw(format!("{:<14}", "")),
-            Span::styled(count, Style::default().fg(T.text_muted)),
-        ]));
+        lines.extend(card_rows("", &count, ValueKind::Editable, width));
     }
 
     // Custom lists are siblings of Blocklists, after its count-line
-    // continuation. Keep each mount on an atomic logical row so a narrow
-    // detail pane cannot wrap `(missing)` into an unreadable fragment.
-    lines.extend(custom_lists_lines(profile, catalog));
+    // continuation. Each mount starts its own row; card_rows wraps at word
+    // boundaries, so `(missing)` stays whole in a narrow detail pane.
+    lines.extend(custom_lists_lines(profile, catalog, width));
 
     // Demoted local-records / rewrites pointer.
-    lines.push(Line::from(vec![
-        Span::raw(" "),
-        Span::styled(
-            format!("{:<14}", PROFILE_LABEL_ALSO),
-            Style::default().fg(T.text_muted),
-        ),
-        Span::styled(
-            format!(
-                "Local records {} \u{00b7} Rewrites {}",
-                profile.local_records.len(),
-                profile.rewrite_rules.len()
-            ),
-            Style::default().fg(T.text_muted),
-        ),
-    ]));
+    let also = format!(
+        "Local records {} \u{00b7} Rewrites {}",
+        profile.local_records.len(),
+        profile.rewrite_rules.len()
+    );
+    lines.extend(card_rows(
+        PROFILE_LABEL_ALSO,
+        &also,
+        ValueKind::Editable,
+        width,
+    ));
 }
 
 /// One `custom_lists` mount, resolved against catalogue metadata.
@@ -879,75 +915,59 @@ fn resolve_custom_list_mounts(
     )
 }
 
-/// Build the `Custom lists` KV rows. Each mount is coloured on its own —
-/// present in `text_primary`, missing in `T.error` — and occupies one row so
-/// the status remains intact when the detail pane is narrow.
+/// Build the `Custom lists` value rows. Each mount is coloured on its own —
+/// present as an identity, missing as blocking — and starts its own row; a
+/// mount wider than the value column wraps at word boundaries under it.
 fn custom_lists_lines(
     profile: &Profile,
     catalog: Option<&crate::tui::operator_policy::PolicyCatalog>,
+    width: u16,
 ) -> Vec<Line<'static>> {
     let mounts = resolve_custom_list_mounts(profile, catalog);
     let CustomListMounts::Resolved(mounts) = mounts else {
-        return vec![kv_str(
+        return card_rows(
             PROFILE_LABEL_CUSTOM_LISTS,
             PROFILE_CUSTOM_LISTS_UNAVAILABLE,
-            T.warning,
-        )];
+            ValueKind::Caution,
+            width,
+        );
     };
     if mounts.is_empty() {
-        return vec![kv_str(
+        return card_rows(
             PROFILE_LABEL_CUSTOM_LISTS,
             PROFILE_CUSTOM_LISTS_NONE,
-            T.text_secondary,
-        )];
+            ValueKind::Editable,
+            width,
+        );
     }
 
     mounts
         .iter()
         .enumerate()
-        .map(|(index, mount)| {
-            let value = match mount {
+        .flat_map(|(index, mount)| {
+            let (value, kind) = match mount {
                 CustomListMount::Present {
                     id,
                     rules,
                     malformed,
-                } => Span::styled(
+                } => (
                     if *malformed == 0 {
                         format!("{id} ({rules} rules)")
                     } else {
                         format!("{id} ({rules} rules, {malformed} malformed)")
                     },
-                    Style::default().fg(T.text_primary),
+                    ValueKind::Identity,
                 ),
-                CustomListMount::Missing { id } => {
-                    Span::styled(format!("{id} (missing)"), Style::default().fg(T.error))
-                }
+                CustomListMount::Missing { id } => (format!("{id} (missing)"), ValueKind::Blocking),
             };
-            kv(
-                if index == 0 {
-                    PROFILE_LABEL_CUSTOM_LISTS
-                } else {
-                    ""
-                },
-                value,
-            )
+            let label = if index == 0 {
+                PROFILE_LABEL_CUSTOM_LISTS
+            } else {
+                ""
+            };
+            card_rows(label, &value, kind, width)
         })
         .collect()
-}
-
-fn kv(label: &'static str, value: Span<'static>) -> Line<'static> {
-    Line::from(vec![
-        Span::raw(" "),
-        Span::styled(format!("{label:<14}"), Style::default().fg(T.text_muted)),
-        value,
-    ])
-}
-
-fn kv_str(label: &'static str, value: &str, color: Color) -> Line<'static> {
-    kv(
-        label,
-        Span::styled(value.to_string(), Style::default().fg(color)),
-    )
 }
 
 // ── Empty / error states ─────────────────────────────────────────────
@@ -980,6 +1000,12 @@ pub(crate) fn info_row(app: &App) -> Option<ProfileRow> {
     rows.into_iter().nth(index)
 }
 
+/// One Profile Details row: every label pads to the same width, so all
+/// values start in one column.
+fn detail_line(label: &str, value: impl std::fmt::Display) -> String {
+    format!("{label:<16}{value}")
+}
+
 pub fn render_info_overlay(f: &mut Frame, area: Rect, app: &App) {
     let Some(loaded) = app.loaded_config.as_ref() else {
         return;
@@ -999,43 +1025,40 @@ pub fn render_info_overlay(f: &mut Frame, area: Rect, app: &App) {
         .map(|id| id.as_str())
         .collect::<Vec<_>>();
     let prose = vec![
-        modal_form::ProseRow::emphasis(
-            format!("ID              {}", selected.id),
-            ValueKind::Identity,
-        ),
-        modal_form::ProseRow::plain(format!("Display         {}", profile.display_name)),
-        modal_form::ProseRow::plain(format!("Block response  {}", block_response_label(profile))),
-        modal_form::ProseRow::plain(format!("Blocked TTL     {}", blocked_ttl_label(profile))),
-        modal_form::ProseRow::plain(format!(
-            "Block all       {}",
-            if profile.block_all { "yes" } else { "no" }
+        modal_form::ProseRow::emphasis(detail_line("ID", &selected.id), ValueKind::Identity),
+        modal_form::ProseRow::plain(detail_line("Display", &profile.display_name)),
+        modal_form::ProseRow::plain(detail_line("Block response", block_response_label(profile))),
+        modal_form::ProseRow::plain(detail_line("Blocked TTL", blocked_ttl_label(profile))),
+        modal_form::ProseRow::plain(detail_line(
+            "Block all",
+            if profile.block_all { "yes" } else { "no" },
         )),
-        modal_form::ProseRow::plain(format!("ECS             {}", ecs_detail_label(profile))),
+        modal_form::ProseRow::plain(detail_line("ECS", ecs_detail_label(profile))),
         modal_form::ProseRow::verbatim(
-            format!(
-                "List overrides  {}",
+            detail_line(
+                "List overrides",
                 if inherited.is_empty() {
                     "None".to_string()
                 } else {
                     inherited.join(", ")
-                }
+                },
             ),
             ValueKind::Identity,
         ),
         modal_form::ProseRow::verbatim(
-            format!(
-                "Custom mounts   {}",
+            detail_line(
+                "Custom mounts",
                 if mounts.is_empty() {
                     "None".to_string()
                 } else {
                     mounts.join(", ")
-                }
+                },
             ),
             ValueKind::Identity,
         ),
-        modal_form::ProseRow::plain(format!(
-            "Referenced by    {}",
-            reference_summary(loaded, &selected.id)
+        modal_form::ProseRow::plain(detail_line(
+            "Referenced by",
+            reference_summary(loaded, &selected.id),
         )),
     ];
     let spec = modal_form::NoticeSpec {
@@ -1148,6 +1171,111 @@ mod tests {
             "Edit must not activate the focused sort column"
         );
         assert!(app.profiles.modal.is_some());
+    }
+
+    /// The whole frame with the Profiles card on screen: beside the table
+    /// when wide, focused with Right when narrow.
+    fn card_frame(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        app.active_leaf = Leaf::Profiles;
+        app.loaded_config = Some(loaded_with(ConfigV1 {
+            profiles: mk_profiles(),
+            ..Default::default()
+        }));
+        app.profiles.selected_id = Some("default".into());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| crate::tui::ui::render(f, &mut *app))
+            .unwrap();
+        if width < NARROW_THRESHOLD {
+            assert!(detail_panel::focus(app, Leaf::Profiles));
+            terminal
+                .draw(|f| crate::tui::ui::render(f, &mut *app))
+                .unwrap();
+        }
+        terminal.backend().buffer().clone()
+    }
+
+    /// Column and row of the first cell of `needle`, counted in cells.
+    fn find_cells(buffer: &ratatui::buffer::Buffer, needle: &str) -> Option<(u16, u16)> {
+        (0..buffer.area.height).find_map(|y| {
+            let row: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            row.find(needle)
+                .map(|i| (row[..i].chars().count() as u16, y))
+        })
+    }
+
+    #[tokio::test]
+    async fn painted_remove_button_replays_d_left_of_edit() {
+        use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        for (width, height) in [(164u16, 36u16), (80, 24), (80, 32)] {
+            let mut app = App::known_standalone_for_test();
+            let buffer = card_frame(&mut app, width, height);
+            let (x, y) = find_cells(&buffer, " Remove ").expect("painted Remove button");
+            assert_eq!(
+                find_cells(&buffer, " Edit "),
+                Some((x + 10, y)),
+                "Edit follows Remove after a two-cell gap at {width}x{height}"
+            );
+            assert_eq!(buffer[(x + 1, y)].fg, T.red_glow);
+            let click = |column| MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            };
+            let remove = Some(MouseAction::Key(KeyCode::Char('d')));
+            assert_eq!(mouse::action(&app, click(x)), remove);
+            assert_eq!(mouse::action(&app, click(x + 7)), remove);
+            for gap in [x - 1, x + 8, x + 9] {
+                let hit = mouse::action(&app, click(gap));
+                assert_ne!(hit, remove, "cell {gap} is not the Remove button");
+                assert_ne!(hit, Some(MouseAction::Key(KeyCode::Enter)));
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let poller = crate::tui::ipc_poller::IpcPoller::new(&temp.path().join("absent.sock"));
+            let config = temp.path().join("config.toml");
+            crate::tui::handle_mouse(&mut app, click(x), &poller, &config).await;
+            assert!(
+                matches!(
+                    app.profiles.modal.as_ref().map(|modal| &modal.stage),
+                    Some(profile_modal::Stage::ConfirmingRemove(_))
+                ),
+                "a click on Remove opens the same confirmation as d"
+            );
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn read_only_card_shows_the_reason_and_no_buttons() {
+        use crate::cluster::lifecycle::NodeRole;
+        use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        for (width, height) in [(164u16, 36u16), (80, 24), (80, 32)] {
+            let mut app = App::known_standalone_for_test();
+            let status = app.nodes_status.as_mut().expect("known role");
+            status.saved_role = NodeRole::Secondary;
+            status.active_role = Some(NodeRole::Secondary);
+            let buffer = card_frame(&mut app, width, height);
+            let (x, y) = find_cells(&buffer, "Edit on primary").expect("read-only reason");
+            assert_eq!(buffer[(x, y)].fg, T.text_muted);
+            assert_eq!(find_cells(&buffer, " Remove "), None);
+            for column in x.saturating_sub(12)..x + 16 {
+                let hit = mouse::action(
+                    &app,
+                    MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column,
+                        row: y,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                );
+                assert_ne!(hit, Some(MouseAction::Key(KeyCode::Enter)));
+                assert_ne!(hit, Some(MouseAction::Key(KeyCode::Char('d'))));
+            }
+        }
     }
 
     fn mk_profiles() -> BTreeMap<String, Profile> {
@@ -1400,7 +1528,7 @@ profile = "kids"
         assert_eq!(unref.total(), 0);
         assert_eq!(
             reference_summary(&loaded, "default"),
-            "nothing — safe to delete"
+            "nothing — safe to remove"
         );
         assert!(reference_summary(&loaded, "kids").contains("1 device(s)"));
         assert!(reference_summary(&loaded, "kids").contains("1 subnet(s)"));
@@ -1890,8 +2018,8 @@ url = "https://lists.example/adult.txt"
         };
         let present = find_cell("videogames");
         let missing = find_cell("ghost-list");
-        assert_eq!(buf[present].fg, T.text_primary);
-        assert_eq!(buf[missing].fg, T.error);
+        assert_eq!(buf[present].fg, ValueKind::Identity.color());
+        assert_eq!(buf[missing].fg, ValueKind::Blocking.color());
     }
 
     #[test]
@@ -1995,9 +2123,8 @@ url = "https://lists.example/adult.txt"
             );
         let label_row = &rows[row_y];
 
-        // The second mount belongs on its own continuation row. Keeping a
-        // mount atomic prevents Paragraph wrapping from splitting its status
-        // into `(m` / `issing)` fragments.
+        // The second mount belongs on its own continuation row, and the
+        // word-boundary wrap keeps its status whole, never `(m` / `issing)`.
         assert!(
             !label_row.contains("(missing)"),
             "the missing mount must use a continuation row:\n{content}"
@@ -2012,6 +2139,173 @@ url = "https://lists.example/adult.txt"
             rows.iter().any(|row| row.contains("ghost-list (missing)")),
             "the dangling mount warning must remain readable on one row:\n{content}"
         );
+    }
+
+    /// The wide side card, one string per row, counted from its left edge
+    /// so the master table beside it cannot match a needle.
+    fn detail_rows(buf: &ratatui::buffer::Buffer, area: Rect) -> Vec<String> {
+        let detail = proportional_columns(area)[1];
+        (detail.y..detail.bottom())
+            .map(|y| {
+                (detail.x..detail.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_card_value_starts_in_the_id_value_column() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let area = Rect::new(0, 0, 160, 60);
+        let mut cfg = mk_blocks_config();
+        cfg.profiles.get_mut("kids").unwrap().custom_lists =
+            vec![id("videogames"), id("ghost-list")];
+        let mut app = App::new();
+        app.loaded_config = Some(loaded_with(cfg));
+        app.lists.entries = vec![dto("ads-basic", 100_000), dto("mal-core", 52_000)];
+        app.operator_catalog = Some(custom_list_catalog(vec![("videogames", 3, 1)]));
+        app.profiles.selected_id = Some("kids".to_string());
+
+        let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        term.draw(|f| render(f, area, &mut app)).unwrap();
+        let rows = detail_rows(term.backend().buffer(), area);
+        let card = rows.join("\n");
+        // The first `value` drawn after `label` on one row; an empty label
+        // matches a continuation row.
+        let value_x = |label: &str, value: &str| {
+            rows.iter()
+                .find_map(|row| {
+                    let at = row.find(label)?;
+                    let x = at + row[at..].find(value)?;
+                    Some(row[..x].chars().count())
+                })
+                .unwrap_or_else(|| panic!("{value:?} after {label:?} not drawn:\n{card}"))
+        };
+
+        let id_x = value_x("id", "kids");
+        for (label, value) in [
+            ("display name", "Kids"),
+            (PROFILE_LABEL_BLOCKLISTS, "Ads Basic"),
+            ("", "~152K"),
+            (
+                PROFILE_LABEL_CUSTOM_LISTS,
+                "videogames (3 rules, 1 malformed)",
+            ),
+            ("", "ghost-list (missing)"),
+            (PROFILE_LABEL_ALSO, "Local records"),
+        ] {
+            assert_eq!(
+                value_x(label, value),
+                id_x,
+                "{value:?} is off the id value column:\n{card}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_no_lists_sentence_wraps_whole_under_the_value_column() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let area = Rect::new(0, 0, 160, 60);
+        let mut app = App::new();
+        app.loaded_config = Some(loaded_with(mk_blocks_config()));
+        app.lists.entries = vec![dto("ads-basic", 100_000)];
+        // `default` ignores every list, so it resolves to none.
+        app.profiles.selected_id = Some("default".to_string());
+
+        let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        term.draw(|f| render(f, area, &mut app)).unwrap();
+        let rows = detail_rows(term.backend().buffer(), area);
+        let card = rows.join("\n");
+        let (y, label_x) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, row)| {
+                let at = row.find(PROFILE_LABEL_BLOCKLISTS)?;
+                Some((y, row[..at].chars().count()))
+            })
+            .expect("Blocklists row renders");
+        let value_x = label_x + modal_form::VALUE_COL;
+
+        let mut shown = String::new();
+        let mut used = 0;
+        for row in &rows[y..] {
+            if shown.len() >= PROFILE_BLOCKS_NONE.len() {
+                break;
+            }
+            let cells: Vec<char> = row.chars().collect();
+            if used > 0 {
+                let lead: String = cells[label_x..value_x].iter().collect();
+                assert!(
+                    lead.trim().is_empty(),
+                    "continuation row {used} carries a label:\n{card}"
+                );
+                shown.push(' ');
+            }
+            assert_ne!(
+                cells[value_x], ' ',
+                "row {used} of the sentence is off the value column:\n{card}"
+            );
+            assert_eq!(
+                cells[value_x - 1],
+                ' ',
+                "row {used} of the sentence starts left of the value column:\n{card}"
+            );
+            shown.push_str(cells[value_x..].iter().collect::<String>().trim_end());
+            used += 1;
+        }
+        assert!(used > 1, "the sentence must wrap at this width:\n{card}");
+        assert_eq!(shown, PROFILE_BLOCKS_NONE, "the sentence is cut:\n{card}");
+        assert!(!card.contains('…'), "the card ellipsises a value:\n{card}");
+    }
+
+    #[test]
+    fn profile_details_values_share_one_column() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = App::new();
+        app.loaded_config = Some(loaded_with(mk_blocks_config()));
+        app.profiles.selected_id = Some("kids".to_string());
+        app.profiles.info_open = true;
+
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        term.draw(|f| render_info_overlay(f, f.area(), &app))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let screen = rows.join("\n");
+
+        for label in [
+            "ID",
+            "Display",
+            "Block response",
+            "Blocked TTL",
+            "Block all",
+            "ECS",
+            "List overrides",
+            "Custom mounts",
+            "Referenced by",
+        ] {
+            let row = rows
+                .iter()
+                .find(|row| row.contains(&format!("{label} ")))
+                .unwrap_or_else(|| panic!("{label:?} row not drawn:\n{screen}"));
+            let label_x = row[..row.find(label).unwrap()].chars().count();
+            let gap = row
+                .chars()
+                .skip(label_x + label.chars().count())
+                .take_while(|c| *c == ' ')
+                .count();
+            assert_eq!(
+                label.chars().count() + gap,
+                16,
+                "the {label:?} value starts off the shared column:\n{screen}"
+            );
+        }
     }
 
     /// The `TAGS` master column is gone — header AND cell.

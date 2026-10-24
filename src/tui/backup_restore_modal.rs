@@ -211,8 +211,8 @@ const KEYS_DONE: &str = "[any key] close";
 /// allocates the tail **first**: pinned there it survives a 30-archive
 /// list, where a prose row would scroll out of the viewport the moment
 /// the operator walked past the eighth entry.
-const DOT_D_NOTE: &str =
-    "Current master is saved as .pre-restore-<ts>. Files under *.d/ not in the archive are DELETED.";
+const DOT_D_NOTE: &str = "Restore keeps no copy of the current config: create a backup first. \
+                          Packs and *.d/ files in use but not in the archive are DELETED.";
 
 /// Archetype-C overlay for the restore flow's four stages
 /// (`Picking` → `Confirming` → `Restoring` → `Submitted`).
@@ -960,8 +960,12 @@ mod tests {
             "picker note must warn about .d/ deletion:\n{dump}"
         );
         assert!(
-            dump.contains(".pre-restore"),
-            "picker note must scope the reassurance to the master:\n{dump}"
+            dump.contains("no copy") && dump.contains("backup"),
+            "picker note must say no copy is kept and to back up first:\n{dump}"
+        );
+        assert!(
+            !dump.contains(".pre-restore"),
+            "picker note must not promise a copy restore never makes:\n{dump}"
         );
     }
 
@@ -992,6 +996,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restore_note_fits_both_stages_at_80x24() {
+        for stage in [
+            RestoreStage::Picking {
+                entries: mk_points(30),
+                selected: 29,
+            },
+            RestoreStage::Confirming { point: a_point() },
+        ] {
+            let dump = dump_buffer(&restore_buffer_at(stage, 80, 24));
+            assert!(
+                dump.contains("no copy") && dump.contains("DELETED"),
+                "the restore note is cut at 80x24:\n{dump}"
+            );
+        }
+    }
+
     // ---- stage 2/7 — restore · Confirming ------------------------------
 
     #[test]
@@ -1009,8 +1030,12 @@ mod tests {
             "confirm card must warn about .d/ deletion:\n{dump}"
         );
         assert!(
-            dump.contains("master is saved as .pre-restore"),
-            "reassurance must be scoped to the master:\n{dump}"
+            dump.contains("no copy"),
+            "confirm card must say no copy is kept:\n{dump}"
+        );
+        assert!(
+            !dump.contains(".pre-restore"),
+            "confirm card must not promise a copy restore never makes:\n{dump}"
         );
         assert!(
             !dump.contains("current config is saved"),

@@ -145,7 +145,8 @@ fn check_tree_locked(guard: &ConfigReadLock, master: &Path) -> Result<TreeCheckS
                 source_plan_warnings: deduplicate_warnings(warnings),
             })
         }
-        // scripts/upgrade_config_gate.sh hides this refusal for schema 5 by its
+        // scripts/upgrade_config_gate.sh hides this refusal for schema 5 and
+        // scripts/install.sh names schema 5 in its own refusal, both by the
         // "cannot check schema_version = 5;" prefix; a test below pins it.
         version => bail!(
             "cannot check schema_version = {version}; this command only supports schema 3 or 4"

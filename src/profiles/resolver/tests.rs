@@ -740,8 +740,8 @@ fn pin_less_device_falls_through_under_enforce_mac() {
         &crate::config::custom_list::CustomListStore::new(),
     );
     let ip: IpAddr = "192.168.1.42".parse().unwrap();
-    // ARP is never consulted on the pin-less path; clear it so the
-    // test does not depend on the host ARP table.
+    // With an empty snapshot the IP-only arm finds no MAC to match; clear
+    // it so the test does not depend on the host ARP table.
     resolver.test_only_set_arp_snapshot(&[]);
 
     let r = resolver.resolve(&ip);
@@ -819,6 +819,302 @@ fn mac_alias_matches_device_via_arp() {
     let r = resolver.resolve(&ip);
     assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
     assert_eq!(r.device_id.as_ref().map(|i| i.as_str()), Some("kids-phone"));
+}
+
+/// A device with no `ip`, keyed by its MACs, with a direct profile.
+fn mac_device(id: &str, mac: Option<&str>, mac_aliases: &[&str], profile: &str) -> Device {
+    Device {
+        id: mk_id(id),
+        display_name: id.into(),
+        ip: None,
+        mac: mac.map(Into::into),
+        mac_aliases: mac_aliases.iter().map(|m| (*m).to_string()).collect(),
+        profile: Some(mk_id(profile)),
+        groups: vec![],
+        owner: None,
+        device_type: None,
+        department: None,
+        notes: None,
+        allow_rules: vec![],
+        deny_rules: vec![],
+        override_profile_deny: false,
+        unfiltered: false,
+        network_name: None,
+        network_name_wildcard: false,
+    }
+}
+
+#[test]
+fn rebuild_with_arp_publishes_the_snapshot_it_built_from() {
+    // The rebuild registers .70 for `a` from its ARP map. Were the older
+    // snapshot kept, `resolve` would read another MAC there and drop `a`.
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    cfg.devices
+        .push(mac_device("a", Some("AA:BB:CC:DD:EE:0A"), &[], "strict"));
+
+    let resolver = ProfileResolver::build(
+        &cfg,
+        &SourceBitMap::default(),
+        &crate::config::custom_list::CustomListStore::new(),
+    );
+    let ip: IpAddr = "192.168.1.70".parse().unwrap();
+    resolver.test_only_set_arp_snapshot(&[(ip, "AA:BB:CC:DD:EE:99")]);
+    resolver.test_only_rebuild_with_arp(&[(ip, "aa:bb:cc:dd:ee:0a")]);
+    assert_eq!(resolver.device_name(&ip).as_deref(), Some("a"));
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
+    assert_eq!(r.device_id.as_ref().map(|i| i.as_str()), Some("a"));
+}
+
+fn build_resolver(cfg: &ConfigV1) -> ProfileResolver {
+    ProfileResolver::build(
+        cfg,
+        &SourceBitMap::default(),
+        &crate::config::custom_list::CustomListStore::new(),
+    )
+}
+
+/// `base_config` with MAC enforcement on, plus device `b` on MAC `:02`.
+/// `b` is on `strict`, not the subnet's `kids`, so an assert can tell `b`
+/// from a fall-through. The laptop keeps its `ip` 192.168.1.42, no MAC.
+fn config_with_mac_device_b() -> ConfigV1 {
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    cfg.devices
+        .push(mac_device("b", Some("AA:BB:CC:DD:EE:02"), &[], "strict"));
+    cfg
+}
+
+/// The laptop pinned to `:01` and aliased to `:02`, under enforcement.
+fn config_with_aliased_laptop() -> ConfigV1 {
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    cfg.devices[0].mac = Some("AA:BB:CC:DD:EE:01".into());
+    cfg.devices[0].mac_aliases = vec!["AA:BB:CC:DD:EE:02".into()];
+    cfg
+}
+
+/// A scaffold with no subnet and no default profile, so a source that
+/// loses its device is REFUSED.
+fn scaffold_with_kids_device(device: Device) -> ConfigV1 {
+    let mut cfg = ConfigV1::test_scaffold();
+    cfg.schema_version = 4;
+    cfg.profiles.insert(
+        "kids".into(),
+        Profile {
+            display_name: "Kids".into(),
+            ..Default::default()
+        },
+    );
+    cfg.devices.push(device);
+    cfg.server.enforce_device_mac = true;
+    cfg
+}
+
+/// Resolve `ip` once under a log capture, armed after the build so the
+/// build's own lines stay out, and return the WARN messages.
+fn warns_when_resolving(resolver: &ProfileResolver, ip: IpAddr) -> Vec<String> {
+    crate::common::log_capture::arm_log_capture();
+    resolver.resolve(&ip);
+    crate::common::log_capture::take_log_capture()
+        .into_iter()
+        .filter(|(level, _)| *level == tracing::Level::WARN)
+        .map(|(_, message)| message)
+        .collect()
+}
+
+fn count_containing(messages: &[String], needle: &str) -> usize {
+    messages.iter().filter(|m| m.contains(needle)).count()
+}
+
+#[test]
+fn mac_device_at_another_devices_pinned_ip_resolves_to_itself() {
+    let mut cfg = config_with_mac_device_b();
+    cfg.devices[0].mac = Some("AA:BB:CC:DD:EE:01".into());
+    let resolver = build_resolver(&cfg);
+    let ip: IpAddr = "192.168.1.42".parse().unwrap();
+    resolver.test_only_set_arp_snapshot(&[(ip, "AA:BB:CC:DD:EE:02")]);
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
+    assert_eq!(r.device_id.as_ref().map(|i| i.as_str()), Some("b"));
+    assert_eq!(r.profile.unwrap().name.as_str(), "strict");
+}
+
+#[test]
+fn mac_device_at_an_ip_arp_learned_for_another_device_resolves_to_itself() {
+    let mut cfg = config_with_mac_device_b();
+    cfg.devices
+        .push(mac_device("a", Some("AA:BB:CC:DD:EE:0A"), &[], "default"));
+    let resolver = build_resolver(&cfg);
+    let ip: IpAddr = "192.168.1.70".parse().unwrap();
+    // The rebuild registers .70 for `a`; then `b` takes the address.
+    resolver.test_only_rebuild_with_arp(&[(ip, "AA:BB:CC:DD:EE:0A")]);
+    assert_eq!(resolver.device_name(&ip).as_deref(), Some("a"));
+    resolver.test_only_set_arp_snapshot(&[(ip, "AA:BB:CC:DD:EE:02")]);
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
+    assert_eq!(r.device_id.as_ref().map(|i| i.as_str()), Some("b"));
+    assert_eq!(r.profile.unwrap().name.as_str(), "strict");
+}
+
+#[test]
+fn mac_alias_at_the_pinned_ip_keeps_the_device() {
+    let resolver = build_resolver(&config_with_aliased_laptop());
+    let ip: IpAddr = "192.168.1.42".parse().unwrap();
+    resolver.test_only_set_arp_snapshot(&[(ip, "AA:BB:CC:DD:EE:02")]);
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
+    assert_eq!(r.device_id.as_ref().map(|i| i.as_str()), Some("laptop"));
+    assert_eq!(r.profile.unwrap().name.as_str(), "default");
+}
+
+#[test]
+fn mac_device_at_an_ip_only_devices_address_resolves_to_itself() {
+    let resolver = build_resolver(&config_with_mac_device_b());
+    let ip: IpAddr = "192.168.1.42".parse().unwrap();
+    resolver.test_only_set_arp_snapshot(&[(ip, "AA:BB:CC:DD:EE:02")]);
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
+    assert_eq!(r.device_id.as_ref().map(|i| i.as_str()), Some("b"));
+    assert_eq!(r.profile.unwrap().name.as_str(), "strict");
+}
+
+#[test]
+fn unknown_mac_at_an_ip_only_devices_address_still_falls_through() {
+    let resolver = build_resolver(&config_with_mac_device_b());
+    let ip: IpAddr = "192.168.1.42".parse().unwrap();
+    resolver.test_only_set_arp_snapshot(&[(ip, "AA:BB:CC:DD:EE:99")]);
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.level, Some(ResolveLevel::Subnet));
+    assert!(r.device_id.is_none());
+    assert_eq!(r.profile.unwrap().name.as_str(), "kids");
+}
+
+#[test]
+fn mac_mismatch_warning_tells_a_found_device_from_a_fall_through() {
+    // One resolver per case, so each starts with an empty throttle ring.
+    let ip: IpAddr = "192.168.1.42".parse().unwrap();
+    let mut pinned = config_with_mac_device_b();
+    pinned.devices[0].mac = Some("AA:BB:CC:DD:EE:01".into());
+
+    let resolver = build_resolver(&pinned);
+    resolver.test_only_set_arp_snapshot(&[(ip, "AA:BB:CC:DD:EE:02")]);
+    let found = warns_when_resolving(&resolver, ip);
+    assert_eq!(
+        count_containing(&found, "belongs to another device"),
+        1,
+        "{found:?}"
+    );
+    assert_eq!(count_containing(&found, "MAC mismatch"), 0, "{found:?}");
+
+    let resolver = build_resolver(&pinned);
+    resolver.test_only_set_arp_snapshot(&[(ip, "AA:BB:CC:DD:EE:99")]);
+    let unknown = warns_when_resolving(&resolver, ip);
+    assert_eq!(count_containing(&unknown, "MAC mismatch"), 1, "{unknown:?}");
+    assert_eq!(
+        count_containing(&unknown, "belongs to another device"),
+        0,
+        "{unknown:?}"
+    );
+
+    let resolver = build_resolver(&config_with_aliased_laptop());
+    resolver.test_only_set_arp_snapshot(&[(ip, "AA:BB:CC:DD:EE:02")]);
+    let alias = warns_when_resolving(&resolver, ip);
+    assert_eq!(count_containing(&alias, "MAC mismatch"), 0, "{alias:?}");
+    assert_eq!(
+        count_containing(&alias, "belongs to another device"),
+        0,
+        "{alias:?}"
+    );
+}
+
+#[test]
+fn mac_alias_at_an_arp_learned_ip_keeps_the_device_after_a_rebuild() {
+    let resolver = build_resolver(&scaffold_with_kids_device(mac_device(
+        "kids-phone",
+        Some("AA:BB:CC:DD:EE:01"),
+        &["AA:BB:CC:DD:EE:02"],
+        "kids",
+    )));
+    let ip: IpAddr = "10.0.0.77".parse().unwrap();
+    // The rebuild registers the alias address under the device.
+    resolver.test_only_rebuild_with_arp(&[(ip, "AA:BB:CC:DD:EE:02")]);
+    assert_eq!(resolver.device_name(&ip).as_deref(), Some("kids-phone"));
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
+    assert_eq!(r.device_id.as_ref().map(|i| i.as_str()), Some("kids-phone"));
+    assert_eq!(r.profile.unwrap().name.as_str(), "kids");
+}
+
+#[test]
+fn alias_only_device_keeps_its_profile_after_a_rebuild() {
+    let resolver = build_resolver(&scaffold_with_kids_device(mac_device(
+        "kids-tablet",
+        None,
+        &["AA:BB:CC:DD:EE:03"],
+        "kids",
+    )));
+    let ip: IpAddr = "10.0.0.78".parse().unwrap();
+    resolver.test_only_rebuild_with_arp(&[(ip, "AA:BB:CC:DD:EE:03")]);
+    assert_eq!(resolver.device_name(&ip).as_deref(), Some("kids-tablet"));
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
+    assert_eq!(
+        r.device_id.as_ref().map(|i| i.as_str()),
+        Some("kids-tablet")
+    );
+    assert_eq!(r.profile.unwrap().name.as_str(), "kids");
+}
+
+#[test]
+fn mac_alias_match_logs_no_warning() {
+    let pinned_ip: IpAddr = "192.168.1.42".parse().unwrap();
+    let resolver = build_resolver(&config_with_aliased_laptop());
+    resolver.test_only_set_arp_snapshot(&[(pinned_ip, "AA:BB:CC:DD:EE:02")]);
+    let at_pinned_ip = warns_when_resolving(&resolver, pinned_ip);
+
+    let learned_ip: IpAddr = "10.0.0.78".parse().unwrap();
+    let resolver = build_resolver(&scaffold_with_kids_device(mac_device(
+        "kids-tablet",
+        None,
+        &["AA:BB:CC:DD:EE:03"],
+        "kids",
+    )));
+    resolver.test_only_rebuild_with_arp(&[(learned_ip, "AA:BB:CC:DD:EE:03")]);
+    assert_eq!(
+        resolver.device_name(&learned_ip).as_deref(),
+        Some("kids-tablet")
+    );
+    let alias_only = warns_when_resolving(&resolver, learned_ip);
+
+    for warns in [&at_pinned_ip, &alias_only] {
+        assert_eq!(count_containing(warns, "MAC mismatch"), 0, "{warns:?}");
+        assert_eq!(count_containing(warns, "pinned by IP only"), 0, "{warns:?}");
+    }
+}
+
+#[test]
+fn alias_only_device_at_its_pinned_ip_without_arp_still_falls_through() {
+    // An `ip` with aliases and no `mac` is not a pin: with no ARP entry to
+    // match an alias, the IP-only arm still drops the device.
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    cfg.devices[0].mac_aliases = vec!["AA:BB:CC:DD:EE:02".into()];
+    let resolver = build_resolver(&cfg);
+    resolver.test_only_set_arp_snapshot(&[]);
+
+    let r = resolver.resolve(&"192.168.1.42".parse().unwrap());
+    assert_eq!(r.level, Some(ResolveLevel::Subnet));
+    assert_eq!(r.profile.unwrap().name.as_str(), "kids");
 }
 
 #[test]

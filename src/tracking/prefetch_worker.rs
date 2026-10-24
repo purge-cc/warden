@@ -98,7 +98,7 @@ pub async fn run(
             // Non-blocking acquire: if the semaphore is saturated by
             // Approach A or a previous tick's refreshes, back off
             // until the next tick. Intentional bandwidth cap on
-            // Pi-class hardware.
+            // small-device hardware.
             let Ok(permit) = semaphore.clone().try_acquire_owned() else {
                 continue;
             };

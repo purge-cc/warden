@@ -449,10 +449,10 @@ pub async fn run_set(
     super::ipc_reload::report_reload_outcome(&outcome);
 
     // Printed AFTER the reload outcome on purpose: `report_reload_outcome`
-    // may say "daemon reloaded — change is live" (a frozen string, see
-    // `tests/frozen_strings_*.rs`), which is false for these two keys.
-    // This note is the qualifying last word rather than a contradiction
-    // baked into the frozen text itself.
+    // says the daemon accepted the reload request (a frozen string, see
+    // `tests/frozen_strings_*.rs`), but for these two keys the daemon then
+    // refuses that reload. This note is the qualifying last word rather
+    // than a contradiction baked into the frozen text itself.
     if let Some(note) = restart_required_note(knob) {
         println!("  note: {note}");
     }
@@ -467,9 +467,10 @@ pub async fn run_set(
 /// needs a restart" is unit-testable without stubbing the IPC socket.
 fn restart_required_note(knob: &Knob) -> Option<&'static str> {
     knob.restart_required.then_some(
-        "this checker's presence is decided once, when the daemon starts — \
-         the value is saved but the running daemon keeps its old behaviour \
-         until you restart it",
+        "this checker's presence is decided once, when the daemon starts. \
+         The value is saved, but the running daemon refuses this reload and \
+         every later one until you restart it (`systemctl restart \
+         purge-warden`) or set the value back to the one it started with",
     )
 }
 
@@ -595,5 +596,16 @@ mod tests {
         );
         assert!(parse_value(knob, "many").is_err());
         assert!(parse_value(knob, "1.5").is_err());
+    }
+
+    /// The note used to say only that the old behaviour stays until
+    /// a restart. The daemon also refuses every later reload until then, so
+    /// unrelated edits stop applying; the note must say so.
+    #[test]
+    fn restart_required_note_says_later_reloads_are_refused_until_restart() {
+        let knob = KNOBS.iter().find(|k| k.key == "rrl.enabled").unwrap();
+        let note = restart_required_note(knob).unwrap();
+        assert!(note.contains("refuses this reload and every later one"));
+        assert!(note.contains("systemctl restart purge-warden"));
     }
 }

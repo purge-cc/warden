@@ -3850,8 +3850,7 @@ async fn readiness_gate_latches_open_across_a_failing_cycle() {
 /// the type's two `compile_fail` doctests — and the atomic is private
 /// to a sibling module too. That last part is NOT something a doctest
 /// can pin (it only ever sees the crate boundary, never a module
-/// boundary inside it); `scripts/check_readiness_gate_placement.sh`
-/// does instead. So the honest answer to "which wrong implementation
+/// boundary inside it); a source lint does instead. So the honest answer to "which wrong implementation
 /// does this kill" is now: none that are expressible. It stays
 /// because the type could be loosened — a `pub` field, a `close`
 /// method — and this is the test that would then catch the loosening
@@ -3914,8 +3913,8 @@ fn cleanup_stale_caches_removes_old_files() {
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     ));
     std::fs::write(&active_orphan, "orphan").unwrap();
-    // Write cache for a source that is NOT configured
-    write_cache_to_disk(
+    // Write cache for a source that is NOT configured, past its retention.
+    let stale_body = write_cache_to_disk(
         dir.path(),
         "content/adult",
         "https://lists.purge.cc/adult.txt",
@@ -3925,6 +3924,11 @@ fn cleanup_stale_caches_removes_old_files() {
         OffsetDateTime::now_utc(),
     )
     .unwrap();
+    let stale_stem = source_to_cache_stem("content/adult");
+    let eight_days_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    for path in [stale_body, dir.path().join(format!("{stale_stem}.meta"))] {
+        set_file_modified(&path, eight_days_ago);
+    }
 
     let client = reqwest::Client::new();
     let filter = Arc::new(FilterEngine::new());
@@ -3956,7 +3960,6 @@ fn cleanup_stale_caches_removes_old_files() {
         "cleanup must remove an active-stem orphan"
     );
     // content/adult files should be removed (no longer in config).
-    let stale_stem = source_to_cache_stem("content/adult");
     assert!(!dir.path().join(format!("{stale_stem}.meta")).exists());
     assert_eq!(generation_body_paths(dir.path(), &active_stem).len(), 1);
     assert!(generation_body_paths(dir.path(), &stale_stem).is_empty());
@@ -4026,6 +4029,139 @@ fn cleanup_removes_active_generation_orphans_when_meta_is_missing() {
 
     cleanup_manager(dir.path(), source).cleanup_stale_caches(Duration::ZERO);
     assert!(!body.exists());
+}
+
+fn set_file_modified(path: &Path, modified: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+/// Write `source`'s cache and return its body and meta paths.
+fn write_unconfigured_cache(cache_dir: &Path, source: &str) -> (PathBuf, PathBuf) {
+    let body = write_cache_to_disk(
+        cache_dir,
+        source,
+        source,
+        "dropped.example\n",
+        None,
+        None,
+        OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    let meta = cache_dir.join(format!("{}.meta", source_to_cache_stem(source)));
+    (body, meta)
+}
+
+#[test]
+fn cleanup_keeps_a_recent_body_of_an_unconfigured_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let (body, meta) =
+        write_unconfigured_cache(dir.path(), "https://lists.example.test/dropped.txt");
+    // A revalidation rewrites the meta and leaves the body as it was, so the
+    // body alone can be past the retention while its stem is not.
+    set_file_modified(
+        &body,
+        std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60),
+    );
+    // Six days pins the retention to more than a day or an hour.
+    set_file_modified(
+        &meta,
+        std::time::SystemTime::now() - Duration::from_secs(6 * 24 * 60 * 60),
+    );
+
+    cleanup_manager(dir.path(), "https://lists.example.test/kept.txt")
+        .cleanup_stale_caches(Duration::ZERO);
+    assert!(meta.exists(), "cleanup removed a recent unconfigured meta");
+    assert!(
+        body.exists(),
+        "cleanup aged out a body by its own mtime, not its stem's newest"
+    );
+}
+
+#[test]
+fn cleanup_counts_a_future_mtime_as_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let (body, meta) =
+        write_unconfigured_cache(dir.path(), "https://lists.example.test/future.txt");
+    let future = std::time::SystemTime::now() + Duration::from_secs(24 * 60 * 60);
+    for path in [&body, &meta] {
+        set_file_modified(path, future);
+    }
+
+    cleanup_manager(dir.path(), "https://lists.example.test/kept.txt")
+        .cleanup_stale_caches(Duration::ZERO);
+    assert!(body.exists() && meta.exists());
+}
+
+#[tokio::test]
+async fn a_source_dropped_for_one_start_loads_from_disk_when_added_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = "https://lists.example.test/kept.txt".to_string();
+    let dropped = "https://lists.example.test/dropped.txt".to_string();
+    write_cache_to_disk(
+        dir.path(),
+        &kept,
+        &kept,
+        "kept.example\n",
+        None,
+        None,
+        OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    write_unconfigured_cache(dir.path(), &dropped);
+
+    // A start whose config omits `dropped`, as the boot path runs it.
+    let mut reduced = cleanup_manager(dir.path(), &kept);
+    reduced.load_disk_cache();
+    reduced.cleanup_stale_caches(Duration::ZERO);
+
+    // The full config back, offline: a cache-only cycle downloads nothing.
+    let sources = vec![kept, dropped.clone()];
+    let mut full = ListManager::new(
+        reqwest::Client::new(),
+        Arc::new(FilterEngine::new()),
+        sources.clone(),
+        Catalog::fallback(),
+        Duration::from_secs(3600),
+        build_source_bit_map(&sources).unwrap(),
+        TEST_CAP,
+        DEFAULT_MAX_LIST_ENTRIES,
+        Some(dir.path().to_path_buf()),
+    );
+    full.load_disk_cache();
+    assert!(
+        full.cache.contains_key(&dropped),
+        "one start without the source deleted its disk cache"
+    );
+    assert_eq!(full.refresh_with_mode(RefreshMode::CacheOnly).await, 2);
+    assert_eq!(full.served_state(), ServedState::Complete);
+    assert!(full.filter.is_blocked("kept.example"));
+    assert!(full.filter.is_blocked("dropped.example"));
+}
+
+/// The persisted catalog shares the cache dir, and its stem is never a
+/// configured source, so only an age past the retention shows whether the
+/// sweep would take it.
+#[test]
+fn cleanup_keeps_a_persisted_catalog_past_the_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    Catalog::fallback().save_to_disk(dir.path()).unwrap();
+    let eight_days_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        set_file_modified(&entry.unwrap().path(), eight_days_ago);
+    }
+
+    cleanup_manager(dir.path(), "https://lists.example.test/kept.txt")
+        .cleanup_stale_caches(Duration::ZERO);
+    assert!(
+        Catalog::load_from_disk(dir.path()).is_some(),
+        "cleanup_stale_caches removed the persisted catalog: its file name \
+         must end in neither .cache nor .meta"
+    );
 }
 
 // ── S50 T5.5: imported.local loader-bridge ─────────────────────────

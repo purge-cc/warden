@@ -53,7 +53,7 @@ pub struct PrefetchTrackerConfig {
     /// Minimum hit count within a window for a domain to enter the pool.
     pub min_hits: u32,
     /// Soft cap on tracked domains (sample-LRU eviction on overflow).
-    /// Sized so the map fits comfortably on a Pi Zero 2 W (512 MB RAM).
+    /// Sized so the map fits comfortably on a 512 MB device.
     pub max_pool_size: u32,
 }
 

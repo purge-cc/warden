@@ -35,6 +35,12 @@ pub const TRACKING_VALIDATION_RETENTION_OUT_OF_RANGE: &str =
     "retention_days must be between 1 and 365.";
 #[cfg(test)]
 pub const TRACKING_SAMPLED_LABEL: &str = "Sampled (10%)";
+/// Shown as a warning, not a success, when a save changes `retention_days`
+/// or `log_mode`: both are read once at daemon start.
+pub const TRACKING_RESTART_REQUIRED: &str = "tracking saved on disk; retention and log mode \
+     apply only after a daemon restart (systemctl restart purge-warden). Until then the \
+     daemon refuses every configuration reload, unless you set them back to the values \
+     it started with.";
 
 // Frozen strings for the auto-backup status line and the failure
 // banner. Pinned by the `auto_backup_*` tests below;

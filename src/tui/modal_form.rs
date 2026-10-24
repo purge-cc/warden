@@ -1032,9 +1032,17 @@ pub fn radio_row(
     } else {
         T.text_secondary
     });
-    let mut spans = Vec::with_capacity(6);
-    push_row_lead(&mut spans, focused, label, label_style);
-    spans.extend([
+    // Same lead as `value_row` (label, gap cell, bar cell), so the band and
+    // the marks start in the columns of the value rows around it.
+    let mut spans = vec![
+        Span::styled(
+            format!(
+                "{} ",
+                crate::tui::text::pad(&fit(label, GRID_LABEL_W), GRID_LABEL_W)
+            ),
+            label_style,
+        ),
+        Span::styled(" ", bar(Style::default())),
         Span::styled(lmark.to_string(), bar(Style::default().fg(lcol))),
         Span::styled(
             format!(" {left_label}    "),
@@ -1042,17 +1050,14 @@ pub fn radio_row(
         ),
         Span::styled(rmark.to_string(), bar(Style::default().fg(rcol))),
         Span::styled(format!(" {right_label}"), bar(Style::default().fg(rtext))),
-    ]);
-    if focused {
-        let used = VALUE_COL
-            + 2
-            + crate::tui::text::width(left_label)
-            + 5
-            + crate::tui::text::width(right_label);
-        let pad = (width as usize).saturating_sub(used);
-        if pad > 0 {
-            spans.push(Span::styled(" ".repeat(pad), Style::default().bg(T.info)));
-        }
+    ];
+    let used: usize = spans
+        .iter()
+        .map(|s| crate::tui::text::width(&s.content))
+        .sum();
+    let pad = (width as usize).saturating_sub(used);
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), bar(Style::default())));
     }
     Line::from(spans)
 }
@@ -2379,16 +2384,6 @@ pub fn render_modal<C>(
     }
 }
 
-fn push_row_lead(spans: &mut Vec<Span<'static>>, _focused: bool, label: &str, label_style: Style) {
-    spans.push(Span::styled(
-        format!(
-            "{}  ",
-            crate::tui::text::pad(&fit(label, GRID_LABEL_W), GRID_LABEL_W)
-        ),
-        label_style,
-    ));
-}
-
 /// Validation row for a fixed-height body: the pending error (`⚠ …`) if
 /// any, else a muted hint, hard-wrapped to at most `max_rows` lines of
 /// `width` cells and padded out to exactly that many rows.
@@ -2737,6 +2732,38 @@ mod tests {
         assert_eq!(buffer[(VALUE_COL as u16, 0)].fg, T.text_inverse);
         value_row("Name", "Device", false, ValueKind::Editable, None, 50).render(area, &mut buffer);
         assert_eq!(buffer[(VALUE_COL as u16, 0)].bg, T.bg_highlight);
+    }
+
+    #[test]
+    fn radio_row_shares_the_value_row_columns_and_band() {
+        use ratatui::{buffer::Buffer, widgets::Widget};
+        let area = Rect::new(0, 0, 62, 1);
+        for focused in [false, true] {
+            let surface = if focused { T.info } else { T.bg_highlight };
+            let mut value = Buffer::empty(area);
+            value_row("nature", "Block", focused, ValueKind::Editable, None, 62)
+                .render(area, &mut value);
+            let mut radio = Buffer::empty(area);
+            radio_row(
+                "nature",
+                ("Block", ValueKind::Blocking),
+                ("Allow", ValueKind::Healthy),
+                true,
+                focused,
+                62,
+            )
+            .render(area, &mut radio);
+            for (row, buffer) in [("value", &value), ("radio", &radio)] {
+                let first = (0..62u16).find(|&x| buffer[(x, 0)].bg == surface);
+                assert_eq!(first, Some(19), "{row} surface start, focused={focused}");
+                assert_eq!(
+                    buffer[(61, 0)].bg,
+                    surface,
+                    "{row} band end, focused={focused}"
+                );
+            }
+            assert_eq!(radio[(VALUE_COL as u16, 0)].symbol(), "\u{25cf}");
+        }
     }
 
     #[test]

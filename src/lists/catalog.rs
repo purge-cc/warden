@@ -285,9 +285,11 @@ impl Catalog {
     /// **Must not end in `.cache` or `.meta`.**
     /// [`ListManager::cleanup_stale_caches`](crate::lists::manager::ListManager::cleanup_stale_caches)
     /// deletes every file in this directory carrying either suffix whose stem
-    /// is not an active source — this file would qualify, delete itself on the
-    /// next boot, and put the catalog fetch back on the pre-bind path silently.
-    /// `persisted_catalog_survives_stale_cache_cleanup` is the trip-wire.
+    /// is not an active source, once the stem's newest file is 7 days old —
+    /// this file would qualify, delete itself a week after its last save, and
+    /// put the catalog fetch back on the pre-bind path silently.
+    /// `cleanup_keeps_a_persisted_catalog_past_the_retention` in the manager
+    /// tests is the trip-wire.
     const DISK_FILENAME: &str = "catalog.json";
 
     /// Persist this catalog into `dir` so the next boot can resolve list
@@ -513,8 +515,7 @@ pub enum CatalogError {
 mod tests {
     use super::*;
 
-    /// One list's row in `tests/fixtures/catalog_census.json` — see
-    /// `scripts/catalog_census.sh` for how the fixture is produced.
+    /// One list's row in `tests/fixtures/catalog_census.json`.
     #[derive(serde::Deserialize)]
     struct CensusList {
         id: String,
@@ -534,9 +535,8 @@ mod tests {
     }
 
     fn load_census() -> Census {
-        serde_json::from_str(include_str!("../../tests/fixtures/catalog_census.json")).expect(
-            "tests/fixtures/catalog_census.json must parse — re-run scripts/catalog_census.sh",
-        )
+        serde_json::from_str(include_str!("../../tests/fixtures/catalog_census.json"))
+            .expect("tests/fixtures/catalog_census.json must parse — re-run the catalog census")
     }
 
     #[test]
@@ -676,9 +676,8 @@ mod tests {
     }
 
     /// Pins the shipped corpus/per-list defaults against the last real
-    /// census (`tests/fixtures/catalog_census.json`, produced by
-    /// `scripts/catalog_census.sh`) instead of trusting a number written
-    /// into a doc comment once and never re-checked.
+    /// census (`tests/fixtures/catalog_census.json`) instead of trusting a
+    /// number written into a doc comment once and never re-checked.
     ///
     /// Every size comparison here is against the fixture's **union**
     /// fields, never against a sum of per-list `entries`: the sum
@@ -695,11 +694,11 @@ mod tests {
 
         assert_eq!(
             census.schema, 1,
-            "unexpected catalog_census.json schema — re-run scripts/catalog_census.sh"
+            "unexpected catalog_census.json schema — re-run the catalog census"
         );
         assert!(
             !census.lists.is_empty(),
-            "catalog_census.json has no lists — re-run scripts/catalog_census.sh"
+            "catalog_census.json has no lists — re-run the catalog census"
         );
 
         let fallback = Catalog::fallback();
@@ -709,7 +708,7 @@ mod tests {
             if fallback.resolve(&l.id).is_none() {
                 violations.push(format!(
                     "census list '{}' does not resolve in Catalog::fallback() — \
-                     add it to FALLBACK_ENTRIES, or re-run scripts/catalog_census.sh \
+                     add it to FALLBACK_ENTRIES, or re-run the catalog census \
                      if it was retired upstream",
                     l.id
                 ));
@@ -719,14 +718,14 @@ mod tests {
         if census.union_all * 100 > defaults.max_total_domains as u64 * 80 {
             violations.push(format!(
                 "union_all {} leaves less than 20% headroom under max_total_domains {} — \
-                 re-run scripts/catalog_census.sh and raise the ceiling",
+                 re-run the catalog census and raise the ceiling",
                 census.union_all, defaults.max_total_domains
             ));
         }
         if census.union_default_sources * 100 > defaults.max_total_domains as u64 * 80 {
             violations.push(format!(
                 "union_default_sources {} leaves less than 20% headroom under \
-                 max_total_domains {} — re-run scripts/catalog_census.sh and raise the ceiling",
+                 max_total_domains {} — re-run the catalog census and raise the ceiling",
                 census.union_default_sources, defaults.max_total_domains
             ));
         }
@@ -735,7 +734,7 @@ mod tests {
         if max_entries_seen * 100 > defaults.max_entries as u64 * 80 {
             violations.push(format!(
                 "the largest census list ({max_entries_seen} entries) leaves less than 20% \
-                 headroom under max_entries {} — re-run scripts/catalog_census.sh and raise \
+                 headroom under max_entries {} — re-run the catalog census and raise \
                  the per-list cap",
                 defaults.max_entries
             ));
@@ -745,7 +744,7 @@ mod tests {
         if max_body_seen * 100 > defaults.max_body_bytes as u64 * 80 {
             violations.push(format!(
                 "the largest census list body ({max_body_seen} bytes) leaves less than 20% \
-                 headroom under max_body_bytes {} — re-run scripts/catalog_census.sh and \
+                 headroom under max_body_bytes {} — re-run the catalog census and \
                  raise the per-list cap",
                 defaults.max_body_bytes
             ));
@@ -756,7 +755,7 @@ mod tests {
             violations.push(format!(
                 "union_all {} is not between the largest single list ({max_entries_seen}) and \
                  the raw sum of entries ({sum_entries}) — the fixture does not look like a \
-                 real census; re-run scripts/catalog_census.sh",
+                 real census; re-run the catalog census",
                 census.union_all
             ));
         }
@@ -864,7 +863,7 @@ mod tests {
         assert!(
             drifted.is_empty(),
             "the live catalog has drifted from the last census: {drifted:?} — \
-             re-run scripts/catalog_census.sh and commit the fixture"
+             re-run the catalog census and commit the fixture"
         );
     }
 
@@ -1051,45 +1050,13 @@ mod tests {
     /// passing while testing *absence* instead of corruption — measured,
     /// not assumed (it stayed green under the `catalog.cache` mutation).
     /// The filename's actual value is pinned where it matters, by
-    /// `persisted_catalog_survives_stale_cache_cleanup`.
+    /// `cleanup_keeps_a_persisted_catalog_past_the_retention` in the manager
+    /// tests.
     #[test]
     fn corrupt_catalog_on_disk_is_none() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(Catalog::DISK_FILENAME), b"{ not json").unwrap();
         assert!(Catalog::load_from_disk(dir.path()).is_none());
-    }
-
-    /// The persisted catalog must survive `cleanup_stale_caches`, which
-    /// shares its directory. This fails loudly if someone renames the
-    /// file to `catalog.cache`.
-    #[test]
-    fn persisted_catalog_survives_stale_cache_cleanup() {
-        use crate::lists::manager::{build_source_bit_map, ListManager};
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        let dir = tempfile::tempdir().unwrap();
-        Catalog::fallback().save_to_disk(dir.path()).expect("save");
-
-        let source_bits = build_source_bit_map(&[]).expect("empty is fine");
-        let mgr = ListManager::new(
-            reqwest::Client::new(),
-            Arc::new(crate::filter::engine::FilterEngine::new()),
-            vec![],
-            Catalog::fallback(),
-            Duration::from_secs(3600),
-            source_bits,
-            1024 * 1024,
-            10_000,
-            Some(dir.path().to_path_buf()),
-        );
-        mgr.cleanup_stale_caches(Duration::ZERO);
-
-        assert!(
-            Catalog::load_from_disk(dir.path()).is_some(),
-            "cleanup_stale_caches must not eat the catalog — check the filename \
-             suffix, it must be neither .cache nor .meta"
-        );
     }
 
     /// Run `load_from_disk` on a thread so a blocking open fails the test

@@ -1219,6 +1219,13 @@ async fn handle_key_with_reload(
         && (app.subnets.modal.is_some() || app.subnets.inspect.is_some())
     {
         if app.subnets.inspect.is_some() {
+            // Neither inspect panel has a text field, so the quit keys
+            // keep their meaning there.
+            if key.code == KeyCode::Char('q')
+                || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                return query_rule_batch::request_quit(app);
+            }
             handle_subnet_inspect_key(app, key);
         } else {
             handle_subnet_modal_key(app, key, poller, config_path).await;
@@ -1487,15 +1494,17 @@ async fn handle_key_with_reload(
         false
     };
 
+    // Before the read-only gate: sorting changes no policy. Outside sort
+    // focus the handler takes only `s`; in it, a key it does not use ends
+    // the focus and still reaches the gate.
+    if !mnemonic_dispatched && mouse::handle_sort_key(app, key) {
+        return false;
+    }
     #[cfg(feature = "cluster")]
     if !mnemonic_dispatched && nodes::block_policy_mutation(app, key) {
         if dispatched_from_help {
             app.show_help = true;
         }
-        return false;
-    }
-
-    if !mnemonic_dispatched && mouse::handle_sort_key(app, key) {
         return false;
     }
     if !mnemonic_dispatched {
@@ -1931,6 +1940,14 @@ fn handle_subnets_key(app: &mut App, key: KeyEvent) {
             if let Some(modal) = build_subnet_remove_modal(app) {
                 app.subnets.modal = Some(modal);
             }
+        }
+        // With no row there is nothing to inspect: the panel would draw
+        // nothing and still take every key. Without a config the tab
+        // lists no row, even when a discovered candidate is selected.
+        KeyCode::Char('i' | 'c')
+            if app.loaded_config.is_none() || app.subnets.selected_id.is_none() =>
+        {
+            app.status_err("no subnet selected".into());
         }
         KeyCode::Char('i') => {
             app.subnets.inspect = Some(crate::tui::app::SubnetInspect::Details);
@@ -3745,7 +3762,7 @@ fn handle_devices_key(app: &mut App, key: KeyEvent) {
                 app.devices.delete_focus = 0;
             }
             Some(tabs::devices::DeviceRow::Unmapped(_)) => {
-                app.status_err("delete (d) only works on mapped rows".into());
+                app.status_err("remove (d) only works on mapped rows".into());
             }
             _ => {
                 app.status_err("no mapped client selected — ↑/↓ to pick one first".into());
@@ -3882,7 +3899,7 @@ async fn handle_lists_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, conf
                     app.lists.edit_modal = Some(modal);
                 }
                 Ok(None) => app.status_err(
-                    "unmanaged sources must be promoted before they can be safely deleted".into(),
+                    "unmanaged sources must be promoted before they can be safely removed".into(),
                 ),
                 Err(message) => app.status_err(message),
             }
@@ -7496,8 +7513,9 @@ fn auto_backup_view(config_path: &Path) -> crate::tui::app::AutoBackupView {
 /// suspends it for the length of the extraction plus the reload round-trip. And
 /// the extraction is not even an await that yields the worker: `restore_archive`
 /// is a synchronous syscall storm (untar → copy → validate → atomic rename), so
-/// it pins the thread it lands on. `#[tokio::main]` sizes the worker pool to the
-/// core count, so on a small box (the Pi class) that thread is *the* event loop.
+/// it pins the thread it lands on. The multi-thread runtime sizes the worker
+/// pool to the core count, so on a small box (a small device) that thread is
+/// *the* event loop.
 /// Hence a spawned task, and inside it the blocking pool — see `execute_restore`.
 ///
 /// Falls back to running inline when no job channel is wired (unit tests /
@@ -8864,12 +8882,19 @@ async fn handle_modal_key(app: &mut App, key: KeyEvent, poller: &IpcPoller) {
                 // Arrows alias Tab / Shift-Tab. Safe to bind: the text
                 // fields consume only `KeyCode::Char`, so before this the
                 // arrows fell through to the catch-all and did nothing.
+                // The empty-vocabulary guide is about the field it was
+                // shown on, so it clears when focus moves; a validation
+                // error stays.
                 KeyCode::Tab | KeyCode::Down => {
                     form.focus_next();
+                    form.error_message
+                        .take_if(|m| *m == EMPTY_LABELS_GUIDE || *m == EMPTY_GROUPS_GUIDE);
                     app.devices.modal = Some(DeviceModal::Form(form));
                 }
                 KeyCode::BackTab | KeyCode::Up => {
                     form.focus_prev();
+                    form.error_message
+                        .take_if(|m| *m == EMPTY_LABELS_GUIDE || *m == EMPTY_GROUPS_GUIDE);
                     app.devices.modal = Some(DeviceModal::Form(form));
                 }
                 KeyCode::Backspace => {
@@ -8901,6 +8926,12 @@ async fn handle_modal_key(app: &mut App, key: KeyEvent, poller: &IpcPoller) {
                     // and decides whether to put the modal back (with an
                     // error message) or close it (success).
                     DeviceFormFocus::Save => submit_form(app, form, poller).await,
+                    // A field with nothing to pick shows its guide in the
+                    // form instead of saving, whatever the buffer holds.
+                    DeviceFormFocus::Field(f) if empty_vocab_guide(&form, f).is_some() => {
+                        form.error_message = empty_vocab_guide(&form, f).map(str::to_owned);
+                        app.devices.modal = Some(DeviceModal::Form(form));
+                    }
                     // A select-only field opens the popup picker instead of
                     // submitting.
                     DeviceFormFocus::Field(f) if is_select_only_field(&form, f) => {
@@ -11563,6 +11594,32 @@ fn is_select_only_field(form: &DeviceFormState, field: DeviceFormField) -> bool 
         DeviceFormField::Device => !form.device_types_snapshot.is_empty(),
         DeviceFormField::Department => !form.departments_snapshot.is_empty(),
         _ => false,
+    }
+}
+
+const EMPTY_LABELS_GUIDE: &str = "none declared \u{b7} type one, or add in Labels";
+const EMPTY_GROUPS_GUIDE: &str = "none declared \u{b7} add one in Groups";
+
+/// The guide for a device-form field whose vocabulary is empty, or `None`
+/// when the field has values to pick from. One answer for the placeholder,
+/// the focus hint and Enter, so the three cannot disagree. Enter on such a
+/// field shows the guide instead of saving the form.
+fn empty_vocab_guide(form: &DeviceFormState, field: DeviceFormField) -> Option<&'static str> {
+    match field {
+        DeviceFormField::Owner | DeviceFormField::Device | DeviceFormField::Department
+            if !is_select_only_field(form, field) =>
+        {
+            Some(EMPTY_LABELS_GUIDE)
+        }
+        // Mirrors the option list `open_field_picker` builds: configured
+        // groups plus the current membership. A stale membership keeps the
+        // picker, so it stays visible and removable.
+        DeviceFormField::Group
+            if form.groups_snapshot.is_empty() && csv_items(&form.groups).is_empty() =>
+        {
+            Some(EMPTY_GROUPS_GUIDE)
+        }
+        _ => None,
     }
 }
 

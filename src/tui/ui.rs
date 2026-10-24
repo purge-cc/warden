@@ -910,6 +910,18 @@ fn compact_hint_spans(hints: &'static str) -> Vec<Span<'static>> {
     spans
 }
 
+/// A compact legend that ends with the read-only state. The state is plain
+/// muted text: through [`compact_hint_spans`] it would paint as a key cap.
+fn read_only_hint_spans(hints: &'static str) -> Vec<Span<'static>> {
+    let mut spans = compact_hint_spans(hints);
+    spans.push(Span::raw("  "));
+    spans.push(Span::styled(
+        "read-only policy",
+        Style::default().fg(T.text_muted),
+    ));
+    spans
+}
+
 fn global_hints() -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     spans.extend(key_span("Tab", "screen"));
@@ -1229,7 +1241,7 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
         .filter_focus
         .is_some_and(|(leaf, _)| leaf == app.active_leaf)
     {
-        return compact_hint_spans("Tab/Shift+Tab move · Enter open · Del clear · Esc table");
+        return compact_hint_spans("Tab move · Enter open · Del clear · Esc table");
     }
     if app.lists.import_source.is_some() {
         return compact_hint_spans("Tab focus · ↑↓ choose · Enter activate · Esc cancel");
@@ -1257,14 +1269,37 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
     if app.settings.tracking_panel.is_some() {
         return compact_hint_spans("Tab focus · Space toggle · s save · Esc close");
     }
+    // Ahead of the focused card and the read-only legend: the sort keys
+    // run before both, and sorting changes no policy.
+    if app.mouse.sort_focus_leaf() == Some(app.active_leaf) {
+        return compact_hint_spans("←→/Tab column · Enter sort · Esc done");
+    }
+
+    // Ahead of the read-only legend: a focused card still scrolls and
+    // still returns to its table on a read-only node.
+    if matches!(
+        app.active_leaf,
+        Leaf::Devices | Leaf::Profiles | Leaf::Groups | Leaf::LocalDns
+    ) && crate::tui::detail_panel::focused(app, app.active_leaf)
+    {
+        if !crate::tui::query_rule_batch::editable(app) {
+            return read_only_hint_spans("↑↓ scroll · Esc table");
+        }
+        if app.active_leaf == Leaf::Devices && focused_device_is_unmapped(app) {
+            return compact_hint_spans("↑↓ scroll · Esc table · Enter promote");
+        }
+        return compact_hint_spans("↑↓ scroll · Esc table · Enter edit · d remove");
+    }
 
     #[cfg(feature = "cluster")]
     if crate::tui::nodes::is_replicated_leaf(app.active_leaf)
         && !crate::tui::nodes::policy_access(app).editable
     {
+        if app.active_leaf == Leaf::QueryLog {
+            return read_only_hint_spans("i details");
+        }
         let hints = match app.active_leaf {
             Leaf::Dashboard => "↑↓ scroll · read-only policy",
-            Leaf::QueryLog => "f filters · i details · read-only policy",
             Leaf::Devices => "f filters · → details · read-only policy",
             Leaf::Profiles | Leaf::Groups | Leaf::LocalDns | Leaf::Subnets => {
                 "→ details · ↑↓ select · read-only policy"
@@ -1282,20 +1317,9 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
         return compact_hint_spans("b backup · t tracking · restore locked to primary");
     }
 
-    if matches!(
-        app.active_leaf,
-        Leaf::Devices | Leaf::Profiles | Leaf::Groups | Leaf::LocalDns
-    ) && crate::tui::detail_panel::focused(app, app.active_leaf)
-    {
-        return compact_hint_spans("↑↓ scroll · PgUp/PgDn page · Esc table · e edit");
-    }
-
     let mut spans: Vec<Span<'static>> = Vec::new();
     spans.push(Span::raw(" "));
-    if matches!(
-        app.active_leaf,
-        Leaf::QueryLog | Leaf::Devices | Leaf::Lists | Leaf::Logs
-    ) {
+    if matches!(app.active_leaf, Leaf::Devices | Leaf::Lists | Leaf::Logs) {
         spans.extend(key_span("f", "filters"));
         spans.push(Span::raw("  "));
     }
@@ -1318,7 +1342,7 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
             spans.push(Span::raw("  "));
             spans.extend(key_span("i", "details"));
             spans.push(Span::raw("  "));
-            spans.extend(key_span("d", "delete"));
+            spans.extend(key_span("d", "remove"));
         }
         Leaf::LocalDns => {
             // Surface the three modal openers in the
@@ -1334,7 +1358,7 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
             spans.push(Span::raw("  "));
             spans.extend(key_span("i", "details"));
             spans.push(Span::raw("  "));
-            spans.extend(key_span("d", "delete"));
+            spans.extend(key_span("d", "remove"));
         }
         Leaf::Profiles => {
             // The three modal openers — mirrors the
@@ -1343,7 +1367,7 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
             spans.push(Span::raw("  "));
             spans.extend(key_span("e", "edit"));
             spans.push(Span::raw("  "));
-            spans.extend(key_span("d", "delete"));
+            spans.extend(key_span("d", "remove"));
             spans.push(Span::raw("  "));
             spans.extend(key_span("i", "info"));
         }
@@ -1363,7 +1387,7 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
             spans.push(Span::raw("  "));
             spans.extend(key_span("a", "add"));
             spans.push(Span::raw("  "));
-            spans.extend(key_span("d", "delete"));
+            spans.extend(key_span("d", "remove"));
         }
         Leaf::Rules => {
             // Rules tab is interactive: Enter opens the
@@ -1378,13 +1402,17 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
             spans.extend(key_span("d", "delete"));
         }
         Leaf::QueryLog => {
-            // Contextual Enter hint that auto-flips with
-            // the selected row's status (BLOCKED → allowlist, ALLOWED
-            // → blocklist, neutral statuses → muted "not actionable").
-            // Empty Query Log or no selection → no hint at all.
+            // The main action leads, so it survives the 80-column floor.
+            // It flips with the selected row's status (BLOCKED → hold
+            // allow, ALLOWED → hold block, neutral statuses → muted "no
+            // rule"); an empty Query Log or no selection shows none. The
+            // filter card names `f`, so this footer does not.
+            let enter = query_log_hint_spans(app);
+            if !enter.is_empty() {
+                spans.extend(enter);
+                spans.push(Span::raw("  "));
+            }
             spans.extend(key_span("i", "details"));
-            spans.push(Span::raw("  "));
-            spans.extend(query_log_hint_spans(app));
         }
         Leaf::Settings => {
             // Backup/Restore actions on the Settings tab used to be
@@ -1428,7 +1456,7 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
             spans.push(Span::raw("  "));
             spans.extend(key_span("e", "edit"));
             spans.push(Span::raw("  "));
-            spans.extend(key_span("d", "delete"));
+            spans.extend(key_span("d", "remove"));
         }
         // The three openers, shown from either pane: `e` and `d` read the
         // focused list row, `a` reads the focused pane. None collides with
@@ -1448,7 +1476,7 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
                 spans.push(Span::raw("  "));
                 spans.extend(key_span("e", "edit"));
                 spans.push(Span::raw("  "));
-                spans.extend(key_span("d", "delete"));
+                spans.extend(key_span("d", "remove"));
                 spans.push(Span::raw("  "));
                 spans.extend(key_span("m", "mount"));
 
@@ -1483,7 +1511,7 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
             spans.push(Span::raw("  "));
             spans.extend(key_span("i", "details"));
             spans.push(Span::raw("  "));
-            spans.extend(key_span("d", "delete"));
+            spans.extend(key_span("d", "remove"));
         }
         // The document's own keys. `e` moved here with the
         // viewer — it edits the file, not a setting.
@@ -1536,14 +1564,27 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
     spans
 }
 
+/// True when the Devices row under the cursor is unmapped, resolved as
+/// `handle_devices_key` resolves it, where Enter promotes instead of editing.
+fn focused_device_is_unmapped(app: &App) -> bool {
+    let rows = tabs::devices::build_display_rows(app);
+    crate::tui::app::resolve_row_index(
+        &rows,
+        app.devices.selected_id.as_ref(),
+        tabs::devices::row_key,
+    )
+    .or_else(|| tabs::devices::current_selection(&app.devices.table_state, &rows))
+    .is_some_and(|index| matches!(rows.get(index), Some(tabs::devices::DeviceRow::Unmapped(_))))
+}
+
 /// Query Log footer hint cluster — picks the verb based on the focused
 /// row's `result` via [`crate::tui::query_log_rule_modal::inferred_action`]:
 ///
 /// | inferred_action       | hint                                  |
 /// |-----------------------|---------------------------------------|
-/// | `Some(Action::Allow)` | `[Enter] allowlist this query`        |
-/// | `Some(Action::Deny)`  | `[Enter] blocklist this query`        |
-/// | `None`                | `[Enter] (not actionable on this row)` (muted) |
+/// | `Some(Action::Allow)` | `[Enter] hold allow`                  |
+/// | `Some(Action::Deny)`  | `[Enter] hold block`                  |
+/// | `None`                | `[Enter] no rule` (muted)             |
 /// | no selection / empty  | empty Vec (footer stays clean)        |
 ///
 /// The neutral case dims the whole cluster via `T.text_muted` so the
@@ -1561,9 +1602,9 @@ fn query_log_hint_spans(app: &App) -> Vec<Span<'static>> {
     };
 
     match inferred_action(&entry.result) {
-        Some(Action::Allow) => key_span("Enter", "allowlist this query").to_vec(),
-        Some(Action::Deny) => key_span("Enter", "blocklist this query").to_vec(),
-        None => muted_hint("Enter", "(not actionable on this row)"),
+        Some(Action::Allow) => key_span("Enter", "hold allow").to_vec(),
+        Some(Action::Deny) => key_span("Enter", "hold block").to_vec(),
+        None => muted_hint("Enter", "no rule"),
     }
 }
 
@@ -1715,13 +1756,17 @@ mod tests {
     const FOOTER_FLOOR_COLS: u16 = 80;
 
     fn footer_text_at(app: &App, cols: u16) -> String {
+        let buf = footer_buffer_at(app, cols);
+        (0..cols).map(|x| buf[(x, 0)].symbol()).collect()
+    }
+
+    fn footer_buffer_at(app: &App, cols: u16) -> ratatui::buffer::Buffer {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
         let mut term = Terminal::new(TestBackend::new(cols, 1)).unwrap();
         term.draw(|f| render_footer(f, f.area(), app)).unwrap();
-        let buf = term.backend().buffer().clone();
-        (0..cols).map(|x| buf[(x, 0)].symbol()).collect()
+        term.backend().buffer().clone()
     }
 
     fn footer_text(app: &App) -> String {
@@ -2321,7 +2366,7 @@ mod tests {
         let rendered = spans_to_string(&tab_hints_for(&app));
         assert!(rendered.contains("a add"), "got: {rendered}");
         assert!(rendered.contains("e edit"), "got: {rendered}");
-        assert!(rendered.contains("d delete"), "got: {rendered}");
+        assert!(rendered.contains("d remove"), "got: {rendered}");
 
         let globals = spans_to_string(&global_hints());
         for pat in ["[a]", "[e]", "[d]"] {
@@ -2330,6 +2375,34 @@ mod tests {
                 "global cluster must NOT also bind `{pat}` (collides with \
                  Labels); got: {globals}"
             );
+        }
+    }
+
+    /// `d` takes a config entry out, so every footer that offers it says
+    /// remove, like the dialog it opens and the CLI verb. Both Custom Lists
+    /// panes are walked because each has its own legend.
+    #[test]
+    fn every_d_footer_says_remove() {
+        use crate::tui::app::CustomListsFocus;
+        for leaf in [
+            Leaf::Devices,
+            Leaf::Groups,
+            Leaf::LocalDns,
+            Leaf::Profiles,
+            Leaf::Lists,
+            Leaf::CustomLists,
+            Leaf::Labels,
+        ] {
+            for focus in [CustomListsFocus::Lists, CustomListsFocus::Rules] {
+                let mut app = App::known_standalone_for_test();
+                app.active_leaf = leaf;
+                app.custom_lists.focus = focus;
+                let rendered = spans_to_string(&tab_hints_for(&app));
+                assert!(
+                    rendered.contains("d remove"),
+                    "{leaf:?} ({focus:?}) footer must say `d remove`; got: {rendered}"
+                );
+            }
         }
     }
 
@@ -2392,19 +2465,7 @@ mod tests {
                  silent elision; shrink it"
             );
 
-            let mut groups = 0usize;
-            let mut in_group = false;
-            for span in &hints {
-                let is_sep = span.style == Style::default()
-                    && !span.content.is_empty()
-                    && span.content.trim().is_empty();
-                if is_sep {
-                    in_group = false;
-                } else if !in_group {
-                    groups += 1;
-                    in_group = true;
-                }
-            }
+            let groups = hint_groups(&hints);
             assert!(
                 groups <= 4,
                 "{leaf:?}'s footer carries {groups} verb(s), over the \
@@ -2420,6 +2481,193 @@ mod tests {
                 !footer.contains('\u{2026}'),
                 "{leaf:?}'s footer elided at the 80-column floor: {footer:?}"
             );
+        }
+    }
+
+    /// Hint groups in a legend, split as [`elide_hints`] splits them: runs
+    /// between whitespace-only separator spans.
+    fn hint_groups(hints: &[Span<'_>]) -> usize {
+        let mut groups = 0usize;
+        let mut in_group = false;
+        for span in hints {
+            let is_sep = span.style == Style::default()
+                && !span.content.is_empty()
+                && span.content.trim().is_empty();
+            if is_sep {
+                in_group = false;
+            } else if !in_group {
+                groups += 1;
+                in_group = true;
+            }
+        }
+        groups
+    }
+
+    /// The leaves whose detail card takes focus with Right.
+    const CARD_LEAVES: [Leaf; 4] = [Leaf::Profiles, Leaf::Groups, Leaf::LocalDns, Leaf::Devices];
+
+    /// One mapped and one unmapped device, with the cursor on `selected`.
+    fn devices_app(selected: &str) -> App {
+        let mut app = App::known_standalone_for_test();
+        app.device_view = Some(
+            serde_json::from_value(serde_json::json!({
+                "mapped": [{
+                    "ip": "10.10.1.50", "name": "kitchen-tv", "profile": "default",
+                    "queries": 0, "blocked": 0, "cache_hits": 0, "last_seen": 0,
+                    "online": false
+                }],
+                "unmapped": [{
+                    "ip": "10.10.1.77", "queries": 0, "blocked": 0, "last_seen": 0,
+                    "online": false
+                }],
+            }))
+            .unwrap(),
+        );
+        app.devices.selected_id = Some(selected.into());
+        app
+    }
+
+    /// Give the detail card of `leaf` focus, as Right does once it is painted.
+    fn focus_card(app: &mut App, leaf: Leaf) {
+        app.active_leaf = leaf;
+        crate::tui::detail_panel::prepare(app, leaf, "k");
+        assert!(crate::tui::detail_panel::focus(app, leaf));
+    }
+
+    /// The legend is exactly `want`, at most four verbs, and whole at the
+    /// 80-column floor.
+    fn assert_floor_legend(app: &App, want: &str) {
+        let leaf = app.active_leaf;
+        let hints = tab_hints_for(app);
+        assert_eq!(spans_to_string(&hints), want, "{leaf:?}");
+        assert!(hint_groups(&hints) <= 4, "{leaf:?}: over four verbs");
+        let footer = footer_text_at(app, FOOTER_FLOOR_COLS);
+        assert!(
+            footer.starts_with(want),
+            "{leaf:?} at 80 columns: {footer:?}"
+        );
+        assert!(!footer.contains('\u{2026}'), "{leaf:?} elided: {footer:?}");
+    }
+
+    /// The read-only state paints as muted text, never as a key cap.
+    #[cfg(feature = "cluster")]
+    fn assert_read_only_is_text(app: &App) {
+        let buf = footer_buffer_at(app, FOOTER_FLOOR_COLS);
+        let row: String = (0..FOOTER_FLOOR_COLS)
+            .map(|x| buf[(x, 0)].symbol())
+            .collect();
+        let at = row.find("read-only").expect("read-only state");
+        let start = row[..at].chars().count() as u16;
+        for x in start..start + 9 {
+            assert_ne!(
+                buf[(x, 0)].bg,
+                T.bg_highlight,
+                "cell {x} paints as a key cap"
+            );
+            assert_eq!(buf[(x, 0)].fg, T.text_muted, "cell {x}");
+        }
+    }
+
+    /// A Standalone app turned into a Secondary node: policy is read-only.
+    #[cfg(feature = "cluster")]
+    fn make_secondary(app: &mut App) {
+        use crate::cluster::lifecycle::NodeRole;
+        let status = app.nodes_status.as_mut().expect("known role");
+        status.saved_role = NodeRole::Secondary;
+        status.active_role = Some(NodeRole::Secondary);
+    }
+
+    #[test]
+    fn focused_card_footer_offers_enter_edit_and_d_remove_at_80_cols() {
+        for leaf in CARD_LEAVES {
+            let mut app = devices_app("kitchen-tv");
+            focus_card(&mut app, leaf);
+            assert_floor_legend(&app, " ↑↓ scroll   Esc table   Enter edit   d remove");
+        }
+    }
+
+    #[test]
+    fn focused_unmapped_device_card_offers_enter_promote() {
+        let mut app = devices_app("10.10.1.77");
+        focus_card(&mut app, Leaf::Devices);
+        assert_floor_legend(&app, " ↑↓ scroll   Esc table   Enter promote");
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn focused_card_on_a_read_only_node_shows_the_state_as_text() {
+        for leaf in CARD_LEAVES {
+            let mut app = devices_app("kitchen-tv");
+            make_secondary(&mut app);
+            focus_card(&mut app, leaf);
+            assert_floor_legend(&app, " ↑↓ scroll   Esc table  read-only policy");
+            assert_read_only_is_text(&app);
+        }
+    }
+
+    const SORT_LEGEND: &str = " ←→/Tab column   Enter sort   Esc done";
+
+    /// Draw Devices at 80 columns, press `s` on the painted headings, and
+    /// return the footer row of the next frame.
+    fn sort_focused_devices(app: &mut App, height: u16) -> String {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        app.active_leaf = Leaf::Devices;
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+        term.draw(|f| render(f, app)).unwrap();
+        assert!(mouse::handle_sort_key(
+            app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)
+        ));
+        term.draw(|f| render(f, app)).unwrap();
+        let buffer = term.backend().buffer();
+        (0..80).map(|x| buffer[(x, height - 1)].symbol()).collect()
+    }
+
+    #[test]
+    fn sort_focus_footer_names_the_sort_keys_at_80_cols() {
+        for height in [24u16, 32] {
+            let mut app = devices_app("kitchen-tv");
+            let footer = sort_focused_devices(&mut app, height);
+            assert!(footer.starts_with(SORT_LEGEND), "{height}: {footer:?}");
+            assert!(!footer.contains('\u{2026}'), "{height}: {footer:?}");
+            assert_floor_legend(&app, SORT_LEGEND);
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn sort_focus_footer_wins_over_the_read_only_legend() {
+        for height in [24u16, 32] {
+            let mut app = devices_app("kitchen-tv");
+            make_secondary(&mut app);
+            let footer = sort_focused_devices(&mut app, height);
+            assert!(footer.starts_with(SORT_LEGEND), "{height}: {footer:?}");
+            assert!(!footer.contains('\u{2026}'), "{height}: {footer:?}");
+            assert_floor_legend(&app, SORT_LEGEND);
+        }
+    }
+
+    #[test]
+    fn sort_focus_on_another_leaf_keeps_that_leafs_footer() {
+        let mut app = devices_app("kitchen-tv");
+        sort_focused_devices(&mut app, 24);
+        app.active_leaf = Leaf::Lists;
+        let mut fresh = devices_app("kitchen-tv");
+        fresh.active_leaf = Leaf::Lists;
+        assert_eq!(
+            spans_to_string(&tab_hints_for(&app)),
+            spans_to_string(&tab_hints_for(&fresh))
+        );
+    }
+
+    #[test]
+    fn chip_focus_footer_keeps_esc_table_at_80_cols() {
+        for leaf in [Leaf::QueryLog, Leaf::Devices, Leaf::Lists, Leaf::Logs] {
+            let mut app = App::known_standalone_for_test();
+            app.active_leaf = leaf;
+            app.filter_focus = Some((leaf, 0));
+            assert_floor_legend(&app, " Tab move   Enter open   Del clear   Esc table");
         }
     }
 
@@ -2794,7 +3042,7 @@ mod tests {
         // refuses (no ARP MAC). Promote has no dedicated key here:
         // Enter dispatches contextually based on the focused row's
         // variant, freeing `p` for the global pause.
-        for key in ["f filters", "a add", "i details", "d delete"] {
+        for key in ["f filters", "a add", "i details", "d remove"] {
             assert!(
                 rendered.contains(key),
                 "Devices footer must surface `{key}`; got: {rendered}"
@@ -2845,73 +3093,49 @@ mod tests {
     }
 
     #[test]
-    fn tab_hints_for_query_log_blocked_row_says_allowlist() {
-        // BLOCKED → operator wants to whitelist the domain. Footer must
-        // verb the action ("allowlist") not the inverse ("blocklist") —
-        // the auto-flip is the whole point of the S47 redesign.
+    fn query_log_blocked_row_leads_with_hold_allow_at_80_cols() {
+        // BLOCKED: the rule Enter holds is an allow, and it leads so the
+        // 80-column floor never drops it.
         let app = app_with_query_log_row("BLOCKED");
-        let rendered = spans_to_string(&tab_hints_for(&app));
-        assert!(
-            rendered.contains("Enter allowlist this query"),
-            "BLOCKED row must surface `Enter allowlist this query`; got: {rendered}"
-        );
-        assert!(
-            !rendered.contains("blocklist"),
-            "BLOCKED row must NOT mention `blocklist` (auto-flip would be wrong); got: {rendered}"
-        );
+        assert_floor_legend(&app, "  Enter hold allow   i details");
     }
 
     #[test]
-    fn tab_hints_for_query_log_allowed_row_says_blocklist() {
-        // ALLOWED → operator wants to blocklist. Symmetric to the
-        // BLOCKED case — the verb flips per the status mapping.
+    fn query_log_allowed_row_leads_with_hold_block_at_80_cols() {
         let app = app_with_query_log_row("ALLOWED");
-        let rendered = spans_to_string(&tab_hints_for(&app));
-        assert!(
-            rendered.contains("Enter blocklist this query"),
-            "ALLOWED row must surface `Enter blocklist this query`; got: {rendered}"
-        );
-        assert!(
-            !rendered.contains("allowlist"),
-            "ALLOWED row must NOT mention `allowlist`; got: {rendered}"
-        );
+        assert_floor_legend(&app, "  Enter hold block   i details");
     }
 
     #[test]
-    fn tab_hints_for_query_log_neutral_row_says_not_actionable() {
-        // LOCAL → no rule action available (local DNS records are
-        // managed in the Local DNS tab). Footer must say so without
-        // surfacing either verb — pressing Enter is a no-op and the
-        // hint must communicate that up-front.
+    fn query_log_neutral_row_shows_a_muted_no_rule_at_80_cols() {
+        // LOCAL: no rule is possible, so Enter is named but dimmed.
         let app = app_with_query_log_row("LOCAL");
-        let rendered = spans_to_string(&tab_hints_for(&app));
-        assert!(
-            rendered.contains("not actionable"),
-            "LOCAL row must surface a `not actionable` hint; got: {rendered}"
-        );
-        for verb in ["allowlist", "blocklist"] {
-            assert!(
-                !rendered.contains(verb),
-                "neutral row must NOT mention `{verb}`; got: {rendered}"
-            );
+        assert_floor_legend(&app, " [Enter] no rule   i details");
+        let buf = footer_buffer_at(&app, FOOTER_FLOOR_COLS);
+        for x in 1..16 {
+            assert_eq!(buf[(x, 0)].fg, T.text_muted, "cell {x}");
         }
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn read_only_query_log_footer_shows_details_and_the_state_as_text() {
+        let mut app = app_with_query_log_row("BLOCKED");
+        make_secondary(&mut app);
+        assert_floor_legend(&app, " i details  read-only policy");
+        assert_read_only_is_text(&app);
     }
 
     #[test]
     fn tab_hints_for_query_log_no_selection_emits_no_enter_hint() {
-        // Empty Query Log (or a stale selection that points off the
-        // entries vec) → the footer leaves the left cluster blank.
-        // Pin the absence of any `[Enter]` cluster so a future change
-        // that defaults to "(not actionable)" on no-selection — making
-        // it indistinguishable from a neutral row — trips this test.
-        let mut app = App::new();
+        // Empty Query Log, or a stale selection that points off the
+        // entries vec: no Enter hint and no stray separator, so the
+        // footer never reads like a neutral row's muted "no rule".
+        let mut app = App::known_standalone_for_test();
         app.active_leaf = Leaf::QueryLog;
-        // Default state: entries empty, table_state.selected() == None.
-        let rendered = spans_to_string(&tab_hints_for(&app));
-        assert!(
-            !rendered.contains("[Enter]"),
-            "Query Log with no selection must emit no Enter hint; got: {rendered}"
-        );
+        assert_floor_legend(&app, "  i details");
+        app.query_log.table_state.select(Some(0));
+        assert_floor_legend(&app, "  i details");
     }
 
     #[test]

@@ -448,7 +448,7 @@ fn the_tab_itself_still_renders_card_grouping_and_the_promote_path() {
     let promote = DeviceFormState::new_promote("10.10.1.77".into(), "aa:bb:cc:dd:ee:ff".into());
     let out = render_tab_at(80, 30, DeviceModal::Form(promote));
     assert!(
-        out.contains("PROMOTE UNMAPPED CLIENT"),
+        out.contains("PROMOTE UNMAPPED DEVICE"),
         "promote title band:\n{out}"
     );
     assert!(
@@ -879,7 +879,7 @@ fn floor_nested_picker_stays_inside_its_parent_form() {
     // frame must survive on both sides of the popup. Its title band is
     // the discriminating needle: the picker cannot produce it.
     assert!(
-        out.contains("ADD CLIENT"),
+        out.contains("ADD DEVICE"),
         "the parent form's frame was covered edge to edge:\n{out}"
     );
 }
@@ -964,7 +964,7 @@ fn render_form_to_string(form: DeviceFormState) -> String {
     dump(term.backend().buffer())
 }
 
-/// The destructive confirm shares the form's square, banded frame. Red stays on the `y Delete`
+/// The destructive confirm shares the form's square, banded frame. Red stays on the `y Remove`
 /// button, the actionable destructive element; the banded title is
 /// neutral like every other band.
 #[test]
@@ -983,11 +983,11 @@ fn delete_confirm_uses_the_shared_frame_with_red_only_on_the_button() {
     .unwrap();
     let buf = term.backend().buffer();
     let out = dump(buf);
-    assert!(out.contains("DELETE CLIENT"), "banded title:\n{out}");
+    assert!(out.contains("REMOVE DEVICE"), "banded title:\n{out}");
     assert!(out.contains("Kitchen TV"), "names the target:\n{out}");
     assert!(out.contains('┌'), "square frame:\n{out}");
     assert!(
-        out.contains("  y  Delete  ") && out.contains("  n  Cancel  "),
+        out.contains("  y  Remove  ") && out.contains("  n  Cancel  "),
         "both actions offered, with their keys:\n{out}"
     );
 
@@ -1051,13 +1051,13 @@ fn delete_confirm_uses_the_shared_frame_with_red_only_on_the_button() {
         "the target's name must render in the destructive kind:\n{out}"
     );
     // And it must be an outline, never a fill — a filled red beside a
-    // filled primary is how an operator deletes what they meant to keep.
+    // filled primary is how an operator removes what they meant to keep.
     let delete_row = out
         .lines()
-        .position(|l| l.contains("  y  Delete  "))
+        .position(|l| l.contains("  y  Remove  "))
         .expect("the action row renders") as u16;
     let delete_col = out.lines().nth(delete_row as usize).unwrap();
-    let start = delete_col.find("  y  Delete  ").unwrap() as u16;
+    let start = delete_col.find("  y  Remove  ").unwrap() as u16;
     assert_eq!(
         buf[(start + 2, delete_row)].bg,
         T.bg_highlight,
@@ -1464,6 +1464,54 @@ fn label_backed_fields_render_as_pickers_only_when_their_kind_has_labels() {
         form_body(&form, 58).1.is_some(),
         "a kind without labels stays typeable"
     );
+}
+
+#[test]
+fn empty_vocabulary_fields_show_their_guide_as_placeholder_and_hint() {
+    use crate::tui::{EMPTY_GROUPS_GUIDE, EMPTY_LABELS_GUIDE};
+    fn text(lines: &[ratatui::text::Line<'_>]) -> String {
+        lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+    let row = |form: &DeviceFormState, label: &str| -> String {
+        let body = form_body(form, 58).0;
+        let line = body
+            .fields
+            .iter()
+            .find(|line| {
+                line.spans
+                    .first()
+                    .is_some_and(|span| span.content.trim_end() == label)
+            })
+            .expect("field is rendered")
+            .clone();
+        text(&[line])
+    };
+    let mut form = DeviceFormState::new_add().with_options(vec!["default".into()], vec![]);
+    for label in ["Owner", "Type", "Department"] {
+        assert!(row(&form, label).contains(EMPTY_LABELS_GUIDE), "{label}");
+    }
+    assert!(row(&form, "Groups").contains(EMPTY_GROUPS_GUIDE));
+    assert!(
+        row(&form, "Name").contains('\u{2014}'),
+        "other text fields keep the em dash"
+    );
+
+    form.focused = DeviceFormFocus::Field(DeviceFormField::Department);
+    assert!(text(&form_body(&form, 58).0.tail).contains(EMPTY_LABELS_GUIDE));
+    form.focused = DeviceFormFocus::Field(DeviceFormField::Group);
+    let tail = text(&form_body(&form, 58).0.tail);
+    assert!(tail.contains(EMPTY_GROUPS_GUIDE), "{tail}");
+    assert!(!tail.contains("Enter opens the group list"), "{tail}");
+
+    let form = DeviceFormState::new_add()
+        .with_options(vec!["default".into()], vec!["media".into()])
+        .with_label_vocab(vec!["Dweller".into()], Vec::new(), Vec::new());
+    assert!(row(&form, "Owner").contains(PICK_PLACEHOLDER));
+    assert!(row(&form, "Groups").contains(PICK_PLACEHOLDER));
 }
 
 #[test]

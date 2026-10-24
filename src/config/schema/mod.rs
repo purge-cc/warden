@@ -91,8 +91,7 @@ use crate::config::settings::{
 /// old ELF and unit, migrate, install, health-check, and only then finalize.
 /// Before finalization the retained rollback snapshot restores the complete
 /// old tree together with its executable; this transaction is implemented by
-/// `scripts/upgrade_config_gate.sh` and fenced by
-/// `scripts/check_upgrade_config_gate.sh`.
+/// `scripts/upgrade_config_gate.sh`.
 pub const SCHEMA_VERSION_V1: u32 = 4;
 
 fn default_blocked_ttl_secs() -> u32 {

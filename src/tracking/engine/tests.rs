@@ -1277,7 +1277,7 @@ async fn log_query_event_always_logs_blocked_when_blocked_only() {
 /// precisely to surface attack volume. `RRL_SLIP` (blocked:false) is
 /// a TC-retry hint, not a refusal, so it stays omitted like ALLOWED.
 /// Pre-fix the gate compared `result == "BLOCKED"`, so every refusal
-/// was silently dropped under the Pi/privacy-recommended default.
+/// was silently dropped under the small-device/privacy-recommended default.
 #[tokio::test]
 async fn log_query_event_logs_security_refusals_when_blocked_only() {
     let entries = run_log_mode_filter(

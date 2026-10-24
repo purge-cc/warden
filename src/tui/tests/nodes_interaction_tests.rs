@@ -810,3 +810,40 @@ async fn admitted_add_offers_cancel_until_the_destination_applies() {
         );
     }
 }
+
+#[tokio::test]
+async fn sort_focus_sorts_on_a_read_only_node_and_mutation_keys_stay_blocked() {
+    let mut app = App::new();
+    app.active_leaf = Leaf::Devices;
+    let mut secondary = membership();
+    secondary.saved_role = NodeRole::Secondary;
+    secondary.active_role = Some(NodeRole::Secondary);
+    app.nodes_status = Some(secondary);
+    for column in 0..2 {
+        mouse::register(
+            &app,
+            ratatui::layout::Rect::new(1 + 11 * column, 3, 10, 1),
+            mouse::MouseAction::Sort(Leaf::Devices, column as usize),
+        );
+    }
+    let path = Path::new("/nonexistent/warden-nodes-tests.toml");
+    let read_only = |app: &App| {
+        app.status_text()
+            .is_some_and(|message| message.contains("READ-ONLY POLICY"))
+    };
+
+    handle_key(&mut app, key(KeyCode::Char('s')), &poller(), path).await;
+    handle_key(&mut app, key(KeyCode::Enter), &poller(), path).await;
+    assert_eq!(app.mouse.sort(Leaf::Devices).map(|s| s.column), Some(0));
+    assert_eq!(app.mouse.sort_focus_leaf(), Some(Leaf::Devices));
+    assert!(!read_only(&app));
+
+    for code in [KeyCode::Char('a'), KeyCode::Char('e'), KeyCode::Char('d')] {
+        handle_key(&mut app, key(KeyCode::Char('s')), &poller(), path).await;
+        assert_eq!(app.mouse.sort_focus_leaf(), Some(Leaf::Devices));
+        handle_key(&mut app, key(code), &poller(), path).await;
+        assert!(read_only(&app), "{code:?}");
+        assert_eq!(app.mouse.sort_focus_leaf(), None, "{code:?}");
+        assert!(app.devices.modal.is_none(), "{code:?}");
+    }
+}

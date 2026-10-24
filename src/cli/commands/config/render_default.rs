@@ -2,7 +2,7 @@
 //!
 //! Pure and side-effect-free: emits the exact TOML that `warden init
 //! --yes` would write, sourced from the single [`init::fresh_default_config`]
-//! template. The packaging build (`pkg/build.sh`) captures this into the
+//! template. The packaging build captures this into the
 //! package's seed config so the shipped default can never drift from
 //! `warden init`.
 //!

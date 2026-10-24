@@ -13,6 +13,9 @@
 use std::path::Path;
 
 use crate::cli::exit_codes::{CONFIG, FAILURE, SUCCESS};
+use crate::config::custom_list::{
+    validate_flat_pack_tree, IgnoredPackEntries, IGNORED_PACK_ENTRIES,
+};
 use crate::config::loader::load_current_config;
 use crate::config::schema::validator::{inert_blocklists, InertListReason};
 use crate::ipc::protocol::{IpcCommand, IpcResponse};
@@ -182,6 +185,9 @@ fn print_live_status(
             for line in inert_list_lines(config_path) {
                 println!("{line}");
             }
+            for line in format_ignored_pack_entries(&ignored_pack_entries(config_path)) {
+                println!("{line}");
+            }
             println!(
                 "{}",
                 format_domains_line_for_cycle(
@@ -317,6 +323,7 @@ fn print_live_status_json(
         Err(_) => Vec::new(),
     };
     map.insert("inert_lists".into(), serde_json::Value::Array(inert));
+    insert_ignored_pack_json(&mut map, config_path);
 
     if let IpcResponse::Status {
         pid,
@@ -595,6 +602,9 @@ fn print_offline_status(
     for line in format_inert_lists(&inert_blocklists(cfg)) {
         println!("{line}");
     }
+    for line in format_ignored_pack_entries(&ignored_pack_entries(config_path)) {
+        println!("{line}");
+    }
     println!("update:     {}s", cfg.lists.update_interval_secs);
     println!("cache max:  {} entries", cfg.cache.max_entries);
 
@@ -665,6 +675,7 @@ fn print_offline_status_json(
                         .collect(),
                 ),
             );
+            insert_ignored_pack_json(&mut map, config_path);
             map.insert("config_errors".into(), serde_json::Value::Array(Vec::new()));
             FAILURE
         }
@@ -728,6 +739,56 @@ fn inert_list_lines(config_path: &Path) -> Vec<String> {
         return Vec::new();
     };
     format_inert_lists(&inert_blocklists(&loaded.config))
+}
+
+/// Render the `packs/` entries the loader ignores: a count, then one row
+/// per entry. None renders nothing, like the inert-list section.
+fn format_ignored_pack_entries(ignored: &IgnoredPackEntries) -> Vec<String> {
+    if ignored.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![format!(
+        "ignored:    {} ({IGNORED_PACK_ENTRIES})",
+        ignored.len()
+    )];
+    out.extend(ignored.display_paths().map(|path| format!("  {path}")));
+    if ignored.omitted() != 0 {
+        out.push(format!("  (and {} more)", ignored.omitted()));
+    }
+    out
+}
+
+/// Scan `packs/` next to the master for entries the loader ignores.
+///
+/// Best effort, like [`inert_list_lines`]: a `packs/` this operator cannot
+/// read, or one the loader refuses, yields nothing and no error.
+fn ignored_pack_entries(config_path: &Path) -> IgnoredPackEntries {
+    std::fs::canonicalize(config_path)
+        .ok()
+        .and_then(|master| validate_flat_pack_tree(master.parent()?).ok())
+        .map(|inventory| inventory.ignored().clone())
+        .unwrap_or_default()
+}
+
+/// The JSON twin of [`format_ignored_pack_entries`]: the capped paths, and
+/// the count left out so a script can tell a full list from a capped one.
+fn insert_ignored_pack_json(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    config_path: &Path,
+) {
+    let ignored = ignored_pack_entries(config_path);
+    map.insert(
+        "ignored_pack_entries".into(),
+        ignored
+            .paths()
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+    );
+    map.insert(
+        "ignored_pack_entries_omitted".into(),
+        ignored.omitted().into(),
+    );
 }
 
 /// Format a freeze's start as RFC3339, or `None` when it has none.
@@ -1884,6 +1945,49 @@ mod tests {
                     .to_string(),
             ],
         );
+    }
+
+    #[test]
+    fn format_ignored_pack_entries_renders_a_count_then_one_row_each() {
+        assert!(format_ignored_pack_entries(&IgnoredPackEntries::default()).is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "schema_version = 5\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("packs/sub")).unwrap();
+        std::fs::write(dir.path().join("packs/a.txt"), b"").unwrap();
+        std::fs::write(dir.path().join("packs/.a.txt.swp"), b"").unwrap();
+        assert_eq!(
+            format_ignored_pack_entries(&ignored_pack_entries(&config)),
+            vec![
+                "ignored:    2 (packs/ holds entries that are not packs and are ignored)"
+                    .to_string(),
+                "  packs/.a.txt.swp".to_string(),
+                "  packs/sub".to_string(),
+            ],
+        );
+        let mut map = serde_json::Map::new();
+        insert_ignored_pack_json(&mut map, &config);
+        assert_eq!(
+            serde_json::Value::Object(map),
+            serde_json::json!({
+                "ignored_pack_entries": ["packs/.a.txt.swp", "packs/sub"],
+                "ignored_pack_entries_omitted": 0,
+            })
+        );
+
+        for n in 0..15 {
+            std::fs::write(dir.path().join(format!("packs/a.txt.{n}.bak")), b"").unwrap();
+        }
+        let rows = format_ignored_pack_entries(&ignored_pack_entries(&config));
+        assert_eq!(rows.len(), 18, "{rows:?}");
+        assert!(rows[0].starts_with("ignored:    17 "), "{rows:?}");
+        assert_eq!(rows[17], "  (and 1 more)");
+        let mut map = serde_json::Map::new();
+        insert_ignored_pack_json(&mut map, &config);
+        assert_eq!(map["ignored_pack_entries"].as_array().unwrap().len(), 16);
+        assert_eq!(map["ignored_pack_entries_omitted"], 1);
+        assert!(ignored_pack_entries(&dir.path().join("missing.toml")).is_empty());
     }
 
     /// An unreadable / missing config must not break `warden status`

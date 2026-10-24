@@ -616,6 +616,38 @@ async fn isolate_copies_body_across_filesystems() {
     candidate.verify_node_corpus().unwrap();
 }
 
+#[tokio::test]
+async fn legacy_lists_cache_survives_isolation_and_publishes() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let store = Arc::new(CorpusStore::open(&root.path().join("config.toml")).unwrap());
+    // The downloader refuses this host, like an unreachable source.
+    let url = "https://127.0.0.1/legacy.txt";
+    let stem = source_to_cache_stem(url);
+    let legacy = cache.path().join(format!("{stem}.cache"));
+    let meta = cache.path().join(format!("{stem}.meta"));
+    std::fs::write(&legacy, "blocked.example\n").unwrap();
+    std::fs::write(&meta, "etag=\nlast-modified=\n").unwrap();
+    // A pre-manifest body never publishes a generation, so a policy-only
+    // reload cannot rebind and rebuilds through an isolated candidate.
+    let mut candidate = manager(plan(&[url]), Arc::new(FilterEngine::new()));
+    candidate.cache_dir = Some(cache.path().to_owned());
+    candidate.isolate_candidate_cache(&store).unwrap();
+    candidate.load_disk_cache();
+    assert_eq!(candidate.refresh_with_mode(RefreshMode::Scheduled).await, 1);
+    candidate.verify_node_corpus().unwrap();
+    candidate
+        .set_node_corpus_primary(Arc::clone(&store), artifact(), vec![])
+        .unwrap();
+    assert!(candidate.node_corpus_generation().is_some());
+    // The lists dir is left as it was.
+    assert!(legacy.is_file());
+    assert_eq!(
+        std::fs::read_to_string(&meta).unwrap(),
+        "etag=\nlast-modified=\n"
+    );
+}
+
 #[test]
 fn primary_does_not_publish_an_unverified_corpus() {
     let root = tempfile::tempdir().unwrap();

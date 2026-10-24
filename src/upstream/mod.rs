@@ -7,7 +7,7 @@
 pub mod circuit;
 pub mod doh;
 /// DNS-over-QUIC upstream (RFC 9250). Feature-gated (`doq`, default OFF) — the
-/// quinn QUIC stack adds binary size, so the default + Raspberry Pi builds
+/// quinn QUIC stack adds binary size, so the default + aarch64 builds
 /// exclude it.
 #[cfg(feature = "doq")]
 pub mod doq;
@@ -91,7 +91,7 @@ pub struct UpstreamResponse {
     /// heterogeneous (NSEC/NSEC3 + their RRSIGs + SOA, as on the wire). Retained
     /// only under the `dnssec` feature, where the DNSSEC [`ChainFetcher`] adapter
     /// consumes it for NSEC/NSEC3 no-DS denial-of-existence proofs. The
-    /// default and Raspberry Pi builds never allocate it — the field does not
+    /// default and aarch64 builds never allocate it — the field does not
     /// exist there, so `parse_response_bytes` stays byte-identical to baseline.
     ///
     /// [`ChainFetcher`]: crate::dnssec::ChainFetcher

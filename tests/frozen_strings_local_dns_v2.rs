@@ -294,7 +294,6 @@ fn welcome_banner_copy_is_the_first_run_setup_checklist() {
     // deliberately — do not delete the assertion.
     for (what, hint) in [
         ("Dashboard", "(g d)"),
-        ("File", "(g f)"),
         ("Lists", "(g i)"),
         ("Query Log", "(g q)"),
     ] {
@@ -304,11 +303,18 @@ fn welcome_banner_copy_is_the_first_run_setup_checklist() {
         );
     }
 
+    // Upstreams are changed from a shell and clients get a static address:
+    // the copy reads no config, so these are plain text.
+    for text in ["warden config edit", "warden reload", "port 53"] {
+        assert!(
+            copy.contains(text),
+            "{text:?} is gone from the copy: {copy}"
+        );
+    }
+
     // The leaf-local keys, in the copy's own two-space highlight form so the
     // needle cannot be satisfied by an indefinite article.
-    for key in ["  a  ", "  e  "] {
-        assert!(copy.contains(key), "key hint {key:?} is gone: {copy}");
-    }
+    assert!(copy.contains("  a  "), "key hint \"  a  \" is gone: {copy}");
     assert!(
         !copy.contains("  B  "),
         "the retired direct-catalog key returned to the welcome copy: {copy}"
@@ -319,7 +325,14 @@ fn welcome_banner_copy_is_the_first_run_setup_checklist() {
     // (welcome_banner-01). The build version left the BODY on purpose — it
     // rides the title band now, pinned at the render in-module by
     // `welcome_shows_the_running_build_version_on_screen`.
-    for dead in ["local DNS records", "[5]", "What's new in 0.4.7", "(g l)"] {
+    for dead in [
+        "local DNS records",
+        "[5]",
+        "What's new in 0.4.7",
+        "(g l)",
+        "(g f)",
+        "(g u)",
+    ] {
         assert!(
             !copy.contains(dead),
             "retired welcome copy resurfaced ({dead:?}): {copy}"

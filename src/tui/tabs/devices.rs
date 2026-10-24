@@ -18,7 +18,7 @@
 //!   Enter  edit modal on mapped row, promote modal on unmapped
 //!   a      add new mapped device
 //!   e      edit (mapped only)
-//!   d      delete (mapped only, opens confirmation)
+//!   d      remove (mapped only, opens confirmation)
 //!
 //! Promote has no dedicated shortcut on this tab — Enter on an
 //! unmapped row dispatches to the Promote flow contextually. The
@@ -1321,12 +1321,12 @@ const LOCAL_DNS_FIELDS: [(DeviceFormField, &str); 3] = [
 fn band_text(mode: DeviceFormMode) -> (&'static str, &'static str) {
     match mode {
         DeviceFormMode::Add => (
-            "ADD CLIENT",
+            "ADD DEVICE",
             "MAC pins the device through DHCP changes. IP optional.",
         ),
         DeviceFormMode::Edit => ("DEVICE", "Identity, Policy & Labels"),
         DeviceFormMode::Promote => (
-            "PROMOTE UNMAPPED CLIENT",
+            "PROMOTE UNMAPPED DEVICE",
             "Seen on the network \u{2014} give it a name and a profile.",
         ),
     }
@@ -1423,7 +1423,10 @@ fn push_field(
     let width = rows.width();
     let value = field_value(form, field);
     let focused = form.focused == DeviceFormFocus::Field(field);
-    let hint = focus_hint(form.mode, DeviceFormFocus::Field(field));
+    // A field with nothing to pick shows its guide as the placeholder, and
+    // as the hint too, because focus hides the placeholder.
+    let guide = crate::tui::empty_vocab_guide(form, field);
+    let hint = guide.unwrap_or_else(|| focus_hint(form.mode, DeviceFormFocus::Field(field)));
 
     if form.is_locked(field) {
         // Pinned from the ARP snapshot. `focus_ring` filters `is_locked`,
@@ -1460,7 +1463,7 @@ fn push_field(
                 value,
                 focused,
                 ValueKind::Identity,
-                Some(PICK_PLACEHOLDER),
+                Some(guide.unwrap_or(PICK_PLACEHOLDER)),
                 width,
                 field_layout(width),
             ),
@@ -1474,7 +1477,7 @@ fn push_field(
                 value,
                 focused,
                 ValueKind::Editable,
-                Some("\u{2014}"),
+                Some(guide.unwrap_or("\u{2014}")),
                 width,
                 field_layout(width),
             ),
@@ -1751,9 +1754,9 @@ fn render_field_picker_at(
 /// Destructive confirm, as an Archetype-C notice. Same neutral, square,
 /// elevated frame as the form so the two read as one family.
 ///
-/// Red is carried by the `y Delete` action alone — `ActionKind::Destructive`
+/// Red is carried by the `y Remove` action alone — `ActionKind::Destructive`
 /// paints it `red_glow` and **never fills it**: a filled red beside
-/// a filled primary is how an operator deletes the thing they meant to keep.
+/// a filled primary is how an operator removes the thing they meant to keep.
 /// The banded title stays neutral like every other band.
 ///
 /// Both actions participate in the keyboard focus ring. The familiar
@@ -1768,7 +1771,7 @@ fn render_delete_confirm(f: &mut Frame, area: Rect, name: &str, focus: usize) {
 
 fn delete_notice(name: &str, focus: usize) -> modal_form::NoticeSpec {
     modal_form::NoticeSpec {
-        title: "DELETE CLIENT".to_string(),
+        title: "REMOVE DEVICE".to_string(),
         desc: "The device loses its mapping and its stats.".to_string(),
         // The target names itself in the one row that cannot be mistaken
         // for chrome: `Blocking` is the destructive kind.
@@ -1779,11 +1782,11 @@ fn delete_notice(name: &str, focus: usize) -> modal_form::NoticeSpec {
         hint_rows: None,
         // Deliberately a one-key confirm, unlike the Rules typed-id gate: a
         // device mapping is re-derivable from the unmapped list, so the
-        // cost of a mistaken delete is its stats, not authored policy.
-        keys: "[y / Enter] delete \u{b7} [n / Esc] cancel".to_string(),
+        // cost of a mistaken removal is its stats, not authored policy.
+        keys: "[y / Enter] remove \u{b7} [n / Esc] cancel".to_string(),
         actions: vec![
             Action::new("  n  Cancel  ", focus == 0, ActionKind::Neutral, "").on_key(KeyCode::Esc),
-            Action::new("  y  Delete  ", focus == 1, ActionKind::Destructive, "")
+            Action::new("  y  Remove  ", focus == 1, ActionKind::Destructive, "")
                 .on_key(KeyCode::Char('y')),
         ],
     }
