@@ -8,13 +8,10 @@ Documentation=https://purge.cc
 # previous run was within the interval. Cheap hourly wakeup beats
 # baking the interval into the timer (which would require rerunning
 # install.sh / `systemctl daemon-reload` whenever the operator
-# tweaks the TOML).
+# tweaks the TOML). OnBootSec also runs it 15 minutes after each
+# boot, so a machine that was off when a run was due catches up then.
 OnUnitActiveSec=1h
 OnBootSec=15min
-
-# If the machine was off when the timer should have fired, run on
-# the next boot instead of silently skipping the period.
-Persistent=true
 
 [Install]
 WantedBy=timers.target

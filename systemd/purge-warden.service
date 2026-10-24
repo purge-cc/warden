@@ -11,15 +11,15 @@ Type=simple
 User=purge-warden
 Group=purge-warden
 
-# No explicit --config: path discovery is the source of truth
-# (src/cli/config_discovery.rs). As the non-root purge-warden user the
-# process resolves /etc/purge-warden/config.toml when present, else
-# /var/lib/purge-warden/config.toml (fresh `warden init` writes there).
-# Pinning either path splits the brain: a host whose master lives in
-# /etc would silently run against a stale or absent /var/lib file.
-# The sandbox (no $HOME, ProtectHome, WorkingDirectory=/) makes the
-# dev-only CWD/$HOME candidates unreachable, so discovery here is
-# /etc then /var/lib.
+# No explicit --config: the binary's path discovery is the single source
+# of truth (src/cli/config_discovery.rs). As the non-root purge-warden user
+# it resolves /etc/purge-warden/config.toml when present (fresh `warden init`
+# writes there) and falls back to the legacy /var/lib/purge-warden/config.toml
+# that older hosts keep. Pinning either path created a split-brain: a host
+# whose master lives in /etc would silently run against a stale/absent
+# /var/lib file. The sandbox below (no $HOME, ProtectHome,
+# WorkingDirectory=/) makes the dev-only CWD/$HOME candidates unreachable, so
+# discovery here is effectively /etc → /var/lib.
 # ExecStart must be the real binary, never /usr/local/bin/warden —
 # that path is the operator wrapper (a sh script that routes a human
 # to the purge-warden user). Pointing the unit at it would make the
@@ -45,11 +45,11 @@ PrivateDevices=yes
 # ProtectSystem=strict makes the rest of /etc read-only.
 # /var/lib/purge-warden is kept for the StateDirectory + legacy
 # config fallback. /run/purge-warden holds the unix socket + PID.
-# The '-' prefix on /etc/purge-warden = ignore-if-absent: fresh
-# installs write /var/lib only, and a missing /etc/purge-warden
-# would otherwise fail namespace setup (status=226/NAMESPACE)
-# before the daemon runs. Migrated/FHS hosts where the dir exists
-# still get the bind mount.
+# The '-' prefix on /etc/purge-warden = ignore-if-absent: a host whose
+# master is the legacy /var/lib file may have no /etc/purge-warden, and
+# a hard reference would fail namespace setup with status=226/NAMESPACE
+# and crash-loop before the daemon ever runs. Where the dir exists the
+# bind mount still happens.
 ReadWritePaths=-/etc/purge-warden /var/lib/purge-warden /run/purge-warden
 
 # State and runtime directories (systemd creates and chowns these).
@@ -78,6 +78,7 @@ ProtectClock=yes
 # AF_NETLINK; `warden --version` opens no socket — this is not a
 # jemalloc requirement.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LimitNOFILE=65536
 
 # ── Security ─────────────────────────────────────────────────────
 NoNewPrivileges=yes
@@ -95,6 +96,15 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 
 # ── Restart policy ───────────────────────────────────────────────
+# Exit 75 from this unit means a managed restart and nothing else: the
+# daemon exits 75 when a Nodes operation needs a fresh process.
+# SuccessExitStatus=75 records that exit as clean, not as a failure.
+# RestartForceExitStatus=75 restarts the daemon although
+# Restart=on-failure skips clean exits. Before a managed restart the
+# daemon reads both from the running unit and refuses when either is
+# missing or RestartPreventExitStatus lists 75. The exit 75 of
+# `warden config backup` (another backup holds the lock) belongs to
+# purge-warden-backup.service and never reaches this unit.
 Restart=on-failure
 RestartSec=5
 SuccessExitStatus=75

@@ -33,11 +33,12 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 # /etc/purge-warden holds the master config tree the oneshot reads;
-# /var/lib/purge-warden holds the backups dir it writes into (default
-# `<config-parent>/backups`, kept under StateDirectory). The '-'
-# prefix = ignore-if-absent: fresh installs never create
-# /etc/purge-warden and a hard reference fails namespace setup
-# (status=226/NAMESPACE).
+# /var/lib/purge-warden holds the backups dir it writes into (fresh
+# configs set `[backup] dir = "/var/lib/purge-warden/backups"`; a legacy
+# /var/lib master without `dir` uses `<config-parent>/backups`). The '-'
+# prefix = ignore-if-absent: a legacy host may have no /etc/purge-warden,
+# and a hard reference fails namespace setup with status=226/NAMESPACE
+# (mirrors purge-warden.service).
 ReadWritePaths=-/etc/purge-warden /var/lib/purge-warden
 
 # ── Kernel hardening (mirrors purge-warden.service) ──────────────
