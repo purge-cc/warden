@@ -7,6 +7,33 @@ prints at `/stable`. This tree's crate version is in `Cargo.toml`.
 
 - No user-visible changes recorded yet.
 
+## [0.44.5](docs/releases/0.44.5.md)
+
+- Installer: makes its refusals before it turns off the systemd-resolved
+  stub, adopts a configuration kept by `uninstall.sh`, waits up to 600
+  seconds for the first list download and exits 3 instead of 5 when the
+  download is still running.
+- Uninstaller: `--restore-resolved` also points `/etc/resolv.conf` back
+  at the stub, only once the stub listens again; `--purge` removes the
+  daemon home, and a dry run reports nothing it did not do.
+- The service unit sets `LimitNOFILE=65536`; the daemon asks for a 2 MiB
+  UDP receive buffer; stop and restart finish within seconds during an
+  upstream outage.
+- A standalone host keeps serving DNS when the node corpus store cannot
+  open; global `[local_dns]` changes apply on reload.
+- Devices identified by MAC keep their profile at an address another
+  device pins, and `mac_aliases` pass `enforce_device_mac`.
+- Nodes: a primary whose API address arrives after the start no longer
+  exits at boot; a list cache entry written before 0.41 is carried into
+  the node workspace.
+- Backup and restore find the configured `[backup] dir` when the
+  configuration does not load; the scheduled backup skips such a
+  configuration. The files of a dropped list stay on disk for 7 days.
+- Terminal UI fixes in forms, footers and cards.
+- rustls 0.23.46 for RUSTSEC-2026-0346 to RUSTSEC-2026-0349;
+  rustls-webpki 0.103.16, webpki-roots 1.0.11 and tokio 1.51.6 for
+  RUSTSEC-2026-0381, RUSTSEC-2026-0382 and RUSTSEC-2026-0386.
+
 ## [0.44.0](docs/releases/0.44.0.md)
 
 - A fix for 0.42.0 and 0.43.0 hosts on btrfs and similar filesystems that

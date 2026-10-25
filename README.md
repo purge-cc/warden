@@ -38,7 +38,7 @@
 curl -fsSL https://get.purge.cc | sudo sh
 ```
 
-Downloads the x86_64 release, checks SHA-256, and runs the installer. It detects the LAN, writes a working config, installs the hardened systemd unit, and proves filtering with a live `dig`. On other architectures, build from source as below.
+Downloads the x86_64 release, checks SHA-256, and runs the installer. It detects the LAN, writes a working config, installs the hardened systemd unit, and proves filtering with a live `dig`. Over a config that `uninstall.sh` kept, it keeps that config instead. If the first blocklist download outlasts its 600-second wait, it exits with status 3: installed, not yet verified; follow it with `journalctl -u purge-warden -f`. On other architectures, build from source as below.
 
 Linux + systemd, and a free port 53. Preview first:
 
@@ -55,7 +55,7 @@ cargo build --release
 sudo ./scripts/install.sh --build-from-source
 ```
 
-Toolchain notes: [BUILDING.md](BUILDING.md). Later: `sudo ./scripts/install.sh --upgrade`. Remove: `sudo ./scripts/uninstall.sh` (`--purge` also wipes state).
+Toolchain notes: [BUILDING.md](BUILDING.md). Later: `sudo ./scripts/install.sh --upgrade`. Remove: `sudo ./scripts/uninstall.sh`; the next install reuses the config it keeps. `--purge` also deletes the config, state, the `purge-warden` user and the home `install.sh` created for it.
 
 ### Verify
 

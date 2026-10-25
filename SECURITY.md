@@ -39,9 +39,10 @@ purge-warden is built to be safe by default. Highlights:
   where a compromised list unblocks a domain.
 - **CNAME deep inspection.** CNAME targets are checked against the
   blocklist, defeating cloaking bypass.
-- **Anti-amplification.** Response Rate Limiting per /24 and RFC 8482
-  ANY-query refusal (synthetic `HINFO`) blunt reflection/amplification;
-  per-device token-bucket rate limiting is lock-free.
+- **Anti-amplification.** Response Rate Limiting per /24 (IPv4) or /48
+  (IPv6), per address inside `server.allow_from`, and RFC 8482 ANY-query
+  refusal (synthetic `HINFO`) blunt reflection/amplification; per-device
+  token-bucket rate limiting is lock-free.
 - **Anti-bypass is operator-authored.** Warden ships no resolver list of
   its own. Name DoH/DoT domains in `[anti_bypass].extra_domains` or
   subscribe to a list; see [`docs/CONFIG_GUIDE.md`](docs/CONFIG_GUIDE.md).
@@ -68,21 +69,13 @@ process is not an open resolver.
 - **Vulnerability advisories fail the `audit` workflow.** The release
   workflow does not run it: before tagging, check that the last `audit`
   run passed and resolve any advisory.
-- **Unmaintained / yanked / notice** warnings do not fail CI but are
-  triaged: patch-bump, swap to a maintained alternative, or document a
+- **Unmaintained / unsound / yanked / notice** warnings do not fail CI but
+  are triaged: patch-bump, swap to a maintained alternative, or document a
   deferral with rationale.
 
-Currently deferred. `.github/workflows/audit.yml` ignores the four rustls
-advisories below; the other entries are warnings, which do not fail CI:
+Currently deferred. `.github/workflows/audit.yml` ignores no advisory; the
+entries below are warnings, which do not fail CI:
 
-- `rustls 0.23.45` — `RUSTSEC-2026-0346`, `RUSTSEC-2026-0347`,
-  `RUSTSEC-2026-0348` and `RUSTSEC-2026-0349`, published on 2026-10-14 and
-  fixed in `rustls 0.23.46`, which the next release ships. Not reachable in
-  warden: it uses the ring crypto provider, which offers no post-quantum key
-  exchange to downgrade (`-0349`); rustls is built without its `brotli`
-  feature (`-0348`); warden configures no Encrypted Client Hello (`-0347`);
-  and warden never formats rustls session values or forwards rustls log
-  records (`-0346`).
 - `lru 0.12.5` — `RUSTSEC-2026-0002` (unsound `IterMut`) and
   `RUSTSEC-2026-0253` (panic safety of `LruCache::pop`). Transitive through
   `ratatui 0.29.0`. Not reachable: warden uses no `lru` API, and ratatui
