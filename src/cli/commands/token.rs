@@ -31,9 +31,11 @@
 use std::path::Path;
 
 use anyhow::Context;
+use sha2::{Digest, Sha256};
 use toml_edit::DocumentMut;
 
 use crate::auth::token::generate_token;
+use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
 use crate::config::error::ConfigError;
 use crate::config::loader;
 use crate::config::schema::TARGET_SCHEMA_VERSION_V5;
@@ -42,6 +44,7 @@ use crate::ipc::auth_token::{load_token_at, save_token_at};
 use crate::ipc::protocol::{IpcCommand, IpcResponse};
 use crate::ipc::socket_client::send_command;
 
+use super::audit_emit::{current_uid, persist_cli_mutation_audit};
 use super::target::{
     commit_prevalidated_single_write, prepare_raw_validated_single_locked, read_or_empty_locked,
 };
@@ -51,12 +54,13 @@ use super::target::{
 /// No IPC reload is attempted: on a first-ever generate the daemon has
 /// no token hash in memory and would refuse any authenticated command.
 /// The operator therefore has to poke it by hand — and the right poke is
-/// **SIGHUP, not a restart**. `signal_loop` handles SIGHUP by calling
-/// `handle_reload`, which reaches `api_token_hash.store(...)`, and the
-/// shipped unit already exposes it as `ExecReload=/bin/kill -HUP
-/// $MAINPID`. SIGHUP is deliberately unauthenticated (changing the config
-/// already needs write access to it, a stronger capability than sending a
-/// signal), so it works precisely in this no-token-yet state.
+/// **a reload, not a restart**. `signal_loop` handles SIGHUP by calling
+/// `handle_reload`, which reaches `api_token_hash.store(...)`, and so does
+/// the shipped unit's `ExecReload=`, which runs `warden reload` as the
+/// daemon user: the socket admits that uid with no token. SIGHUP is
+/// deliberately unauthenticated (changing the config already needs write
+/// access to it, a stronger capability than sending a signal), so both work
+/// precisely in this no-token-yet state.
 ///
 /// The distinction is not cosmetic: warden binds its listener AFTER the
 /// blocklists are ingested, so a restart on a box with a large corpus
@@ -68,7 +72,7 @@ pub async fn run_generate(
     token_path: &Path,
 ) -> anyhow::Result<()> {
     let now = time::OffsetDateTime::now_utc();
-    let plaintext = {
+    let (plaintext, master, hashes) = {
         let guard = acquire_for_write(config_path)?;
         let loaded = loader::load_config_for_schema_under_guard(
             &guard,
@@ -84,9 +88,10 @@ pub async fn run_generate(
 
         let (plaintext, hash) = generate_token();
 
-        write_token_hash_to_master(&guard, config_path, &hash)?;
-        plaintext
+        let hashes = write_token_hash_to_master(&guard, config_path, &hash)?;
+        (plaintext, guard.canonical_master().to_path_buf(), hashes)
     };
+    record_token_write("token.generate", &master, hashes);
 
     let saved_path = match save_token_after_master_write(token_path, &plaintext) {
         Ok(()) => Some(token_path.to_path_buf()),
@@ -115,7 +120,7 @@ pub async fn run_generate(
     println!("Reload the daemon for the new token to take effect:");
     println!("  systemctl reload purge-warden");
     println!();
-    println!("Reload sends SIGHUP and re-reads the config in place — DNS keeps answering.");
+    println!("Reload re-reads the config in place — DNS keeps answering.");
     println!("A restart would stop answering until the blocklists finish loading.");
 
     Ok(())
@@ -127,7 +132,7 @@ pub async fn run_generate(
 /// plaintext (if still on disk) is used to authenticate a hot
 /// [`IpcCommand::Reload`] so the daemon picks up the new hash without
 /// a systemctl restart. If the old plaintext is absent or the daemon
-/// cannot be reached, the caller is told to restart the daemon by hand.
+/// cannot be reached, the note says how the new token goes live.
 pub async fn run_regenerate(
     config_path: &Path,
     socket_path: &Path,
@@ -140,7 +145,7 @@ pub async fn run_regenerate(
     // memory until it actually reloads.
     let old_plaintext = load_token_at(token_path).ok().flatten();
 
-    let plaintext = {
+    let (plaintext, master, hashes) = {
         let guard = acquire_for_write(config_path)?;
         let _loaded = loader::load_config_for_schema_under_guard(
             &guard,
@@ -152,9 +157,10 @@ pub async fn run_regenerate(
 
         let (plaintext, hash) = generate_token();
 
-        write_token_hash_to_master(&guard, config_path, &hash)?;
-        plaintext
+        let hashes = write_token_hash_to_master(&guard, config_path, &hash)?;
+        (plaintext, guard.canonical_master().to_path_buf(), hashes)
     };
+    record_token_write("token.regenerate", &master, hashes);
 
     let saved_path = match save_token_after_master_write(token_path, &plaintext) {
         Ok(()) => Some(token_path.to_path_buf()),
@@ -173,36 +179,8 @@ pub async fn run_regenerate(
     } else {
         println!("Save this token — it will not be shown again.");
     }
-    println!("Previous token has been invalidated.");
-    match reload {
-        ReloadOutcome::Reloaded => {
-            println!();
-            println!("Daemon reloaded — the new token is now active without a restart.");
-        }
-        ReloadOutcome::DaemonUnreachable => {
-            println!();
-            println!(
-                "Daemon not running — nothing to reload. The new token will be picked up \
-                 when the daemon next starts."
-            );
-        }
-        ReloadOutcome::NoOldToken => {
-            println!();
-            println!(
-                "Could not auto-reload (no previous token on disk to authenticate the \
-                 reload request). Reload the daemon to activate the new token:"
-            );
-            println!("  systemctl reload purge-warden");
-            println!("  (SIGHUP is unauthenticated, so it works without the old token.)");
-        }
-        ReloadOutcome::ReloadFailed(msg) => {
-            println!();
-            println!("Auto-reload failed ({msg}). Reload the daemon to activate the new token:");
-            println!("  systemctl reload purge-warden");
-            println!("  (If that is refused too, escalate to `systemctl restart purge-warden` —");
-            println!("   it costs a DNS outage for as long as the blocklists take to load.)");
-        }
-    }
+    println!();
+    println!("{}", reload_note(&reload));
 
     Ok(())
 }
@@ -249,14 +227,104 @@ fn save_token_after_master_write(path: &Path, plaintext: &str) -> std::io::Resul
 
 /// Result of the post-regenerate IPC reload attempt.
 enum ReloadOutcome {
-    /// Daemon acknowledged the reload — new hash is live.
+    /// The daemon applied the reload: the new hash is live.
     Reloaded,
+    /// The daemon applied the reload, the new hash included, but serves no
+    /// REST API: its reason.
+    ReloadedWithoutApi(String),
+    /// The daemon applied the reload, the new hash included, but its Nodes
+    /// stay off until a restart: its note.
+    ReloadedNeedsRestart(String),
+    /// The daemon may have read the request, but no reply came back.
+    Unconfirmed(String),
     /// Socket does not exist; daemon is not running.
     DaemonUnreachable,
     /// No old plaintext on disk — cannot authenticate the reload.
     NoOldToken,
     /// IPC reached the daemon but the reload was rejected or errored.
     ReloadFailed(String),
+}
+
+/// What the operator reads after the new token. It claims only what the
+/// daemon confirmed: the new token is active after an applied reload, or
+/// when a refusal says so.
+fn reload_note(reload: &ReloadOutcome) -> String {
+    const RELOADED: &str =
+        "Daemon reloaded: the new token is now active, and the old one no longer works.";
+    match reload {
+        ReloadOutcome::Reloaded => RELOADED.into(),
+        ReloadOutcome::ReloadedWithoutApi(msg) => format!(
+            "{RELOADED}\nThe REST API is not serving: its listener did not start, and the daemon \
+             keeps retrying ({msg})."
+        ),
+        ReloadOutcome::ReloadedNeedsRestart(msg) => format!("{RELOADED}\n{msg}"),
+        // The pending text says not to retry, so no reload advice here.
+        ReloadOutcome::Unconfirmed(msg)
+            if msg == crate::ipc::errors::IPC_ERROR_RELOAD_OUTCOME_PENDING =>
+        {
+            format!(
+                "The reload is still running ({msg}).\n\
+                 The old token may still work; the new one is active once the reload applies."
+            )
+        }
+        ReloadOutcome::Unconfirmed(msg) => format!(
+            "The reload request got no reply ({msg}).\n\
+             The old token may still work; run `systemctl reload purge-warden` and check the \
+             journal (`journalctl -u purge-warden`)."
+        ),
+        ReloadOutcome::DaemonUnreachable => "Daemon not running — nothing to reload. The new \
+             token will be picked up when the daemon next starts."
+            .into(),
+        ReloadOutcome::NoOldToken => "Could not auto-reload (no previous token on disk to \
+             authenticate the reload request). The old token keeps working until the daemon \
+             reloads. Reload the daemon to activate the new token:\n  \
+             systemctl reload purge-warden\n  \
+             (It runs as the daemon user, which needs no token.)"
+            .into(),
+        // A listener refusal comes after the new hash is installed.
+        ReloadOutcome::ReloadFailed(msg)
+            if msg.contains(crate::ipc::errors::RELOAD_REST_APPLIED) =>
+        {
+            format!(
+                "The new token is active; the daemon refused only the API listener change.\n  \
+                 ({msg})"
+            )
+        }
+        // The token goes live before the checks that can refuse a reload.
+        ReloadOutcome::ReloadFailed(msg) if msg.contains(crate::ipc::errors::RELOAD_TOKEN_LIVE) => {
+            format!(
+                "The new token is active; the daemon refused the rest of the reload.\n  ({msg})"
+            )
+        }
+        // A stop cancelled the reload; the next start loads the new hash.
+        ReloadOutcome::ReloadFailed(msg)
+            if msg.starts_with(crate::ipc::errors::IPC_ERROR_RELOAD_REJECTED_PREFIX)
+                && msg.contains(crate::ipc::errors::RELOAD_CANCELLED) =>
+        {
+            format!(
+                "The daemon refused the reload ({msg}).\n\
+                 The new token is active once the daemon starts again."
+            )
+        }
+        // Refused before the token swap: `warden reload` advice would send
+        // the new token, which the daemon does not know yet.
+        ReloadOutcome::ReloadFailed(msg)
+            if msg.starts_with(crate::ipc::errors::IPC_ERROR_RELOAD_REJECTED_PREFIX) =>
+        {
+            format!(
+                "The daemon refused the reload ({msg}).\n\
+                 The old token keeps working; the new one is not active. Fix that reason, then \
+                 run `systemctl reload purge-warden`."
+            )
+        }
+        ReloadOutcome::ReloadFailed(msg) => format!(
+            "Auto-reload failed ({msg}). The old token keeps working until the daemon reloads. \
+             Reload the daemon to activate the new token:\n  \
+             systemctl reload purge-warden\n  \
+             (If that is refused too, escalate to `systemctl restart purge-warden` —\n   \
+             it costs a DNS outage for as long as the blocklists take to load.)"
+        ),
+    }
 }
 
 async fn attempt_ipc_reload(socket_path: &Path, old_plaintext: Option<&str>) -> ReloadOutcome {
@@ -270,9 +338,28 @@ async fn attempt_ipc_reload(socket_path: &Path, old_plaintext: Option<&str>) -> 
         token: Some(old.to_string()),
     };
     match send_command(socket_path, &cmd).await {
+        Ok(IpcResponse::Ok { message })
+            if message.starts_with(crate::ipc::errors::RELOAD_API_NOT_STARTED) =>
+        {
+            ReloadOutcome::ReloadedWithoutApi(message)
+        }
+        Ok(IpcResponse::Ok { message })
+            if message.starts_with(crate::ipc::errors::RELOAD_NODES_RESTART) =>
+        {
+            ReloadOutcome::ReloadedNeedsRestart(message)
+        }
         Ok(IpcResponse::Ok { .. }) => ReloadOutcome::Reloaded,
+        // Still running when the daemon stopped waiting: no outcome yet.
+        Ok(IpcResponse::Error { message })
+            if message == crate::ipc::errors::IPC_ERROR_RELOAD_OUTCOME_PENDING =>
+        {
+            ReloadOutcome::Unconfirmed(message)
+        }
         Ok(IpcResponse::Error { message }) => ReloadOutcome::ReloadFailed(message),
         Ok(other) => ReloadOutcome::ReloadFailed(format!("unexpected response: {other:?}")),
+        Err(e) if crate::ipc::socket_client::reply_lost(&e) => {
+            ReloadOutcome::Unconfirmed(e.to_string())
+        }
         Err(e) => {
             // Distinguish "daemon not up" (common: first-ever generate
             // on a fresh install) from other transport failures so the
@@ -295,17 +382,36 @@ async fn attempt_ipc_reload(socket_path: &Path, old_plaintext: Option<&str>) -> 
     }
 }
 
+/// Record a token write. The record names the canonical master, so a run
+/// through an alias writes nothing beside the alias, and it carries the
+/// master's SHA-256 before and after: never the token or its hash.
+fn record_token_write(action: &str, master: &Path, (pre_hash, post_hash): (String, String)) {
+    persist_cli_mutation_audit(master, || {
+        AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+            .with_uid(current_uid())
+            .with_action(action)
+            .with_scope("api")
+            .with_target_id("token_hash")
+            .with_files([master])
+            .with_pre_hash(Some(pre_hash))
+            .with_post_hash(Some(post_hash))
+    });
+}
+
 /// Mutate `[api].token_hash` in the master file and validate/promote it through
 /// the held config-tree guard.
 ///
 /// Every other top-level section survives the round-trip **including its
 /// comments and key order**, because only the target item is changed in the
 /// original format-preserving document.
+///
+/// Returns the SHA-256 of the master's bytes before and after, for the audit
+/// record.
 fn write_token_hash_to_master(
     guard: &ConfigWriteLock,
     config_path: &Path,
     new_hash: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(String, String)> {
     let (_, raw) = read_or_empty_locked(guard, config_path, config_path)?;
     let raw = raw.ok_or_else(|| anyhow::anyhow!("cannot read {}", config_path.display()))?;
     let mut doc = raw
@@ -313,10 +419,14 @@ fn write_token_hash_to_master(
         .with_context(|| format!("cannot parse {} as TOML", config_path.display()))?;
     super::toml_write::table_mut(&mut doc, "api")?
         .insert("token_hash", toml_edit::value(new_hash.to_string()));
-    let prepared =
-        prepare_raw_validated_single_locked(guard, config_path, config_path, doc.to_string())?;
+    let content = doc.to_string();
+    let hashes = (
+        hex::encode(Sha256::digest(&raw)),
+        hex::encode(Sha256::digest(&content)),
+    );
+    let prepared = prepare_raw_validated_single_locked(guard, config_path, config_path, content)?;
     commit_prevalidated_single_write(prepared)?;
-    Ok(())
+    Ok(hashes)
 }
 
 fn format_load_errs(errs: Vec<ConfigError>) -> anyhow::Error {
@@ -334,7 +444,7 @@ pub(crate) fn format_errs_flat(errs: Vec<ConfigError>) -> String {
         }
         s.push_str(&e.to_string());
     }
-    s
+    crate::tui::text::terminal_safe_lines(&s)
 }
 
 #[cfg(test)]
@@ -777,6 +887,51 @@ display_name = "Default"
     }
 
     #[tokio::test]
+    async fn token_rotation_record_has_no_secret_or_hash() {
+        let dir = tmpdir();
+        let master = write_master_to(&dir, FULL_V1_MASTER);
+        let token_path = dir.path().join("token");
+        let no_socket = dir.path().join("nope.sock");
+        let log = super::super::audit::audit_log_path_for(&master);
+        let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+
+        for (action, regenerate) in [("token.generate", false), ("token.regenerate", true)] {
+            let before = std::fs::read(&master).unwrap();
+            if regenerate {
+                run_regenerate(&master, &no_socket, &token_path)
+                    .await
+                    .unwrap();
+            } else {
+                run_generate(&master, &no_socket, &token_path)
+                    .await
+                    .unwrap();
+            }
+            let record = super::super::audit_emit::last_record(&master);
+            assert_eq!(record.action.as_deref(), Some(action));
+            assert_eq!(record.files, vec![master.display().to_string()]);
+            assert_eq!(record.pre_hash, Some(sha(&before)));
+            assert_eq!(
+                record.post_hash,
+                Some(sha(&std::fs::read(&master).unwrap()))
+            );
+
+            let plaintext = load_token_at(&token_path).unwrap().unwrap();
+            let token_hash = loader::load_current_config(&master, time::OffsetDateTime::now_utc())
+                .unwrap()
+                .config
+                .api
+                .token_hash
+                .unwrap();
+            let lines = std::fs::read_to_string(&log).unwrap();
+            assert!(!lines.contains(&plaintext), "the token leaked: {lines}");
+            assert!(
+                !lines.contains(&token_hash),
+                "the token hash leaked: {lines}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn token_hash_edits_preserve_multiline_scalar_array_comments() {
         let includes = r#"includes = [
     "devices.d/*.toml", # device definitions
@@ -1188,5 +1343,277 @@ display_name = "Default"
         assert!(!helper.contains("acquire_for_write"));
         assert!(!helper.contains("write_value_validated_locked"));
         assert!(!helper.contains("atomic_write"));
+    }
+
+    #[tokio::test]
+    async fn a_reload_the_daemon_read_without_replying_is_unconfirmed() {
+        use tokio::io::AsyncBufReadExt;
+        let dir = tmpdir();
+        let socket_path = dir.path().join("closing.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            tokio::io::BufReader::new(stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+        });
+        let outcome = attempt_ipc_reload(&socket_path, Some("ps_oldoldold")).await;
+        server.await.unwrap();
+        let ReloadOutcome::Unconfirmed(msg) = outcome else {
+            panic!("a lost reload reply must be Unconfirmed, not unreachable or failed");
+        };
+        assert!(
+            msg.contains("daemon closed connection without response"),
+            "{msg}"
+        );
+    }
+
+    /// A daemon socket that reads one request and answers `reply`.
+    fn answer_once(socket_path: &Path, reply: IpcResponse) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::UnixListener::bind(socket_path).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            tokio::io::BufReader::new(reader)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let mut reply = serde_json::to_string(&reply).unwrap();
+            reply.push('\n');
+            writer.write_all(reply.as_bytes()).await.unwrap();
+        })
+    }
+
+    #[tokio::test]
+    async fn a_reload_still_running_is_unconfirmed() {
+        use crate::ipc::errors::IPC_ERROR_RELOAD_OUTCOME_PENDING;
+        let dir = tmpdir();
+        let socket_path = dir.path().join("pending.sock");
+        let server = answer_once(
+            &socket_path,
+            IpcResponse::Error {
+                message: IPC_ERROR_RELOAD_OUTCOME_PENDING.into(),
+            },
+        );
+        let outcome = attempt_ipc_reload(&socket_path, Some("ps_oldoldold")).await;
+        server.await.unwrap();
+        let ReloadOutcome::Unconfirmed(msg) = outcome else {
+            panic!("a reload still running must be Unconfirmed, not failed");
+        };
+        assert_eq!(msg, IPC_ERROR_RELOAD_OUTCOME_PENDING);
+        let note = reload_note(&ReloadOutcome::Unconfirmed(msg));
+        assert!(note.contains("The reload is still running"), "{note}");
+        assert!(!note.contains("systemctl reload"), "{note}");
+    }
+
+    /// The daemon's answer decides the outcome: an applied reload is
+    /// Reloaded, and a refusal carries the daemon's text.
+    #[tokio::test]
+    async fn the_daemon_answer_decides_the_reload_outcome() {
+        let dir = tmpdir();
+        let socket_path = dir.path().join("applied.sock");
+        let server = answer_once(
+            &socket_path,
+            IpcResponse::Ok {
+                message: "config reloaded".into(),
+            },
+        );
+        let outcome = attempt_ipc_reload(&socket_path, Some("ps_oldoldold")).await;
+        server.await.unwrap();
+        assert!(matches!(outcome, ReloadOutcome::Reloaded));
+
+        let refused = crate::ipc::errors::reload_rejected_message("x");
+        let socket_path = dir.path().join("refused.sock");
+        let server = answer_once(
+            &socket_path,
+            IpcResponse::Error {
+                message: refused.clone(),
+            },
+        );
+        let outcome = attempt_ipc_reload(&socket_path, Some("ps_oldoldold")).await;
+        server.await.unwrap();
+        let ReloadOutcome::ReloadFailed(msg) = outcome else {
+            panic!("a refused reload must be ReloadFailed");
+        };
+        assert_eq!(msg, refused);
+    }
+
+    /// A reload that applied without its REST API, or with Nodes left off
+    /// until a restart, says so after the token line, with the daemon's
+    /// reason; a plain one prints the token line alone.
+    #[tokio::test]
+    async fn a_reload_that_serves_no_api_says_so_after_the_token_line() {
+        use crate::ipc::errors::{
+            reload_wire_reason, RELOAD_API_NOT_STARTED, RELOAD_NODES_RESTART, RELOAD_REST_APPLIED,
+        };
+        let line = "Daemon reloaded: the new token is now active, and the old one no longer works.";
+        let api = reload_wire_reason(&format!(
+            "{RELOAD_API_NOT_STARTED}: address in use. {RELOAD_REST_APPLIED}, the agent \
+             credentials included"
+        ));
+        let nodes = format!(
+            "{RELOAD_NODES_RESTART}: this daemon booted on the last good copy. Run \
+             `systemctl restart purge-warden` to bring them up."
+        );
+        let dir = tmpdir();
+        for (name, message, needle) in [
+            ("api.sock", api, "The REST API is not serving"),
+            ("nodes.sock", nodes, RELOAD_NODES_RESTART),
+        ] {
+            let socket_path = dir.path().join(name);
+            let server = answer_once(
+                &socket_path,
+                IpcResponse::Ok {
+                    message: message.clone(),
+                },
+            );
+            let outcome = attempt_ipc_reload(&socket_path, Some("ps_oldoldold")).await;
+            server.await.unwrap();
+            let note = reload_note(&outcome);
+            assert!(note.starts_with(line), "{note}");
+            assert!(note.contains(needle), "{note}");
+            assert!(note.contains(&message), "{note}");
+        }
+        let socket_path = dir.path().join("plain.sock");
+        let server = answer_once(
+            &socket_path,
+            IpcResponse::Ok {
+                message: "config reloaded".into(),
+            },
+        );
+        let outcome = attempt_ipc_reload(&socket_path, Some("ps_oldoldold")).await;
+        server.await.unwrap();
+        assert_eq!(reload_note(&outcome), line);
+    }
+
+    #[test]
+    fn reload_notes_claim_only_what_the_daemon_confirmed() {
+        use crate::ipc::errors::{reload_rejected_message, IPC_ERROR_RELOAD_OUTCOME_PENDING};
+        let outcomes = [
+            ReloadOutcome::Reloaded,
+            ReloadOutcome::Unconfirmed("response timeout".into()),
+            ReloadOutcome::DaemonUnreachable,
+            ReloadOutcome::NoOldToken,
+            ReloadOutcome::ReloadFailed("refused".into()),
+            ReloadOutcome::Unconfirmed(IPC_ERROR_RELOAD_OUTCOME_PENDING.into()),
+            ReloadOutcome::ReloadFailed(reload_rejected_message("cluster build check failed")),
+        ];
+        assert!(reload_note(&outcomes[0])
+            .contains("the new token is now active, and the old one no longer works"));
+        for outcome in &outcomes[1..] {
+            let note = reload_note(outcome);
+            assert!(
+                !note.contains("invalidated") && !note.contains("now active"),
+                "{note}"
+            );
+        }
+        assert!(reload_note(&outcomes[1]).contains(
+            "The old token may still work; run `systemctl reload purge-warden` and check the \
+             journal"
+        ));
+        for outcome in [
+            ReloadOutcome::NoOldToken,
+            ReloadOutcome::ReloadFailed("refused".into()),
+        ] {
+            assert!(reload_note(&outcome)
+                .contains("The old token keeps working until the daemon reloads."));
+        }
+    }
+
+    /// A refusal before the token swap names its reason and keeps the old
+    /// token; a reload a stop cancelled goes live at the next start.
+    #[test]
+    fn a_refused_reload_names_its_reason_and_keeps_the_old_token() {
+        use crate::ipc::errors::{reload_rejected_message, RELOAD_CANCELLED};
+        let msg = reload_rejected_message("cluster build check failed");
+        let note = reload_note(&ReloadOutcome::ReloadFailed(msg.clone()));
+        assert!(note.contains(&msg), "{note}");
+        assert!(
+            note.contains("The old token keeps working; the new one is not active."),
+            "{note}"
+        );
+        assert!(note.contains("`systemctl reload purge-warden`"), "{note}");
+        assert!(
+            !note.contains("`warden reload`") && !note.contains("systemctl restart"),
+            "{note}"
+        );
+
+        let msg = reload_rejected_message(RELOAD_CANCELLED);
+        let note = reload_note(&ReloadOutcome::ReloadFailed(msg.clone()));
+        assert!(note.contains(&msg), "{note}");
+        assert!(
+            note.ends_with("The new token is active once the daemon starts again."),
+            "{note}"
+        );
+        assert!(!note.contains("systemctl"), "{note}");
+    }
+
+    /// A listener refusal leaves the new token live, so the note must not
+    /// promise the old one or send the operator to another reload.
+    #[test]
+    fn a_listener_refusal_says_the_new_token_is_active() {
+        let msg = crate::ipc::errors::reload_rejected_message(&format!(
+            "API listener not started: port in use. {}, the agent credentials included",
+            crate::ipc::errors::RELOAD_REST_APPLIED
+        ));
+        let note = reload_note(&ReloadOutcome::ReloadFailed(msg.clone()));
+        assert!(
+            note.starts_with(
+                "The new token is active; the daemon refused only the API listener change."
+            ),
+            "{note}"
+        );
+        assert!(note.contains(&msg), "{note}");
+        assert!(
+            !note.contains("keeps working") && !note.contains("systemctl reload"),
+            "{note}"
+        );
+    }
+
+    /// A reload refused after the token went live leaves the new token
+    /// active, and the old one no longer works.
+    #[test]
+    fn a_refused_reload_with_the_token_live_says_the_new_token_is_active() {
+        use crate::ipc::errors::{RELOAD_NEEDS_RESTART, RELOAD_TOKEN_LIVE};
+        let msg = crate::ipc::errors::reload_rejected_message(&format!(
+            "{RELOAD_NEEDS_RESTART} for runtime sections: server{RELOAD_TOKEN_LIVE}"
+        ));
+        let note = reload_note(&ReloadOutcome::ReloadFailed(msg.clone()));
+        assert!(
+            note.starts_with("The new token is active; the daemon refused the rest of the reload."),
+            "{note}"
+        );
+        assert!(note.contains(&msg), "{note}");
+        assert!(!note.contains("keeps working"), "{note}");
+    }
+
+    #[test]
+    fn a_config_error_reaches_the_terminal_cleaned_line_by_line() {
+        use crate::config::error::ErrorContext;
+
+        let errs = || {
+            vec![ConfigError::Parse(
+                ErrorContext::new("expected `=`\n  |\n3 | listen\n  |       ^")
+                    .with_file("own\u{1b}[2J.toml"),
+            )]
+        };
+        let raw_lines = errs()[0].to_string().lines().count();
+
+        let flat = format_errs_flat(errs());
+        assert!(flat.contains("own\u{fffd}[2J.toml"), "{flat}");
+        assert!(!flat.contains('\u{1b}'), "{flat:?}");
+        assert_eq!(flat.lines().count(), raw_lines, "{flat}");
+
+        let bulleted = crate::cli::commands::format_config_errors(errs()).to_string();
+        assert!(
+            bulleted.starts_with("cannot load config (1 error(s)):"),
+            "{bulleted}"
+        );
+        assert!(bulleted.contains("own\u{fffd}[2J.toml"), "{bulleted}");
+        assert!(!bulleted.contains('\u{1b}'), "{bulleted:?}");
     }
 }

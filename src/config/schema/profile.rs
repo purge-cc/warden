@@ -68,7 +68,7 @@ pub struct Profile {
     pub blocked_ttl_secs: Option<u32>,
     /// Admin-rule ids applied to this profile. Only admin rules can use
     /// AdGuard `@@` overrides and `$important`; external blocklists are
-    /// sandboxed (CLAUDE.md rule 4).
+    /// sandboxed (the project rules rule 4).
     #[serde(default)]
     pub admin_rules: Vec<Id>,
     /// Block every query unless an admin-rule allow (`@@||domain^`) matches.

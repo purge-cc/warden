@@ -770,6 +770,29 @@ async fn remove_absent_blocklist_is_idempotent() {
 }
 
 #[tokio::test]
+async fn remove_on_a_config_that_does_not_load_names_only_the_exact_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = mk_master(&dir);
+    let sock = fake_socket(&dir);
+    let text = std::fs::read_to_string(&master).unwrap()
+        + "\n[[blocklists]]\nid = \"privacy-ads\"\nurl = \"https://lists.purge.cc/ads.txt\"\n\
+           format = \"bogus\"\n";
+    std::fs::write(&master, &text).unwrap();
+
+    for typed in ["privacy/ads", "https://lists.purge.cc/ads.txt"] {
+        let err = run_remove(&master, &sock, typed, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(&format!("blocklist \"{typed}\" not found in ")),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&master).unwrap(), text);
+    }
+}
+
+#[tokio::test]
 async fn set_enabled_field() {
     let dir = tempfile::tempdir().unwrap();
     let master = mk_master(&dir);
@@ -913,7 +936,7 @@ async fn set_max_entries_rejects_values_outside_toml_integer_range() {
     assert_eq!(std::fs::read_to_string(&master).unwrap(), before);
 }
 
-// ── Sprint 36 HR2: hot-reload wiring ───────────────────────────────
+// ── an earlier release HR2: hot-reload wiring ───────────────────────────────
 
 // ── S50 T3: per-list mutation verbs ────────────────────────────────
 
@@ -3689,4 +3712,303 @@ fn set_kind_without_reload_keeps_success_when_audit_storage_is_unavailable() {
     let loaded = load_current_config(&master, time::OffsetDateTime::now_utc()).unwrap();
     assert_eq!(loaded.config.blocklists[0].base, BlocklistBase::Allow);
     assert!(loaded.config.blocklists[0].accept_unsigned_allow);
+}
+
+/// The master document and the loaded tree of the minimal master plus `extra`.
+fn subscription_tree(extra: &str) -> (Value, crate::config::schema::ConfigV1) {
+    let dir = tempfile::tempdir().unwrap();
+    let master = mk_master(&dir);
+    let text = std::fs::read_to_string(&master).unwrap() + extra;
+    std::fs::write(&master, &text).unwrap();
+    let tree = load_current_config(&master, time::OffsetDateTime::now_utc())
+        .unwrap()
+        .config;
+    (text.parse().unwrap(), tree)
+}
+
+#[test]
+fn a_subscription_stages_the_row_lists_add_writes() {
+    let catalog = Catalog::fallback();
+    let ads = catalog.resolve("privacy/ads").unwrap();
+    let plain = "https://lists.example.invalid/ads.txt";
+    // The id, display name and URL `lists add` hands the add core.
+    for (source, id, display_name, url) in [
+        (
+            "privacy/ads",
+            "privacy-ads",
+            Some("privacy/ads"),
+            ads.as_str(),
+        ),
+        (plain, "lists-example-invalid-ads", None, plain),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let master = mk_master(&dir);
+        {
+            let guard = crate::config::write_lock::acquire_for_write(&master).unwrap();
+            run_add_silent_with_direction_locked(
+                &guard,
+                &master,
+                id,
+                display_name,
+                url,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                AddDirection::default(),
+            )
+            .unwrap();
+        }
+        let written: Value = std::fs::read_to_string(&master).unwrap().parse().unwrap();
+
+        let (mut doc, tree) = subscription_tree("");
+        let subscribe = ListSubscriptionOp::Subscribe {
+            source: source.into(),
+        };
+        assert!(subscribe
+            .stage(&mut doc, &tree.blocklists, &tree.lists.sources, &catalog)
+            .unwrap());
+        assert_eq!(doc["blocklists"], written["blocklists"], "{source}");
+        let tree = load_current_config(&master, time::OffsetDateTime::now_utc())
+            .unwrap()
+            .config;
+        assert!(
+            !subscribe
+                .stage(&mut doc, &tree.blocklists, &tree.lists.sources, &catalog)
+                .unwrap(),
+            "a repeat is no change: {source}"
+        );
+    }
+}
+
+#[test]
+fn a_subscription_refuses_an_unknown_slug_and_a_taken_id() {
+    let catalog = Catalog::fallback();
+    let (mut doc, tree) = subscription_tree(
+        "\n[[blocklists]]\nid = \"privacy-tracking\"\ndisplay_name = \"n\"\nurl = \"https://lists.example.org/other.txt\"\n",
+    );
+    let before = doc.clone();
+    let mut refuse = |source: &str| {
+        ListSubscriptionOp::Subscribe {
+            source: source.into(),
+        }
+        .stage(&mut doc, &tree.blocklists, &tree.lists.sources, &catalog)
+        .unwrap_err()
+        .to_string()
+    };
+
+    // The text `warden lists add no/such-list` prints.
+    assert_eq!(
+        refuse("no/such-list"),
+        "\"no/such-list\" is not in this binary's built-in catalog. `warden lists add` resolves \
+         slugs offline, so a list published after this build is unknown here even when `warden \
+         lists catalog` — which fetches the live index — shows it. Those rows are marked [newer \
+         than this build] and print the URL to use; passing a URL directly works for any list."
+    );
+    let taken = refuse("privacy/tracking");
+    assert!(
+        taken.starts_with(
+            "\"privacy/tracking\" would be named \"privacy-tracking\", which is already taken by \
+             a different list (https://lists.example.org/other.txt). Add it with a name of your \
+             own:"
+        ),
+        "{taken}"
+    );
+    assert_eq!(doc, before, "a refused subscription stages nothing");
+}
+
+#[test]
+fn a_subscription_checks_the_tree_in_the_order_lists_add_does() {
+    let catalog = Catalog::fallback();
+    let ads = catalog.resolve("privacy/ads").unwrap();
+    let subscribe = ListSubscriptionOp::Subscribe {
+        source: "privacy/ads".into(),
+    };
+    let (mut doc, _) = subscription_tree("");
+    let before = doc.clone();
+
+    // The URL before the id, over every row of the tree, not only `doc`'s.
+    let (_, tree) = subscription_tree(&format!(
+        "\n[[blocklists]]\nid = \"privacy-ads\"\ndisplay_name = \"n\"\nurl = \"https://lists.example.org/x.txt\"\n\
+         \n[[blocklists]]\nid = \"mine\"\ndisplay_name = \"n\"\nurl = \"{ads}\"\n"
+    ));
+    assert!(!subscribe
+        .stage(&mut doc, &tree.blocklists, &tree.lists.sources, &catalog)
+        .unwrap());
+    // An entry in the older `[lists].sources` form is subscribed too.
+    let (_, tree) = subscription_tree("\n[lists]\nsources = [\"privacy/ads\"]\n");
+    assert!(!subscribe
+        .stage(&mut doc, &tree.blocklists, &tree.lists.sources, &catalog)
+        .unwrap());
+    assert_eq!(doc, before);
+}
+
+#[test]
+fn an_unsubscription_matches_the_id_the_catalog_id_or_the_url() {
+    let catalog = Catalog::fallback();
+    let ads = catalog.resolve("privacy/ads").unwrap();
+    let (mut doc, tree) = subscription_tree(&format!(
+        "\n[[blocklists]]\nid = \"privacy-ads\"\ndisplay_name = \"n\"\nurl = \"{ads}\"\n\
+         \n[[blocklists]]\nid = \"mine\"\ndisplay_name = \"n\"\nurl = \"https://lists.example.org/mine.txt\"\n\
+         \n[[blocklists]]\nid = \"kept\"\ndisplay_name = \"n\"\nurl = \"https://lists.example.org/kept.txt\"\n"
+    ));
+    let mut unsubscribe = |source: &str| {
+        ListSubscriptionOp::Unsubscribe {
+            source: source.into(),
+        }
+        .stage(&mut doc, &tree.blocklists, &tree.lists.sources, &catalog)
+        .unwrap()
+    };
+
+    assert!(unsubscribe("privacy/ads"));
+    assert!(!unsubscribe("privacy/ads"), "already gone");
+    assert!(unsubscribe("https://lists.example.org/mine.txt/"));
+    assert!(unsubscribe("kept"));
+    assert!(!unsubscribe("absent"));
+    assert_eq!(doc["blocklists"], Value::Array(vec![]));
+}
+
+#[test]
+fn a_subscription_past_the_source_cap_fails_the_preflight() {
+    let catalog = Catalog::fallback();
+    let rows: String = (0..64)
+        .map(|i| format!("\n[[blocklists]]\nid = \"list-{i}\"\ndisplay_name = \"n\"\nurl = \"https://lists.example.org/{i}.txt\"\n"))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let master = mk_master(&dir);
+    let text = std::fs::read_to_string(&master).unwrap() + &rows;
+    std::fs::write(&master, &text).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let tree = load_current_config(&master, now).unwrap().config;
+    ListSubscriptionOp::preflight(&master, &tree).unwrap();
+
+    // One more row shows no cap on its own; the candidate does.
+    let mut doc: Value = text.parse().unwrap();
+    let subscribe = ListSubscriptionOp::Subscribe {
+        source: "privacy/ads".into(),
+    };
+    assert!(subscribe
+        .stage(&mut doc, &tree.blocklists, &tree.lists.sources, &catalog)
+        .unwrap());
+    std::fs::write(&master, toml::to_string(&doc).unwrap()).unwrap();
+    let candidate = load_current_config(&master, now).unwrap().config;
+    let err = ListSubscriptionOp::preflight(&master, &candidate)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("source plan preflight failed") && err.contains("— nothing written"),
+        "{err}"
+    );
+}
+
+/// A removal whose cascade rewrites a profile in another include names that
+/// file and the count of dropped overrides in its `blocklist.remove` record.
+#[tokio::test]
+async fn a_removal_record_names_every_file_its_cascade_rewrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("config.toml");
+    std::fs::write(
+        &master,
+        r#"schema_version = 5
+includes = ["conf.d/*.toml"]
+
+[server]
+default_profile = "default"
+
+[profiles.default]
+display_name = "Default"
+
+[upstream]
+servers = ["192.0.2.1:53"]
+
+[[blocklists]]
+id = "ads"
+display_name = "Ads"
+url = "https://lists.example.invalid/ads.txt"
+"#,
+    )
+    .unwrap();
+    let kids = dir.path().join("conf.d/kids.toml");
+    std::fs::create_dir_all(kids.parent().unwrap()).unwrap();
+    std::fs::write(
+        &kids,
+        "[profiles.kids]\ndisplay_name = \"Kids\"\nlists = { ads = \"deny\" }\n",
+    )
+    .unwrap();
+
+    run_remove(&master, &fake_socket(&dir), "ads", None)
+        .await
+        .unwrap();
+
+    let log = crate::cli::commands::audit::audit_log_path_for(&master);
+    let rows = crate::config::audit::tail(&log, 50).expect("audit log must exist");
+    let rec = rows
+        .iter()
+        .filter_map(|(_, r)| r.as_ref().ok())
+        .find(|r| r.action.as_deref() == Some("blocklist.remove"))
+        .expect("the removal must emit an audit row");
+    for file in ["config.toml", "conf.d/kids.toml"] {
+        let named = rec.files.iter().any(|f| Path::new(f).ends_with(file));
+        assert!(named, "{file} in {:?}", rec.files);
+    }
+    assert_eq!(rec.fields_after.as_deref(), Some("cascade_refs=1"));
+    assert_eq!(
+        rec.fields_before.as_deref(),
+        Some("https://lists.example.invalid/ads.txt")
+    );
+    assert!(!std::fs::read_to_string(&kids).unwrap().contains("ads"));
+}
+
+#[test]
+fn derived_ids_are_accepted_by_the_id_charset() {
+    // The id goes through the same validation as a hand-typed one,
+    // so anything derived here has to survive it — including from a
+    // URL full of dots and a port number.
+    use crate::config::schema::Id;
+    for url in [
+        "http://127.0.0.1:18080/sentinel.txt",
+        "https://lists.example.org/ads.txt",
+        "https://EXAMPLE.com/Hosts.TXT",
+        "https://example.com",
+        "https://example.com/",
+        "https://user:pw@example.com/list.txt?v=2",
+    ] {
+        let id = id_from_url(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+        Id::new(id.clone()).unwrap_or_else(|e| panic!("{url} produced {id:?}: {e}"));
+    }
+}
+
+#[test]
+fn id_from_url_uses_host_and_file_name() {
+    assert_eq!(
+        id_from_url("http://127.0.0.1:18080/sentinel.txt").unwrap(),
+        "127-0-0-1-sentinel"
+    );
+    assert_eq!(
+        id_from_url("https://lists.example.org/ads.txt").unwrap(),
+        "lists-example-org-ads"
+    );
+    // Credentials name the operator, not the list, so they are dropped.
+    assert_eq!(
+        id_from_url("https://user:pw@example.com/list.txt").unwrap(),
+        "example-com-list"
+    );
+    // No file name to borrow — the host has to carry it alone.
+    assert_eq!(id_from_url("https://example.com/").unwrap(), "example-com");
+}
+
+#[test]
+fn sanitize_id_collapses_runs_and_trims() {
+    assert_eq!(sanitize_id("privacy-ads").unwrap(), "privacy-ads");
+    assert_eq!(sanitize_id("Foo..Bar").unwrap(), "foo-bar");
+    assert_eq!(sanitize_id("--lead-and-trail--").unwrap(), "lead-and-trail");
+    assert_eq!(sanitize_id("///"), None);
+    assert_eq!(sanitize_id(""), None);
+    // Over-length input is cut to the id limit without leaving the
+    // trailing dash the cut can expose.
+    let long = sanitize_id(&format!("{}-x", "a".repeat(70))).unwrap();
+    assert_eq!(long.len(), 64);
+    assert!(!long.ends_with('-'));
 }

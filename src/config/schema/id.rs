@@ -3,7 +3,7 @@
 //!
 //! Design doc §8 sets the contract: ids are "lowercase-ascii-dashes-only".
 //! The concrete charset here is `[a-z0-9-]` and the length bound is
-//! `1..=64` bytes (twice the budget of the Sprint 22 device-tag
+//! `1..=64` bytes (twice the budget of the an earlier release device-tag
 //! newtype, which proved livable under real operator use).
 //!
 //! Ids are how profile references survive a display-name rename (A3):

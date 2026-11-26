@@ -13,6 +13,7 @@ fn command_status_roundtrip() {
 fn command_query_roundtrip() {
     let cmd = IpcCommand::Query {
         domain: "google.com".into(),
+        client_ip: None,
     };
     let json = serde_json::to_string(&cmd).unwrap();
     assert!(json.contains("\"domain\":\"google.com\""));
@@ -50,11 +51,13 @@ fn response_status_roundtrip() {
         upstream_mode: "plain".into(),
         upstream_count: 2,
         upstream_servers: Vec::new(),
+        agent_access: None,
         domain_count: 500_000,
         cache_entries: 1234,
         list_count: 3,
         uptime_secs: 3600,
         query_log_drops: None,
+        dns_load: None,
         version: String::new(),
         cache_cap: 0,
         lists_active: 0,
@@ -71,6 +74,7 @@ fn response_status_roundtrip() {
         top_lists_24h_supported: false,
         resource_budget: None,
         cache_weighted_size: 0,
+        health: None,
     };
     let json = serde_json::to_string(&resp).unwrap();
     let parsed: IpcResponse = serde_json::from_str(&json).unwrap();
@@ -133,11 +137,13 @@ fn status_cycle_qualifiers_remain_wire_compatible() {
         upstream_mode: "plain".into(),
         upstream_count: 2,
         upstream_servers: Vec::new(),
+        agent_access: None,
         domain_count: 500_000,
         cache_entries: 1234,
         list_count: 3,
         uptime_secs: 3600,
         query_log_drops: None,
+        dns_load: None,
         version: String::new(),
         cache_cap: 0,
         cache_weighted_size: 0,
@@ -160,6 +166,7 @@ fn status_cycle_qualifiers_remain_wire_compatible() {
         tracking_enabled: None,
         top_lists_24h_supported: false,
         resource_budget: None,
+        health: None,
     };
     let wire = serde_json::to_string(&current).unwrap();
     match serde_json::from_str::<HistoricalResponse>(&wire).unwrap() {
@@ -265,6 +272,15 @@ fn response_status_legacy_without_drop_counters_deserializes() {
     }
 }
 
+#[test]
+fn response_status_from_an_older_daemon_has_no_query_load() {
+    let legacy = r#"{"type":"status","pid":1,"listen":"127.0.0.1:53","upstream_mode":"plain","upstream_count":1,"domain_count":0,"cache_entries":0,"list_count":0,"uptime_secs":0}"#;
+    match serde_json::from_str(legacy).unwrap() {
+        IpcResponse::Status { dns_load, .. } => assert!(dns_load.is_none()),
+        other => panic!("expected Status, got {other:?}"),
+    }
+}
+
 /// T2.9 / H-20: a fresh-daemon `Status` payload carries the new
 /// `query_log_drops: Some(_)` field intact through round-trip.
 #[test]
@@ -276,6 +292,7 @@ fn response_status_with_drop_counters_roundtrip() {
         upstream_mode: "plain".into(),
         upstream_count: 2,
         upstream_servers: Vec::new(),
+        agent_access: None,
         domain_count: 500_000,
         cache_entries: 1234,
         list_count: 3,
@@ -285,6 +302,7 @@ fn response_status_with_drop_counters_roundtrip() {
             flush_open_errors: 1,
             flush_write_errors: 42,
         }),
+        dns_load: None,
         version: String::new(),
         cache_cap: 0,
         lists_active: 0,
@@ -301,6 +319,7 @@ fn response_status_with_drop_counters_roundtrip() {
         top_lists_24h_supported: false,
         resource_budget: None,
         cache_weighted_size: 0,
+        health: None,
     };
     let json = serde_json::to_string(&resp).unwrap();
     assert!(json.contains("\"channel_full\":7"));
@@ -349,11 +368,13 @@ fn response_status_s419_fields_roundtrip() {
         upstream_mode: "plain".into(),
         upstream_count: 2,
         upstream_servers: Vec::new(),
+        agent_access: None,
         domain_count: 500_000,
         cache_entries: 1234,
         list_count: 8,
         uptime_secs: 3600,
         query_log_drops: None,
+        dns_load: None,
         version: "0.7.4".into(),
         cache_cap: 10_000,
         lists_active: 7,
@@ -370,6 +391,7 @@ fn response_status_s419_fields_roundtrip() {
         top_lists_24h_supported: false,
         resource_budget: None,
         cache_weighted_size: 4_120,
+        health: None,
     };
     let json = serde_json::to_string(&resp).unwrap();
     assert!(json.contains("\"version\":\"0.7.4\""));
@@ -424,11 +446,13 @@ fn response_status_with_resource_budget_roundtrip() {
         upstream_mode: "plain".into(),
         upstream_count: 1,
         upstream_servers: Vec::new(),
+        agent_access: None,
         domain_count: 1_000,
         cache_entries: 10,
         list_count: 1,
         uptime_secs: 60,
         query_log_drops: None,
+        dns_load: None,
         version: "0.13.0".into(),
         cache_cap: 5_000,
         lists_active: 1,
@@ -456,6 +480,7 @@ fn response_status_with_resource_budget_roundtrip() {
             mem_total_mb: Some(1024),
             sampled_at: Some(1700000000),
         }),
+        health: None,
     };
     let json = serde_json::to_string(&resp).unwrap();
     assert!(json.contains("\"rss_mb\":42"));
@@ -470,6 +495,7 @@ fn response_query_result_roundtrip() {
         domain: "ads.example.com".into(),
         blocked: true,
         blocked_by: Some("list:ads".into()),
+        resolution: None,
     };
     let json = serde_json::to_string(&resp).unwrap();
     let parsed: IpcResponse = serde_json::from_str(&json).unwrap();
@@ -589,7 +615,7 @@ fn all_command_variants_deserialize() {
         r#"{"type":"client_stats"}"#,
         r#"{"type":"query_logs","limit":20}"#,
         r#"{"type":"query_logs","limit":10,"client":"laptop","blocked_only":true}"#,
-        // Sprint 41: since_secs added with `#[serde(default)]` so
+        // an earlier release: since_secs added with `#[serde(default)]` so
         // older callers (no field at all) still parse; newer callers
         // can set it to apply a rolling time cutoff.
         r#"{"type":"query_logs","limit":10,"since_secs":3600}"#,
@@ -606,6 +632,8 @@ fn tracking_stats_response_roundtrip() {
         blocked_total: 200,
         blocked_pct: 20.0,
         cache_hit_rate: 85.5,
+        queries_failed: 7,
+        refused_security_total: 4,
         cache_negative_hits: 42,
         uptime_secs: 3600,
         top_blocked: vec![DomainCount {
@@ -625,6 +653,8 @@ fn tracking_stats_response_roundtrip() {
             queries: 100,
             blocked: 20,
             cache_hits: 80,
+            failed: 3,
+            refused: 2,
         }],
         daily: vec![],
         cache_hit_rate_24h: 80.0,
@@ -688,7 +718,7 @@ fn tracking_stats_response_legacy_missing_prefetch_fields() {
     }
 }
 
-/// Legacy migration: a pre-Sprint-25 daemon emits TrackingStats
+/// Legacy migration: a pre-an earlier release daemon emits TrackingStats
 /// without the new `cache_negative_hits` field. The TUI (post-upgrade)
 /// must still deserialize that payload, defaulting the counter to 0.
 #[test]
@@ -715,7 +745,7 @@ fn tracking_stats_response_legacy_missing_negative_hits() {
     }
 }
 
-/// Legacy migration (Sprint 27): a pre-scope daemon emits DomainCount
+/// Legacy migration (an earlier release): a pre-scope daemon emits DomainCount
 /// entries without the `scope` field. The TUI must default them to
 /// `None` so the wire format is forward-compatible.
 #[test]
@@ -807,7 +837,8 @@ fn readonly_commands_have_readonly_tier() {
     assert_eq!(IpcCommand::DomainCount.tier(), CommandTier::ReadOnly);
     assert_eq!(
         IpcCommand::Query {
-            domain: "google.com".into()
+            domain: "google.com".into(),
+            client_ip: None,
         }
         .tier(),
         CommandTier::ReadOnly
@@ -1021,6 +1052,8 @@ fn query_logs_wire_is_compatible_in_both_directions() {
         next_cursor,
         cursor_stale,
         client_ips_applied,
+        oldest_kept,
+        rows_cut_before,
         ..
     } = resp
     else {
@@ -1029,6 +1062,8 @@ fn query_logs_wire_is_compatible_in_both_directions() {
     assert!(next_cursor.is_none());
     assert!(!cursor_stale);
     assert!(!client_ips_applied);
+    assert!(oldest_kept.is_none());
+    assert!(rows_cut_before.is_none());
 
     // And a cursor-bearing command survives the round trip.
     let with_cursor = IpcCommand::QueryLogs {
@@ -1073,6 +1108,8 @@ fn query_logs_response_roundtrip() {
         file_state: QueryLogFileState::Ok,
         next_cursor: None,
         cursor_stale: false,
+        oldest_kept: Some("2026-04-08T15:00:00Z".into()),
+        rows_cut_before: Some("2026-04-09T15:00:00Z".into()),
     };
     let json = serde_json::to_string(&resp).unwrap();
     let parsed: IpcResponse = serde_json::from_str(&json).unwrap();
@@ -1081,7 +1118,7 @@ fn query_logs_response_roundtrip() {
 
 #[test]
 fn query_log_dto_with_cname_chain_via_round_trips() {
-    // §4.5 Sprint 2/2: the IPC DTO mirrors `QueryLogEntry`'s new
+    // §4.5 an earlier release: the IPC DTO mirrors `QueryLogEntry`'s new
     // `cname_chain_via` field so the TUI receives the offending hop
     // for the `[CNAME]` badge + `qname → offending` rendering.
     let dto = QueryLogDto {
@@ -1173,10 +1210,26 @@ fn mapped_device_dto_roundtrip() {
         hourly_queries: Vec::new(),
         hourly_blocked: None,
         unfiltered: false,
+        mac_drop: Some(MacDropDto {
+            reason: MacDropReason::OtherMac,
+            ip: "192.168.1.42".into(),
+            profile: "kids".into(),
+        }),
     };
     let json = serde_json::to_string(&dto).unwrap();
+    assert!(json.contains(r#""reason":"other_mac""#), "{json}");
     let parsed: MappedDeviceDto = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed, dto);
+}
+
+#[test]
+fn mac_drop_reason_from_a_newer_daemon_still_parses() {
+    let parsed: MacDropDto = serde_json::from_str(
+        r#"{"reason":"a_reason_added_later","ip":"192.0.2.50","profile":"adults"}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.reason, MacDropReason::Unknown);
+    assert_eq!(parsed.profile, "adults");
 }
 
 #[test]
@@ -1206,11 +1259,14 @@ fn mapped_device_old_daemon_missing_hourly_blocked_is_unavailable() {
         hourly_queries: Vec::new(),
         hourly_blocked: None,
         unfiltered: false,
+        mac_drop: None,
     };
     let mut wire = serde_json::to_value(dto).unwrap();
     wire.as_object_mut().unwrap().remove("hourly_blocked");
+    wire.as_object_mut().unwrap().remove("mac_drop");
     let parsed: MappedDeviceDto = serde_json::from_value(wire).unwrap();
     assert_eq!(parsed.hourly_blocked, None);
+    assert_eq!(parsed.mac_drop, None);
 
     let unmapped: UnmappedDeviceDto = serde_json::from_value(serde_json::json!({
         "ip": "192.168.1.43",
@@ -1260,6 +1316,7 @@ fn device_view_carries_operator_private_fields() {
         hourly_queries: Vec::new(),
         hourly_blocked: None,
         unfiltered: false,
+        mac_drop: None,
     };
     let json = serde_json::to_string(&dto).unwrap();
     for field in ["notes", "owner", "department", "mac", "mac_aliases"] {
@@ -1303,6 +1360,7 @@ fn mapped_device_dto_wire_shape_is_flat() {
         hourly_queries: Vec::new(),
         hourly_blocked: None,
         unfiltered: false,
+        mac_drop: None,
     };
     let json = serde_json::to_string(&dto).unwrap();
 
@@ -1401,6 +1459,7 @@ fn device_view_dto_roundtrip_after_sn3_flag_removal() {
             hourly_queries: Vec::new(),
             hourly_blocked: None,
             unfiltered: false,
+            mac_drop: None,
         }],
         unmapped: vec![UnmappedDeviceDto {
             ip: "10.0.0.99".into(),
@@ -1437,6 +1496,8 @@ fn tracking_stats_roundtrip_includes_top_blocked_lists() {
         blocked_total: 12,
         blocked_pct: 12.0,
         cache_hit_rate: 50.0,
+        queries_failed: 0,
+        refused_security_total: 0,
         cache_negative_hits: 2,
         uptime_secs: 600,
         top_blocked: Vec::new(),
@@ -1512,12 +1573,25 @@ fn tracking_stats_legacy_decodes_with_empty_top_blocked_lists() {
     let parsed: IpcResponse = serde_json::from_str(legacy).unwrap();
     match parsed {
         IpcResponse::TrackingStats {
-            top_blocked_lists, ..
+            top_blocked_lists,
+            queries_failed,
+            refused_security_total,
+            ..
         } => {
             assert!(top_blocked_lists.is_empty());
+            assert_eq!(queries_failed, 0);
+            assert_eq!(refused_security_total, 0);
         }
         other => panic!("expected TrackingStats, got {other:?}"),
     }
+}
+
+#[test]
+fn a_time_bucket_from_an_older_daemon_has_no_failed_lookups_or_refusals() {
+    let legacy = r#"{"timestamp":1,"queries":2,"blocked":0,"cache_hits":0}"#;
+    let parsed: TimeBucketDto = serde_json::from_str(legacy).unwrap();
+    assert_eq!(parsed.failed, 0);
+    assert_eq!(parsed.refused, 0);
 }
 
 // ── custom-list mount delta: wire shape and version skew ──────────
@@ -1626,6 +1700,7 @@ fn response_status_upstream_servers_roundtrip() {
         list_count: 3,
         uptime_secs: 3600,
         query_log_drops: None,
+        dns_load: None,
         version: "0.16.0".into(),
         cache_cap: 10_000,
         lists_active: 3,
@@ -1656,6 +1731,8 @@ fn response_status_upstream_servers_roundtrip() {
                 kind: "doh".into(),
             },
         ],
+        agent_access: None,
+        health: None,
     };
     let json = serde_json::to_string(&resp).unwrap();
     assert!(json.contains("\"address\":\"192.0.2.1:53\""));
@@ -1678,6 +1755,68 @@ fn response_status_legacy_without_upstream_servers_deserializes() {
         } => assert!(upstream_servers.is_empty()),
         other => panic!("expected Status, got {other:?}"),
     }
+}
+
+/// The agent block crosses both ways. A new client reads an older daemon's
+/// Status, which has no block, as `None`; a client that predates the block
+/// reads a new daemon's Status and skips it. `None` puts no key on the wire,
+/// so an older client then gets the payload it always got.
+#[test]
+fn response_status_agent_access_crosses_old_and_new_peers() {
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OldClientResponse {
+        Status { pid: u32, listen: String },
+    }
+    let old_daemon = r#"{"type":"status","pid":1,"listen":"127.0.0.1:53","upstream_mode":"plain","upstream_count":1,"domain_count":0,"cache_entries":0,"list_count":0,"uptime_secs":0}"#;
+    let mut status: IpcResponse = serde_json::from_str(old_daemon).unwrap();
+    let IpcResponse::Status { agent_access, .. } = &mut status else {
+        panic!("expected Status");
+    };
+    assert_eq!(*agent_access, None);
+    assert!(!serde_json::to_value(&status)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .contains_key("agent_access"));
+
+    let block = AgentAccessStatus {
+        enabled: true,
+        listen: "192.0.2.5:8053".into(),
+        url: "https://192.0.2.5:8053/mcp".into(),
+        tls: "generated".into(),
+        fingerprint: Some("ab".repeat(32)),
+        cert_not_after_unix: Some(1_900_000_000),
+        cert_error: None,
+        serving: Some(true),
+        read_only: false,
+        allow_from: vec!["192.0.2.0/24".into()],
+        credentials: vec![AgentCredentialStatus {
+            name: "laptop".into(),
+            id: "a1b2c3d4e5f6".into(),
+            level: "read-only".into(),
+            logs: false,
+            expires: Some("2027-01-31".into()),
+            expired: false,
+            expires_in_days: None,
+            last_used: Some("2026-11-02T12:00:00Z".into()),
+            peer: Some("192.0.2.7".into()),
+            client_name: Some("claude-code".into()),
+            client_version: Some("2.1.246".into()),
+        }],
+        disabled: vec!["ci".into()],
+        usage_as_of: None,
+    };
+    if let IpcResponse::Status { agent_access, .. } = &mut status {
+        *agent_access = Some(block);
+    }
+    let new_daemon = serde_json::to_string(&status).unwrap();
+    let OldClientResponse::Status { pid, listen } = serde_json::from_str(&new_daemon).unwrap();
+    assert_eq!((pid, listen.as_str()), (1, "127.0.0.1:53"));
+    assert_eq!(
+        serde_json::from_str::<IpcResponse>(&new_daemon).unwrap(),
+        status
+    );
 }
 
 #[test]
@@ -1740,6 +1879,32 @@ fn status_tracking_availability_distinguishes_legacy_disabled_and_enabled() {
             serde_json::from_value(serde_json::to_value(&response).unwrap()).unwrap();
         assert_eq!(response, roundtrip);
     }
+}
+
+#[test]
+fn status_health_is_none_from_an_older_daemon_and_roundtrips() {
+    let legacy = serde_json::json!({"type":"status", "pid":1, "listen":"127.0.0.1:53",
+        "upstream_mode":"plain", "upstream_count":1, "domain_count":0,
+        "cache_entries":0, "list_count":0, "uptime_secs":0});
+    let response: IpcResponse = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(matches!(response, IpcResponse::Status { health: None, .. }));
+
+    let mut wire = legacy;
+    wire["health"] = serde_json::json!({"level": "degraded", "reasons": [
+        {"code": "code_from_a_newer_daemon", "sentence": "A sentence."}]});
+    let response: IpcResponse = serde_json::from_value(wire).unwrap();
+    let IpcResponse::Status {
+        health: Some(health),
+        ..
+    } = &response
+    else {
+        panic!("expected Status with health")
+    };
+    assert_eq!(health.level, crate::health::HealthLevel::Degraded);
+    assert_eq!(health.reasons[0].code, "code_from_a_newer_daemon");
+    let roundtrip: IpcResponse =
+        serde_json::from_value(serde_json::to_value(&response).unwrap()).unwrap();
+    assert_eq!(response, roundtrip);
 }
 
 #[test]
@@ -1874,4 +2039,118 @@ fn legacy_admin_rules_patch_preserves_empty_field_presence_for_rejection() {
     assert!(patch.admin_rules.is_some());
     let admin = patch.admin_rules.unwrap();
     assert!(admin.add.is_empty() && admin.remove.is_empty());
+}
+
+/// A request without a client keeps the old wire form, and a client address
+/// travels as a string.
+#[test]
+fn query_client_ip_is_left_out_when_absent() {
+    let cmd = IpcCommand::Query {
+        domain: "google.com".into(),
+        client_ip: None,
+    };
+    let json = serde_json::to_string(&cmd).unwrap();
+    assert_eq!(json, r#"{"type":"query","domain":"google.com"}"#);
+
+    let cmd = IpcCommand::Query {
+        domain: "google.com".into(),
+        client_ip: Some("192.0.2.10".into()),
+    };
+    let json = serde_json::to_string(&cmd).unwrap();
+    assert!(json.contains(r#""client_ip":"192.0.2.10""#), "{json}");
+    let parsed: IpcCommand = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, cmd);
+}
+
+/// A request from a client that predates `client_ip` still parses, as a
+/// query for the default profile.
+#[test]
+fn an_old_query_request_without_client_ip_parses() {
+    let parsed: IpcCommand =
+        serde_json::from_str(r#"{"type":"query","domain":"google.com"}"#).unwrap();
+    assert_eq!(
+        parsed,
+        IpcCommand::Query {
+            domain: "google.com".into(),
+            client_ip: None,
+        }
+    );
+}
+
+fn query_result_with_resolution() -> IpcResponse {
+    IpcResponse::QueryResult {
+        domain: "ads.example.com".into(),
+        blocked: true,
+        blocked_by: Some("list:ads".into()),
+        resolution: Some(crate::filter::verdict::ClientResolution {
+            client_ip: "192.0.2.10".into(),
+            profile: Some("strict".into()),
+            level: Some("device-direct".into()),
+            device: Some("laptop".into()),
+            ..Default::default()
+        }),
+    }
+}
+
+/// The reply leaves `resolution` out when no client was named, and keeps
+/// the empty fields inside it as `null`, so a reader sees every key.
+#[test]
+fn query_result_resolution_wire_form() {
+    let resp = IpcResponse::QueryResult {
+        domain: "ads.example.com".into(),
+        blocked: true,
+        blocked_by: None,
+        resolution: None,
+    };
+    let json = serde_json::to_string(&resp).unwrap();
+    assert!(!json.contains("resolution"), "{json}");
+
+    let resp = query_result_with_resolution();
+    let json = serde_json::to_string(&resp).unwrap();
+    assert!(json.contains(r#""group":null"#), "{json}");
+    assert!(json.contains(r#""refused":null"#), "{json}");
+    let parsed: IpcResponse = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, resp);
+}
+
+/// A CLI or TUI built before `resolution` reads a new daemon's reply.
+#[test]
+fn an_old_reply_parser_reads_the_new_reply() {
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OldResponse {
+        QueryResult {
+            domain: String,
+            blocked: bool,
+            #[serde(default)]
+            blocked_by: Option<String>,
+        },
+    }
+    let json = serde_json::to_string(&query_result_with_resolution()).unwrap();
+    let OldResponse::QueryResult {
+        domain,
+        blocked,
+        blocked_by,
+    } = serde_json::from_str(&json).unwrap();
+    assert_eq!(domain, "ads.example.com");
+    assert!(blocked);
+    assert_eq!(blocked_by.as_deref(), Some("list:ads"));
+}
+
+/// A new client reads an old daemon's reply as one without a resolution.
+#[test]
+fn a_new_client_reads_an_old_reply() {
+    let parsed: IpcResponse = serde_json::from_str(
+        r#"{"type":"query_result","domain":"ads.example.com","blocked":true,"blocked_by":"list:ads"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed,
+        IpcResponse::QueryResult {
+            domain: "ads.example.com".into(),
+            blocked: true,
+            blocked_by: Some("list:ads".into()),
+            resolution: None,
+        }
+    );
 }

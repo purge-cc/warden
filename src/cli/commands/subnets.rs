@@ -30,6 +30,7 @@ use crate::config::cidr::Cidr;
 use crate::config::loader::{load_config_for_schema_under_guard, load_current_config};
 use crate::config::schema::{Id, Subnet, TARGET_SCHEMA_VERSION_V5};
 use crate::config::write_lock::{acquire_for_write, ConfigWriteLock};
+use crate::policy_write::SubnetOp;
 
 // ── Reports & outcomes ─────────────────────────────────────────────────
 //
@@ -193,7 +194,8 @@ pub(crate) fn add_inner_locked(
     if cidrs.is_empty() {
         bail!("at least one --cidr is required");
     }
-    let stored_cidrs = canonicalise_cidrs(cidrs)?;
+    // Refuses a bad cidr before the config loads; the stage canonicalises.
+    canonicalise_cidrs(cidrs)?;
 
     let now = time::OffsetDateTime::now_utc();
     let loaded =
@@ -208,37 +210,20 @@ pub(crate) fn add_inner_locked(
         );
     }
 
-    let mut tbl = toml::map::Map::new();
-    tbl.insert("id".into(), Value::String(id.to_string()));
-    tbl.insert(
-        "display_name".into(),
-        Value::String(display_name.unwrap_or(id).to_string()),
-    );
-    tbl.insert(
-        "cidrs".into(),
-        Value::Array(
-            stored_cidrs
-                .iter()
-                .map(|c| Value::String(c.clone()))
-                .collect(),
-        ),
-    );
-    tbl.insert("profile".into(), Value::String(profile.to_string()));
-    if let Some(p) = priority {
-        tbl.insert("priority".into(), Value::Integer(p as i64));
-    }
+    let op = SubnetOp::Add {
+        id: id.to_string(),
+        display_name: display_name.map(str::to_string),
+        cidrs: cidrs.to_vec(),
+        profile: profile.to_string(),
+        priority,
+    };
 
     let target_path = resolve_target_file_locked(guard, config_path, EntityClass::Subnets, into)?;
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
     // A create, and the returned flag is what says so — see the exhaustive
     // destructuring test in this module for the other half of the guard.
     anyhow::ensure!(
-        upsert_id_keyed(
-            &mut doc,
-            EntityClass::Subnets.toml_key(),
-            id,
-            Value::Table(tbl),
-        )?,
+        op.stage(&mut doc)?,
         "subnet \"{id}\" appeared in {} between the duplicate check and the write; \
          nothing was changed",
         target_path.display()
@@ -297,17 +282,19 @@ pub(crate) fn set_fields_inner_locked(
     let target_path =
         resolve_existing_target_file_locked(guard, config_path, EntityClass::Subnets, id, into)?;
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
-    let entry = find_id_entry_mut(&mut doc, EntityClass::Subnets.toml_key(), id)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "subnet \"{id}\" not found in {}. Use `--into <file>` to target a different include.",
-                target_path.display()
-            )
-        })?;
     // In-memory only: a bad field value bails here, before any write, so
     // earlier fields in the same call never reach disk.
     for (field, value) in fields {
-        apply_subnet_field(entry, field, value)?;
+        let op = SubnetOp::Set {
+            id: id.to_string(),
+            field: (*field).to_string(),
+            value: (*value).to_string(),
+        };
+        anyhow::ensure!(
+            op.stage(&mut doc)?,
+            "subnet \"{id}\" not found in {}. Use `--into <file>` to target a different include.",
+            target_path.display()
+        );
     }
     write_value_validated_locked(guard, config_path, &target_path, &doc)?;
     let id_for_audit = id.to_string();
@@ -387,7 +374,7 @@ pub(crate) fn remove_inner_locked(
     let target_path =
         resolve_existing_target_file_locked(guard, config_path, EntityClass::Subnets, id, into)?;
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
-    let removed = remove_id_keyed(&mut doc, EntityClass::Subnets.toml_key(), id)?;
+    let removed = SubnetOp::Remove { id: id.to_string() }.stage(&mut doc)?;
     if !removed {
         return Ok(RemoveOutcome::NotFound { target_path });
     }
@@ -486,6 +473,54 @@ pub async fn run_remove(
 }
 
 // ── Internal helpers ───────────────────────────────────────────────────
+
+impl SubnetOp {
+    /// Applies the operation to `doc`, the member that holds the subnet or
+    /// receives a new one. `false` means `doc` already holds the subnet of
+    /// an add, or lacks the subnet of a set or remove; the caller refuses an
+    /// add or a set then and writes nothing.
+    pub(crate) fn stage(&self, doc: &mut Value) -> anyhow::Result<bool> {
+        let key = EntityClass::Subnets.toml_key();
+        match self {
+            Self::Add {
+                id,
+                display_name,
+                cidrs,
+                profile,
+                priority,
+            } => {
+                let mut tbl = toml::map::Map::new();
+                tbl.insert("id".into(), Value::String(id.clone()));
+                tbl.insert(
+                    "display_name".into(),
+                    Value::String(display_name.as_deref().unwrap_or(id).to_string()),
+                );
+                tbl.insert(
+                    "cidrs".into(),
+                    Value::Array(
+                        canonicalise_cidrs(cidrs)?
+                            .into_iter()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
+                tbl.insert("profile".into(), Value::String(profile.clone()));
+                if let Some(p) = priority {
+                    tbl.insert("priority".into(), Value::Integer(i64::from(*p)));
+                }
+                upsert_id_keyed(doc, key, id, Value::Table(tbl))
+            }
+            Self::Set { id, field, value } => {
+                let Some(entry) = find_id_entry_mut(doc, key, id)? else {
+                    return Ok(false);
+                };
+                apply_subnet_field(entry, field, value)?;
+                Ok(true)
+            }
+            Self::Remove { id } => remove_id_keyed(doc, key, id),
+        }
+    }
+}
 
 fn apply_subnet_field(entry: &mut Value, field: &str, value: &str) -> anyhow::Result<()> {
     let tbl = entry

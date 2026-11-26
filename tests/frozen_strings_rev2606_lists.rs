@@ -1,4 +1,4 @@
-//! rev-2606 §06 (lists refresh integrity) — frozen-strings test.
+//! an internal review §06 (lists refresh integrity) — frozen-strings test.
 //!
 //! Pins byte-for-byte the operator-facing strings coined by the
 //! retention-guard fix (`manager-01`) and the supply-chain delta canary

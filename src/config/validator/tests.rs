@@ -1,9 +1,9 @@
 // ── S44 T1: Local DNS Scoping v2 ────────────────────────────
 //
 // Tests below pin every frozen-string path declared in
-// `_docs/features/local_dns_scoping.md` §2 plus PSL hits/misses,
+// the design notes §2 plus PSL hits/misses,
 // reserved-IP corners, generalised CNAME cycle, A+CNAME conflict,
-// and Sprint 18 backward compat.
+// and an earlier release backward compat.
 
 use super::super::settings::{LocalDnsRecord, LocalDnsRecordType};
 use super::{
@@ -15,7 +15,7 @@ use super::{
     LOCAL_RECORDS_TTL_OUT_OF_RANGE,
 };
 
-/// cfg-validator-09 (rev-2606): fe80::/10 link-local targets are
+/// cfg-validator-09 (an internal review): fe80::/10 link-local targets are
 /// operator-internal, not "public" — parity with the v4 side's
 /// 169.254/16 handling.
 #[test]
@@ -542,7 +542,7 @@ fn s44_t1_per_scope_independence() {
     assert!(e2.is_empty(), "profile scope clean, got: {e2:?}");
 }
 
-// ── Sprint 18 backward compat ───────────────────────────────
+// ── an earlier release backward compat ───────────────────────────────
 
 #[test]
 fn s44_t1_serde_default_match_subdomains_is_false() {
@@ -931,7 +931,7 @@ fn s412_reserved_tld_helper_paths() {
     assert!(is_reserved_tld("ci.test"));
     assert!(!is_reserved_tld("example.com"));
     assert!(!is_reserved_tld("example-int"));
-    // rev-2606 cfg-validator-06 — RFC 8375 home-network domain is
+    // an internal review cfg-validator-06 — RFC 8375 home-network domain is
     // usable; the rest of arpa stays reserved.
     assert!(!is_reserved_tld("home.arpa"));
     assert!(!is_reserved_tld("nas.home.arpa"));

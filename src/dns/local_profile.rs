@@ -128,10 +128,11 @@ impl ProfileLocalRecords {
         }
 
         // Depth-desc sort (longest suffix / most labels first). On a tie we
-        // keep insertion order — the validator forbids same-`(domain, type,
-        // match_subdomains)` duplicates so ties only happen between
-        // different types of the same domain (e.g. an A and a CNAME), which
-        // share the same probe key and are returned together.
+        // keep insertion order — the validator forbids two records of one
+        // type for one canonical domain, whatever their `match_subdomains`,
+        // so ties only happen between different types of the same domain
+        // (e.g. an A and an AAAA), which share the same probe key and are
+        // returned together.
         let mut suffix_index: Vec<(CompactString, Vec<Record>)> =
             subdomain_groups.into_iter().collect();
         suffix_index.sort_by_key(|b| std::cmp::Reverse(label_count(b.0.as_str())));

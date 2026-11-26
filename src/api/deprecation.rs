@@ -9,13 +9,13 @@
 //!
 //! This module is the single source of the three-header triple so each
 //! handler (or middleware) that deprecates a path attaches the same shape.
-//! Sprint 42 Phase 3 (T3) introduced the helper as scaffolding — no live
+//! an earlier release (T3) introduced the helper as scaffolding — no live
 //! endpoint uses it yet, because the `upstream`/`resolver` rename had no
-//! legacy route to deprecate. Sprint 42 Phase 5 (T5) is the first consumer:
+//! legacy route to deprecate. an earlier release (T5) is the first consumer:
 //! it attaches the triple to `/api/clients` when introducing
 //! `/api/devices`.
 //!
-//! [design]: ../../_docs/rules/terminology_normalization.md
+//! [design]: ../../the design notes
 
 use axum::http::header::{HeaderMap, HeaderName, HeaderValue};
 use time::format_description::well_known::Rfc2822;

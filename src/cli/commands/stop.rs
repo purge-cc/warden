@@ -2,7 +2,7 @@
 //!
 //! # Behavior (post-2026-04-09 smoke-test fix #3)
 //!
-//! Before Sprint 19's post-smoke cleanup, this command sent SIGTERM
+//! Before an earlier release's post-smoke cleanup, this command sent SIGTERM
 //! directly to the PID. That bypassed the P0-3 IPC auth gate entirely
 //! — any local user with kill permission on the PID could shut the
 //! daemon down without a token.

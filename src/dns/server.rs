@@ -1,4 +1,4 @@
-//! DNS server — UDP + TCP listener wrapping hickory-server's `Server`.
+//! DNS server — Warden's UDP loop and hickory-server's `Server` for TCP.
 //!
 //! Binds UDP and TCP sockets on the same address and delegates incoming queries
 //! to the [`ForwardHandler`]. Shutdown is triggered externally via a oneshot
@@ -7,23 +7,45 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::sync::Arc;
 use std::time::Duration;
 
-use hickory_server::server::Server;
+use hickory_net::runtime::Time;
+use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo, Server};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::oneshot;
 
 use super::handler::ForwardHandler;
+use super::udp::{self, QueryLoad};
 
 /// Receive buffer requested for the UDP listener. A burst of several hundred
 /// simultaneous queries overflows the kernel default (212,992 bytes) and the
-/// kernel drops the rest; Linux doubles the request, so this gives 4 MiB.
-const UDP_RECV_BUFFER_BYTES: libc::c_int = 2 * 1024 * 1024;
+/// kernel drops the rest; Linux doubles the request, so this gives 2 MiB.
+const UDP_RECV_BUFFER_BYTES: libc::c_int = 1024 * 1024;
 
-/// UDP + TCP DNS server wrapping hickory-server's `Server`.
+/// UDP + TCP DNS server. hickory-server's `Server` takes its handler by
+/// value and serves TCP; the UDP loop reads the same handler through an `Arc`.
 pub struct DnsServer {
-    server_future: Server<ForwardHandler>,
+    tcp: Server<SharedHandler>,
+    udp_socket: UdpSocket,
+    handler: Arc<ForwardHandler>,
+    load: Arc<QueryLoad>,
+}
+
+struct SharedHandler(Arc<ForwardHandler>);
+
+#[async_trait::async_trait]
+impl RequestHandler for SharedHandler {
+    async fn handle_request<R: ResponseHandler, T: Time>(
+        &self,
+        request: &Request,
+        response_handle: R,
+    ) -> ResponseInfo {
+        self.0
+            .handle_request::<R, T>(request, response_handle)
+            .await
+    }
 }
 
 impl DnsServer {
@@ -35,6 +57,7 @@ impl DnsServer {
         handler: ForwardHandler,
         listen: SocketAddr,
         tcp_timeout: Duration,
+        load: Arc<QueryLoad>,
     ) -> anyhow::Result<Self> {
         let udp_socket = UdpSocket::bind(listen).await?;
         let tcp_listener = TcpListener::bind(listen).await?;
@@ -45,25 +68,47 @@ impl DnsServer {
             }
             Err(e) => tracing::warn!("cannot raise the DNS UDP receive buffer: {e}"),
         }
+        load.watch_socket(udp_socket.as_fd());
 
-        let mut server_future = Server::new(handler);
-        server_future.register_socket(udp_socket);
+        let handler = Arc::new(handler.with_query_load(Arc::clone(&load)));
+        let mut tcp = Server::new(SharedHandler(Arc::clone(&handler)));
         // 0.26 added a required per-connection outgoing-response queue depth
         // (max messages buffered for sending before backpressure). 32 matches
         // hickory's own reference value; bounds per-connection memory (DoS
         // guard) and is irrelevant to normal single-response TCP queries.
-        server_future.register_listener(tcp_listener, tcp_timeout, 32);
+        tcp.register_listener(tcp_listener, tcp_timeout, 32);
 
-        Ok(Self { server_future })
+        Ok(Self {
+            tcp,
+            udp_socket,
+            handler,
+            load,
+        })
     }
 
-    /// Run the server until the shutdown receiver fires.
+    /// Run the server until the shutdown receiver fires, or until UDP or TCP
+    /// fails, which stops the other too and returns the error.
     ///
     /// The caller sends `()` on the oneshot to trigger graceful shutdown.
     /// This decouples signal handling from the server, letting `start.rs`
     /// own the full signal loop (SIGINT, SIGTERM, SIGHUP, SIGUSR1).
-    pub async fn run(mut self, shutdown_rx: oneshot::Receiver<()>) -> anyhow::Result<()> {
-        let token = self.server_future.shutdown_token().clone();
+    pub async fn run(self, shutdown_rx: oneshot::Receiver<()>) -> anyhow::Result<()> {
+        let Self {
+            mut tcp,
+            udp_socket,
+            handler,
+            load,
+        } = self;
+        let token = tcp.shutdown_token().clone();
+        let stop_tcp = token.clone().drop_guard();
+        let stopped = token.clone().cancelled_owned();
+        let udp = tokio::spawn(async move {
+            // UDP ends at shutdown or on an error. TCP must not outlive it.
+            let _stop_tcp = stop_tcp;
+            let served = udp::serve(udp_socket, handler, Arc::clone(&load), stopped).await;
+            load.release_socket();
+            served
+        });
 
         tokio::spawn(async move {
             let _ = shutdown_rx.await;
@@ -71,7 +116,11 @@ impl DnsServer {
             token.cancel();
         });
 
-        self.server_future.block_until_done().await?;
+        let tcp_result = tcp.block_until_done().await;
+        // TCP ends alone when its listener fails. UDP must not outlive it.
+        tcp.shutdown_token().cancel();
+        udp.await??;
+        tcp_result?;
         Ok(())
     }
 }
@@ -174,20 +223,20 @@ mod tests {
     #[test]
     fn recv_buffer_note_names_the_sysctl_when_capped() {
         assert_eq!(
-            recv_buffer_note(2_097_152, 425_984),
-            "DNS UDP receive buffer: 425984 bytes (requested 2097152); \
+            recv_buffer_note(1_048_576, 425_984),
+            "DNS UDP receive buffer: 425984 bytes (requested 1048576); \
              net.core.rmem_max caps it, raise it with: \
-             sysctl -w net.core.rmem_max=2097152 (persist it in /etc/sysctl.d/)"
+             sysctl -w net.core.rmem_max=1048576 (persist it in /etc/sysctl.d/)"
         );
         // One byte below the doubled request is still capped.
-        assert!(recv_buffer_note(2_097_152, 4_194_303).contains("sysctl -w net.core.rmem_max="));
+        assert!(recv_buffer_note(1_048_576, 2_097_151).contains("sysctl -w net.core.rmem_max="));
     }
 
     #[test]
     fn recv_buffer_note_is_plain_when_granted() {
         assert_eq!(
-            recv_buffer_note(2_097_152, 4_194_304),
-            "DNS UDP receive buffer: 4194304 bytes (requested 2097152)"
+            recv_buffer_note(1_048_576, 2_097_152),
+            "DNS UDP receive buffer: 2097152 bytes (requested 1048576)"
         );
     }
 
@@ -204,11 +253,11 @@ mod tests {
     #[test]
     fn request_grows_only_past_the_capped_grant() {
         // Linux doubles the request.
-        assert!(request_grows(4_194_303, 2_097_152, None));
-        assert!(!request_grows(4_194_304, 2_097_152, None));
+        assert!(request_grows(2_097_151, 1_048_576, None));
+        assert!(!request_grows(2_097_152, 1_048_576, None));
         // rmem_max 212,992 caps the grant at 425,984, below a 3 MiB
         // rmem_default: the request would shrink the buffer.
-        assert!(request_grows(212_992, 2_097_152, Some(212_992)));
-        assert!(!request_grows(3_145_728, 2_097_152, Some(212_992)));
+        assert!(request_grows(212_992, 1_048_576, Some(212_992)));
+        assert!(!request_grows(3_145_728, 1_048_576, Some(212_992)));
     }
 }

@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -43,11 +43,26 @@ use super::write_lock::{
 pub(crate) const STORE_DIR_NAME: &str = POLICY_TRANSACTION_STORE_DIR;
 pub(crate) const FORMAT_VERSION: u64 = 2;
 pub(crate) const MAX_RECEIPTS: usize = 4096;
+/// Live agent receipts per master namespace, apart from the operator's
+/// [`MAX_RECEIPTS`].
+const AGENT_MAX_RECEIPTS: usize = 2048;
+/// Entries one listing of a receipt or undo namespace reads: per receipt of
+/// either share, its record and write stage, or its undo directory and
+/// retired form.
+const STORE_LISTING_CAP: usize = (MAX_RECEIPTS + AGENT_MAX_RECEIPTS) * 2;
 pub(crate) const MIN_RETENTION_SECONDS: u64 = 24 * 60 * 60;
+/// Life of an agent receipt; an operator receipt keeps
+/// [`MIN_RETENTION_SECONDS`].
+const AGENT_RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// Extra life of a terminal receipt whose activation alone is still Pending.
+const ACTIVATION_GRACE_SECONDS: u64 = 24 * 60 * 60;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_POLICY_BYTES: u64 = 256 * 1024 * 1024;
 /// Retained undo data per master namespace; operator writes refuse above it.
 pub(crate) const MAX_UNDO_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Retained agent undo data per master namespace, apart from the operator's
+/// [`MAX_UNDO_BYTES`]; agent writes evict older agent data to stay below it.
+const AGENT_MAX_UNDO_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BLOB_BYTES: u64 = MAX_POLICY_BYTES;
 const MAX_MEMBERS: usize = 4096;
 pub(crate) const SETUP_MARKER: &str = "format2.setup";
@@ -55,6 +70,30 @@ const JOURNAL_NEXT: &str = "journal.next";
 const SETUP_STAGE: &str = ".warden-write-policy-setup";
 const WRITE_STAGE_PAYLOAD: &str = "payload";
 pub(crate) const RECEIPT_DIR: &str = POLICY_RECEIPT_STORE_DIR;
+
+/// A refusal raised before the transaction intent exists: nothing was
+/// written, so there is nothing to recover. Each text keeps the message
+/// callers and logs already match.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PreIntentRefusal {
+    #[error("IdempotencyStoreFull: {0}")]
+    ReceiptCapacity(String),
+    #[error("UndoStoreFull: {0}")]
+    UndoCapacity(String),
+    #[error(
+        "insufficient transaction space (ENOSPC) on the {filesystem} filesystem at {}: {shortfall}",
+        .path.display()
+    )]
+    Space {
+        filesystem: SpaceTarget,
+        path: PathBuf,
+        shortfall: Shortfall,
+    },
+    #[error("RevisionConflict: {0}")]
+    Revision(String),
+    #[error("AgentShareFull: {0}")]
+    AgentShareFull(String),
+}
 
 /// Node-local receipt storage below the caller's pinned effective data directory.
 /// Offline and daemon callers must supply the same directory and canonical master.
@@ -65,6 +104,8 @@ pub(crate) struct ReceiptStore {
     namespace: String,
     directory: File,
     owner: Metadata,
+    /// Where `directory` was linked when opened; for messages only.
+    path: PathBuf,
 }
 
 impl ReceiptStore {
@@ -75,12 +116,14 @@ impl ReceiptStore {
         let base = private_dir(data_directory, RECEIPT_DIR, &owner, true)?;
         let namespace = master_namespace(guard.canonical_master());
         let directory = private_dir(&base, &namespace, &owner, true)?;
+        let path = receipt_display_path(&directory, &namespace);
         let store = Self {
             parent: data_directory.try_clone()?,
             base,
             namespace,
             directory,
             owner,
+            path,
         };
         store.check()?;
         Ok(store)
@@ -103,12 +146,14 @@ impl ReceiptStore {
             return Ok(None);
         }
         let directory = private_dir(&base, &namespace, &owner, false)?;
+        let path = receipt_display_path(&directory, &namespace);
         let store = Self {
             parent: data_directory.try_clone()?,
             base,
             namespace,
             directory,
             owner,
+            path,
         };
         store.check()?;
         Ok(Some(store))
@@ -122,6 +167,7 @@ impl ReceiptStore {
             namespace: self.namespace.clone(),
             directory: self.directory.try_clone()?,
             owner: self.owner.clone(),
+            path: self.path.clone(),
         })
     }
 
@@ -160,6 +206,16 @@ impl ReceiptStore {
 
     fn read(&self, key: &str, tree: TreeIo<'_>) -> anyhow::Result<Option<StoredReceipt>> {
         self.check_for_tree(tree)?;
+        self.read_unchecked(key, tree).with_context(|| {
+            format!(
+                "policy receipt {}",
+                self.path.join(format!("{key}.json")).display()
+            )
+        })
+    }
+
+    /// [`Self::read`] without the store check, for a scan that made it once.
+    fn read_unchecked(&self, key: &str, tree: TreeIo<'_>) -> anyhow::Result<Option<StoredReceipt>> {
         let Some(bytes) = read_optional_private(
             &self.directory,
             &format!("{key}.json"),
@@ -198,6 +254,7 @@ impl ReceiptStore {
     }
 
     fn write(&self, journal: &Journal, tree: TreeIo<'_>) -> anyhow::Result<()> {
+        fault(FaultPoint::ReceiptWrite)?;
         self.check_for_tree(tree)?;
         ensure!(
             journal.receipt_store == Inode::of(&self.directory.metadata()?),
@@ -208,11 +265,15 @@ impl ReceiptStore {
         let retained = self
             .read(&key, tree)?
             .map_or(0, |record| record.retain_until);
+        let retention = match actor_class(&journal.receipt.origin, &journal.receipt.actor) {
+            ActorClass::Operator => MIN_RETENTION_SECONDS,
+            ActorClass::Agent => AGENT_RETENTION_SECONDS,
+        };
         let record = StoredReceipt {
             format_version: 1,
             tree: journal.root.clone(),
             fingerprint: journal.request_fingerprint.clone(),
-            retain_until: retained.max(now.saturating_add(MIN_RETENTION_SECONDS)),
+            retain_until: retained.max(now.saturating_add(retention)),
             receipt: journal.receipt.clone(),
         };
         self.write_record(&key, &record)
@@ -226,10 +287,7 @@ impl ReceiptStore {
             "receipt size budget exceeded"
         );
         let stage = format!("{key}.next");
-        if inspect_at(&self.directory, OsStr::new(&stage))?.is_some() {
-            checked_private_file(&self.directory, &stage, &self.owner, MAX_MANIFEST_BYTES)?;
-            unlink_at(&self.directory, OsStr::new(&stage))?;
-        }
+        self.discard_stage(key)?;
         write_new(&self.directory, &stage, &bytes, &self.owner)?;
         rename_at(
             &self.directory,
@@ -238,6 +296,16 @@ impl ReceiptStore {
             OsStr::new(&format!("{key}.json")),
         )?;
         self.directory.sync_all()?;
+        Ok(())
+    }
+
+    /// Remove the stage an interrupted receipt write of `key` left behind.
+    fn discard_stage(&self, key: &str) -> anyhow::Result<()> {
+        let stage = format!("{key}.next");
+        if inspect_at(&self.directory, OsStr::new(&stage))?.is_some() {
+            checked_private_file(&self.directory, &stage, &self.owner, MAX_MANIFEST_BYTES)?;
+            unlink_at(&self.directory, OsStr::new(&stage))?;
+        }
         Ok(())
     }
 
@@ -263,48 +331,378 @@ impl ReceiptStore {
         Ok(record.receipt)
     }
 
+    /// Read the receipts of this namespace lazily, in name order.
+    fn scan<'a>(&'a self, tree: TreeIo<'a>) -> anyhow::Result<ReceiptScan<'a>> {
+        self.check_for_tree(tree)?;
+        Ok(ReceiptScan {
+            store: self,
+            tree,
+            names: directory_entries(&self.directory, STORE_LISTING_CAP)?.into_iter(),
+            stages: Vec::new(),
+            skipped: Vec::new(),
+        })
+    }
+
+    /// Classify one member: a receipt, a receipt write stage (`None`), or an error.
+    fn member(
+        &self,
+        name: &str,
+        tree: TreeIo<'_>,
+    ) -> anyhow::Result<Option<(String, StoredReceipt)>> {
+        if let Some(key) = name.strip_suffix(".next") {
+            ensure!(is_hash(key), "unexpected receipt staging file");
+            checked_private_file(&self.directory, name, &self.owner, MAX_MANIFEST_BYTES)?;
+            return Ok(None);
+        }
+        let key = name
+            .strip_suffix(".json")
+            .context("unexpected receipt store member")?;
+        ensure!(is_hash(key), "invalid receipt store key");
+        let record = self
+            .read_unchecked(key, tree)?
+            .context("receipt disappeared")?;
+        Ok(Some((key.to_owned(), record)))
+    }
+
+    /// Expire settled receipts past retention and remove write stages, then
+    /// refuse an operator write when `limit` operator receipts stay live. A
+    /// receipt whose activation alone is still Pending expires
+    /// [`ACTIVATION_GRACE_SECONDS`] after retention; a pending audit never
+    /// expires by time. A skipped member counts as a live operator receipt,
+    /// so the cap still bounds the store. Returns the usage of the receipts
+    /// and undo directories that remain; an agent write checks its share in
+    /// [`Self::fit_agent_share`].
     fn admit(
         &self,
         tree: TreeIo<'_>,
         undo_store: &File,
         now: u64,
+        writer: ActorClass,
         limit: usize,
-    ) -> anyhow::Result<()> {
-        self.check_for_tree(tree)?;
+    ) -> anyhow::Result<StoreUsage> {
         let owner = tree.identity.owner_metadata(tree.root)?;
-        let mut live = 0;
-        for name in directory_names(&self.directory, MAX_RECEIPTS * 2)? {
-            if let Some(key) = name.strip_suffix(".next") {
-                ensure!(is_hash(key), "unexpected receipt staging file");
-                checked_private_file(&self.directory, &name, &self.owner, MAX_MANIFEST_BYTES)?;
-                unlink_at(&self.directory, OsStr::new(&name))?;
+        let mut scan = self.scan(tree)?;
+        let mut usage = StoreUsage {
+            now,
+            ..StoreUsage::default()
+        };
+        let mut kept = Vec::new();
+        let (mut unsettled, mut audit_pending, mut activation_pending) = (0, 0, 0);
+        let mut oldest_unsettled: Option<(u64, String)> = None;
+        for (key, record) in scan.by_ref() {
+            let receipt = &record.receipt;
+            let class = actor_class(&receipt.origin, &receipt.actor);
+            let terminal = matches!(
+                receipt.persistence,
+                Persistence::Committed | Persistence::Aborted
+            );
+            let settled = receipt_completion_settled(receipt);
+            let grace_over = !receipt.audit_pending
+                && now >= record.retain_until.saturating_add(ACTIVATION_GRACE_SECONDS);
+            if terminal && now >= record.retain_until && (settled || grace_over) {
+                match expire_undo(undo_store, &key, &owner, tree) {
+                    Ok(()) => {
+                        let name = format!("{key}.json");
+                        unlink_at(&self.directory, OsStr::new(&name))?;
+                        if !settled {
+                            tracing::warn!(
+                                path = %self.path.join(&name).display(),
+                                transaction_id = %receipt.transaction_id,
+                                actor = %receipt.actor,
+                                operation = %receipt.operation,
+                                "expired a policy receipt whose activation stayed pending 24 h past its retention"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        let path = undo_path(tree, &key);
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %format!("{error:#}"),
+                            "policy undo data could not expire; its receipt stays live"
+                        );
+                        kept.push(path);
+                        usage.add_receipt(key, receipt);
+                    }
+                }
                 continue;
             }
-            let key = name
-                .strip_suffix(".json")
-                .context("unexpected receipt store member")?;
-            ensure!(is_hash(key), "invalid receipt store key");
-            let record = self.read(key, tree)?.context("receipt disappeared")?;
-            if now >= record.retain_until
-                && matches!(
-                    record.receipt.persistence,
-                    Persistence::Committed | Persistence::Aborted
-                )
-                && receipt_completion_settled(&record.receipt)
-            {
-                expire_undo(undo_store, key, &owner, tree)?;
-                unlink_at(&self.directory, OsStr::new(&name))?;
-            } else {
-                live += 1;
+            usage.add_receipt(key.clone(), receipt);
+            if class == ActorClass::Operator && terminal && !settled {
+                unsettled += 1;
+                audit_pending += usize::from(receipt.audit_pending);
+                activation_pending +=
+                    usize::from(receipt.activation.state == ReceiptActivationState::Pending);
+                if oldest_unsettled
+                    .as_ref()
+                    .is_none_or(|(created, _)| receipt.created_unix_seconds < *created)
+                {
+                    oldest_unsettled = Some((receipt.created_unix_seconds, key));
+                }
             }
         }
+        for stage in &scan.stages {
+            unlink_at(&self.directory, OsStr::new(stage))?;
+        }
         self.directory.sync_all()?;
-        ensure!(
-            live < limit,
-            "IdempotencyStoreFull: receipt admission capacity reached"
-        );
-        Ok(())
+        usage.skipped = scan.skipped;
+        usage.operator.receipts += usage.skipped.len();
+        if writer == ActorClass::Operator && usage.operator.receipts >= limit {
+            let mut message = String::from("receipt admission capacity reached");
+            if let Some((_, key)) = oldest_unsettled {
+                message.push_str(&format!(
+                    "; {unsettled} receipts await completion ({audit_pending} audit pending, \
+                     {activation_pending} activation pending), oldest {}; they settle while \
+                     the daemon runs and can write audit.log",
+                    self.path.join(format!("{key}.json")).display()
+                ));
+            }
+            return Err(PreIntentRefusal::ReceiptCapacity(message).into());
+        }
+        usage.skipped.extend(kept);
+        scan_undo_usage(tree, undo_store, &owner, &mut usage)?;
+        Ok(usage)
     }
+
+    /// Make room in the agent share for one more receipt and `incoming` undo
+    /// bytes. First the oldest agent undo directories go, receipts kept, but
+    /// never a credential's newest restore point younger than 24 h; then the
+    /// oldest agent receipts older than 24 h. Eviction takes only settled
+    /// receipts, never `pinned` and never operator data.
+    fn fit_agent_share(
+        &self,
+        tree: TreeIo<'_>,
+        undo_store: &File,
+        usage: &mut StoreUsage,
+        incoming: u64,
+        pinned: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let cap = agent_share_cap();
+        let owner = tree.identity.owner_metadata(tree.root)?;
+        let now = usage.now;
+        let fits = |share: &ShareUsage| {
+            share
+                .undo_bytes
+                .checked_add(incoming)
+                .is_some_and(|total| total <= cap.undo_bytes)
+        };
+        let mut oldest_first: Vec<_> = usage.agent_points.keys().cloned().collect();
+        oldest_first.sort_by_key(|key| (usage.agent_points[key].created, key.clone()));
+        // Creation times have one-second resolution: every image from a
+        // credential's newest second counts as its newest.
+        let mut newest = BTreeMap::new();
+        for point in usage
+            .agent_points
+            .values()
+            .filter(|point| point.restorable && point.undo_bytes > 0)
+        {
+            let created = newest.entry(point.actor.clone()).or_insert(point.created);
+            *created = point.created.max(*created);
+        }
+        let young = |created: u64| now < created.saturating_add(MIN_RETENTION_SECONDS);
+        let protected = |point: &AgentPoint| {
+            young(point.created) && newest.get(&point.actor) == Some(&point.created)
+        };
+        let evictable =
+            |key: &String, point: &AgentPoint| point.settled && pinned != Some(key.as_str());
+        for key in &oldest_first {
+            if fits(&usage.agent) {
+                break;
+            }
+            let Some(point) = usage.agent_points.get_mut(key) else {
+                continue;
+            };
+            if point.undo_bytes == 0 || protected(point) || !evictable(key, point) {
+                continue;
+            }
+            match expire_undo(undo_store, key, &owner, tree) {
+                Ok(()) => {
+                    usage.agent.undo_bytes -= point.undo_bytes;
+                    point.undo_bytes = 0;
+                }
+                Err(error) => tracing::warn!(
+                    path = %undo_path(tree, key).display(),
+                    error = %format!("{error:#}"),
+                    "agent undo data could not be evicted"
+                ),
+            }
+        }
+        for key in &oldest_first {
+            if usage.agent.receipts < cap.receipts {
+                break;
+            }
+            let Some(point) = usage.agent_points.get(key) else {
+                continue;
+            };
+            if young(point.created) || !evictable(key, point) {
+                continue;
+            }
+            let bytes = point.undo_bytes;
+            if let Err(error) = expire_undo(undo_store, key, &owner, tree) {
+                tracing::warn!(
+                    path = %undo_path(tree, key).display(),
+                    error = %format!("{error:#}"),
+                    "agent undo data could not be evicted; its receipt stays live"
+                );
+                continue;
+            }
+            unlink_at(&self.directory, OsStr::new(&format!("{key}.json")))?;
+            usage.agent.receipts -= 1;
+            usage.agent.undo_bytes -= bytes;
+            usage.agent_points.remove(key);
+        }
+        self.directory.sync_all()?;
+        if usage.agent.receipts < cap.receipts && fits(&usage.agent) {
+            return Ok(());
+        }
+        let frees = usage
+            .agent_points
+            .iter()
+            .filter(|(key, point)| evictable(key, point) && young(point.created))
+            .map(|(_, point)| point.created.saturating_add(MIN_RETENTION_SECONDS) - now)
+            .min()
+            .map_or_else(
+                || "it frees as pending agent receipts settle".to_owned(),
+                |seconds| format!("the next agent point becomes evictable in {seconds} s"),
+            );
+        Err(PreIntentRefusal::AgentShareFull(format!(
+            "agent share holds {} of {} receipts and {} B of {} B undo data, this write needs {incoming} B; {frees}",
+            usage.agent.receipts, cap.receipts, usage.agent.undo_bytes, cap.undo_bytes
+        ))
+        .into())
+    }
+}
+
+/// Which share a write and its retained undo data count against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActorClass {
+    Operator,
+    Agent,
+}
+
+/// An agent writes through origin `mcp` under an `mcp:` actor; every other
+/// write is the operator's.
+pub(crate) fn actor_class(origin: &str, actor: &str) -> ActorClass {
+    if origin == "mcp" && actor.starts_with("mcp:") {
+        ActorClass::Agent
+    } else {
+        ActorClass::Operator
+    }
+}
+
+/// Live receipts and retained undo bytes of one share, or its cap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ShareUsage {
+    receipts: usize,
+    undo_bytes: u64,
+}
+
+/// A live agent receipt, as eviction sees it.
+#[derive(Debug)]
+struct AgentPoint {
+    actor: String,
+    created: u64,
+    /// Committed or Aborted, with its audit and activation settled.
+    settled: bool,
+    /// Committed, not rolled back, with a changed member: a restore point.
+    restorable: bool,
+    /// Its retained undo data; 0 once evicted.
+    undo_bytes: u64,
+}
+
+/// One scan of a namespace's receipts and undo directories, per share. An
+/// entry with no readable receipt counts against the operator share.
+#[derive(Debug, Default)]
+struct StoreUsage {
+    /// The time admission expired receipts against.
+    now: u64,
+    operator: ShareUsage,
+    agent: ShareUsage,
+    /// The agent receipts, by key.
+    agent_points: BTreeMap<String, AgentPoint>,
+    /// Malformed receipts and undo directories, and undo data that could not
+    /// expire.
+    skipped: Vec<PathBuf>,
+}
+
+impl StoreUsage {
+    fn add_receipt(&mut self, key: String, receipt: &BaseReceipt) {
+        match actor_class(&receipt.origin, &receipt.actor) {
+            ActorClass::Operator => self.operator.receipts += 1,
+            ActorClass::Agent => {
+                self.agent.receipts += 1;
+                let point = AgentPoint {
+                    actor: receipt.actor.clone(),
+                    created: receipt.created_unix_seconds,
+                    settled: matches!(
+                        receipt.persistence,
+                        Persistence::Committed | Persistence::Aborted
+                    ) && receipt_completion_settled(receipt),
+                    restorable: receipt.persistence == Persistence::Committed
+                        && !receipt.rollback_restored
+                        && receipt.changed_members > 0,
+                    undo_bytes: 0,
+                };
+                self.agent_points.insert(key, point);
+            }
+        }
+    }
+}
+
+/// The receipts of one namespace in name order. A member that is not a
+/// well-formed receipt of this tree is skipped with a warning that names its
+/// path; [`ReceiptStore::read`] of that one key still refuses.
+struct ReceiptScan<'a> {
+    store: &'a ReceiptStore,
+    tree: TreeIo<'a>,
+    names: std::vec::IntoIter<OsString>,
+    /// Stages left by an interrupted receipt write.
+    stages: Vec<OsString>,
+    skipped: Vec<PathBuf>,
+}
+
+impl Iterator for ReceiptScan<'_> {
+    type Item = (String, StoredReceipt);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for name in self.names.by_ref() {
+            let member = name
+                .to_str()
+                .context("non-UTF8 receipt store member name")
+                .and_then(|text| self.store.member(text, self.tree));
+            match member {
+                Ok(Some(entry)) => return Some(entry),
+                Ok(None) => self.stages.push(name),
+                Err(error) => {
+                    let path = self.store.path.join(&name);
+                    // Debug escapes control characters a planted name can carry.
+                    tracing::warn!(
+                        path = ?path,
+                        error = %format!("{error:#}"),
+                        "skipped a malformed policy receipt store member"
+                    );
+                    self.skipped.push(path);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The linked path of a receipt namespace, for messages only; every access
+/// stays relative to the descriptor.
+fn receipt_display_path(directory: &File, namespace: &str) -> PathBuf {
+    std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+        .unwrap_or_else(|_| Path::new(RECEIPT_DIR).join(namespace))
+}
+
+/// `ROOT/.warden-policy-transactions/NS/NAME`, for messages only.
+fn undo_path(tree: TreeIo<'_>, name: &str) -> PathBuf {
+    tree.identity
+        .root
+        .join(STORE_DIR_NAME)
+        .join(master_namespace(&tree.identity.canonical_master))
+        .join(name)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -813,6 +1211,8 @@ pub(crate) struct PolicyRevisionTransition<'a> {
     before: &'a PolicyRevisionInventory,
     after: &'a PolicyRevisionInventory,
     verified_candidate: Option<&'a crate::operator_rules::VerifiedPolicyCandidate>,
+    /// The key of the restore point this write restores.
+    restores: Option<String>,
 }
 
 impl<'a> PolicyRevisionTransition<'a> {
@@ -824,7 +1224,15 @@ impl<'a> PolicyRevisionTransition<'a> {
             before,
             after,
             verified_candidate: None,
+            restores: None,
         }
+    }
+
+    /// Mark this write as the restore of the point `actor` wrote as
+    /// `request_id`: agent eviction never takes that point.
+    pub(crate) fn restoring(mut self, actor: &str, request_id: &str) -> Self {
+        self.restores = Some(request_key(actor, request_id));
+        self
     }
 
     pub(crate) fn with_verified_candidate(
@@ -918,6 +1326,7 @@ fn prepare_with_hook_impl<'g>(
         before,
         after,
         verified_candidate,
+        restores,
     } = transition;
     let ReceiptPreparationContext {
         operator_plan_hash,
@@ -925,6 +1334,13 @@ fn prepare_with_hook_impl<'g>(
         operation_manifest,
     } = context;
     validate_request(request)?;
+    let class = actor_class(&request.origin, &request.actor);
+    // Only a receipt with an operator plan tracks its audit delivery, which
+    // agent eviction waits for.
+    ensure!(
+        class == ActorClass::Operator || operator_plan_hash.is_some(),
+        "invalid transaction identity: an agent write needs an operator plan hash"
+    );
     ensure!(
         operator_plan_hash.is_none_or(is_hash),
         "invalid operator plan hash"
@@ -952,17 +1368,19 @@ fn prepare_with_hook_impl<'g>(
     if let Some(receipt) = lookup_in(&store, &owner, tree, receipts, &key, Some(&fingerprint))? {
         return Ok(PrepareOutcome::Replay(Box::new(receipt)));
     }
-    receipts.admit(tree, &store, unix_seconds()?, MAX_RECEIPTS)?;
+    let mut usage = receipts.admit(tree, &store, unix_seconds()?, class, receipt_cap())?;
     ensure!(
         before.revision() == request.expected_revision,
-        "RevisionConflict: stale base revision"
+        PreIntentRefusal::Revision("stale base revision".into())
     );
     if let Some(candidate) = verified_candidate {
         ensure!(
             request.target_schema == super::schema::TARGET_SCHEMA_VERSION_V5 as u64
                 && candidate.revision() == after.revision().to_string()
                 && semantic.after_policy_hash.as_deref() == Some(candidate.policy_hash()),
-            "RevisionConflict: compiled candidate does not match transaction inventory"
+            PreIntentRefusal::Revision(
+                "compiled candidate does not match transaction inventory".into()
+            )
         );
     }
     validate_inventory(before, tree)?;
@@ -979,15 +1397,16 @@ fn prepare_with_hook_impl<'g>(
         blob_total <= MAX_BLOB_BYTES,
         "policy transaction blob budget exceeded"
     );
-    if !undo_budget_exempt(&request.origin) {
-        ensure_undo_budget(&store, &owner, blob_total, undo_cap())?;
+    match class {
+        ActorClass::Agent => {
+            receipts.fit_agent_share(tree, &store, &mut usage, blob_total, restores.as_deref())?
+        }
+        ActorClass::Operator if !undo_budget_exempt(&request.origin) => {
+            ensure_undo_budget(&usage, blob_total, undo_cap())?;
+        }
+        ActorClass::Operator => {}
     }
-    preflight_space(
-        tree.root,
-        blob_total
-            .saturating_mul(2)
-            .saturating_add(MAX_MANIFEST_BYTES),
-    )?;
+    preflight_space(tree, receipts, blob_total, blobs.len(), &members)?;
     let mut random = [0_u8; 16];
     rand_core::OsRng
         .try_fill_bytes(&mut random)
@@ -1129,6 +1548,11 @@ fn prepare_repair<'g>(
         request.source_schema,
         request.target_schema,
     )?;
+    // A repair carries no operator plan, so an agent never runs one.
+    ensure!(
+        actor_class(&request.origin, &request.actor) == ActorClass::Operator,
+        "invalid transaction identity: an agent write needs an operator plan hash"
+    );
     let guard = destinations.guard;
     match recover_active(guard, receipts)? {
         RecoveryOutcome::LegacyActive => bail!("legacy migration requires its own recovery"),
@@ -1142,10 +1566,16 @@ fn prepare_repair<'g>(
     if let Some(receipt) = lookup_in(&store, &owner, tree, receipts, &key, Some(&fingerprint))? {
         return Ok(PrepareOutcome::Replay(Box::new(receipt)));
     }
-    receipts.admit(tree, &store, unix_seconds()?, MAX_RECEIPTS)?;
+    let usage = receipts.admit(
+        tree,
+        &store,
+        unix_seconds()?,
+        ActorClass::Operator,
+        receipt_cap(),
+    )?;
     ensure!(
         request.expected_destinations == destinations.before_revision,
-        "RevisionConflict: stale repair destinations"
+        PreIntentRefusal::Revision("stale repair destinations".into())
     );
     let (members, plans, blobs) = destinations.planned;
     verify_repair_before(tree, &members)?;
@@ -1161,14 +1591,9 @@ fn prepare_repair<'g>(
         "repair transaction blob budget exceeded"
     );
     if !undo_budget_exempt(&request.origin) {
-        ensure_undo_budget(&store, &owner, blob_total, undo_cap())?;
+        ensure_undo_budget(&usage, blob_total, undo_cap())?;
     }
-    preflight_space(
-        tree.root,
-        blob_total
-            .saturating_mul(2)
-            .saturating_add(MAX_MANIFEST_BYTES),
-    )?;
+    preflight_space(tree, receipts, blob_total, blobs.len(), &members)?;
     let mut random = [0_u8; 16];
     rand_core::OsRng
         .try_fill_bytes(&mut random)
@@ -1419,6 +1844,207 @@ pub(crate) fn lookup_receipt_after_recovery(
     )
 }
 
+/// What remains of the restore point a write left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestorePointState {
+    /// The receipt and the images of its changed members.
+    Retained,
+    /// The receipt only: eviction or finalize removed its images.
+    Evicted,
+    /// No live receipt.
+    Gone,
+}
+
+/// The state of the restore point `actor` wrote as `request_id`. The caller
+/// holds the write lock and has run recovery.
+pub(crate) fn restore_point_state(
+    guard: &MigrationWriteLock,
+    receipts: &ReceiptStore,
+    actor: &str,
+    request_id: &str,
+) -> anyhow::Result<RestorePointState> {
+    if lookup_receipt_after_recovery(guard, receipts, actor, request_id)?.is_none() {
+        return Ok(RestorePointState::Gone);
+    }
+    let tree = guard.tree_io();
+    let owner = tree.identity.owner_metadata(tree.root)?;
+    let store = open_store(tree, &owner, false)?.context("receipt store missing")?;
+    Ok(
+        if inspect_at(&store, OsStr::new(&request_key(actor, request_id)))?.is_some() {
+            RestorePointState::Retained
+        } else {
+            RestorePointState::Evicted
+        },
+    )
+}
+
+/// One changed member of a restore point, with its images.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UndoImage {
+    pub(crate) path: String,
+    pub(crate) role: MemberRole,
+    pub(crate) operation: MemberOperation,
+    /// The member before the write; None when the write created it.
+    pub(crate) before: Option<Vec<u8>>,
+    /// The member after the write; None when the write deleted it.
+    pub(crate) after: Option<Vec<u8>>,
+}
+
+/// A retained restore point: its receipt and the images of its changed
+/// members, in journal order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UndoImages {
+    pub(crate) receipt: BaseReceipt,
+    pub(crate) members: Vec<UndoImage>,
+}
+
+/// The images of the restore point `actor` wrote as `request_id`, or None
+/// when it is not [`RestorePointState::Retained`]. Every image is checked
+/// against its journal digest. The caller holds the write lock and has run
+/// recovery.
+pub(crate) fn undo_images(
+    guard: &MigrationWriteLock,
+    receipts: &ReceiptStore,
+    actor: &str,
+    request_id: &str,
+) -> anyhow::Result<Option<UndoImages>> {
+    migration_journal::refuse_normal_write(guard.tree_io())?;
+    let tree = guard.tree_io();
+    let owner = tree.identity.owner_metadata(tree.root)?;
+    let Some(store) = open_store(tree, &owner, false)? else {
+        return Ok(None);
+    };
+    let key = request_key(actor, request_id);
+    if inspect_at(&store, OsStr::new(&key))?.is_none() {
+        return Ok(None);
+    }
+    // lookup_in checks the journal against its receipt and its store.
+    let Some(receipt) = lookup_in(&store, &owner, tree, receipts, &key, None)? else {
+        return Ok(None);
+    };
+    let undo = private_dir(&store, &key, &owner, false)?;
+    let journal = read_journal(&undo, &owner, tree)?;
+    validate_fence_inventory(&undo, &owner, &journal)?;
+    let image = |state: Option<&FileState>| {
+        state
+            .map(|state| read_blob(&undo, &owner, state))
+            .transpose()
+    };
+    let members = journal
+        .members
+        .iter()
+        .filter_map(|member| Some((member, member.operation?)))
+        .map(|(member, operation)| {
+            Ok(UndoImage {
+                path: member.path.clone(),
+                role: member.role,
+                operation,
+                before: image(member.before.as_ref())?,
+                after: image(member.after.as_ref())?,
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(Some(UndoImages { receipt, members }))
+}
+
+/// The live receipts of this master as [`super::journal::read_journal`]
+/// takes them, in one pass over the receipt store with no undo journal read
+/// and no sync. A receipt past its retention is left out, as a lookup leaves
+/// it out; a malformed receipt is skipped with a warning, as admission skips
+/// it. A receipt keeps its images while its undo directory exists
+/// ([`RestorePointState::Retained`]); a restore checks them. The caller holds
+/// the write lock, which the receipt store needs, has run recovery, and
+/// releases the lock before it reads the journal with them.
+pub(crate) fn journal_receipts(
+    guard: &MigrationWriteLock,
+    receipts: &ReceiptStore,
+) -> anyhow::Result<Vec<super::journal::JournalReceipt>> {
+    migration_journal::refuse_normal_write(guard.tree_io())?;
+    let tree = guard.tree_io();
+    let owner = tree.identity.owner_metadata(tree.root)?;
+    let store = open_store(tree, &owner, false)?;
+    let now = unix_seconds().ok();
+    // ponytail: a receipt whose ledger write a crash cut short, such as a
+    // rollback that died after its terminal rename, reads as stored until a
+    // lookup of its key replays its undo journal; read that journal here if
+    // such an entry shows.
+    let mut listed = Vec::new();
+    for (key, record) in receipts.scan(tree)? {
+        // The expiry rule of lookup_in.
+        if matches!(
+            record.receipt.persistence,
+            Persistence::Committed | Persistence::Aborted
+        ) && receipt_completion_settled(&record.receipt)
+            && now.is_some_and(|now| now >= record.retain_until)
+        {
+            continue;
+        }
+        let images_retained = match &store {
+            Some(store) => inspect_at(store, OsStr::new(&key))?.is_some(),
+            None => false,
+        };
+        listed.push(super::journal::JournalReceipt {
+            receipt: record.receipt,
+            images_retained,
+        });
+    }
+    Ok(listed)
+}
+
+/// The agent share of one master namespace, as a diagnostic reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "share diagnostic consumed by the journal reader")]
+pub(crate) struct AgentShareDiagnostic {
+    pub(crate) receipts: usize,
+    pub(crate) max_receipts: usize,
+    pub(crate) undo_bytes: u64,
+    pub(crate) max_undo_bytes: u64,
+    /// Committed agent applies, not rolled back, whose images a restore can
+    /// still read.
+    pub(crate) restore_depth: usize,
+    /// Agent receipts that eviction cannot take yet: not terminal, or their
+    /// audit or activation still pending.
+    pub(crate) unsettled: usize,
+}
+
+/// Read the agent share without expiring or evicting anything. The caller
+/// holds the write lock.
+#[allow(dead_code, reason = "share diagnostic consumed by the journal reader")]
+pub(crate) fn agent_share_diagnostic(
+    guard: &MigrationWriteLock,
+    receipts: &ReceiptStore,
+) -> anyhow::Result<AgentShareDiagnostic> {
+    migration_journal::refuse_normal_write(guard.tree_io())?;
+    let tree = guard.tree_io();
+    let owner = tree.identity.owner_metadata(tree.root)?;
+    let mut usage = StoreUsage::default();
+    for (key, record) in receipts.scan(tree)? {
+        usage.add_receipt(key, &record.receipt);
+    }
+    let mut restore_depth = 0;
+    if let Some(store) = open_store(tree, &owner, false)? {
+        scan_undo_usage(tree, &store, &owner, &mut usage)?;
+        for (key, point) in &usage.agent_points {
+            if point.restorable {
+                restore_depth += usize::from(inspect_at(&store, OsStr::new(key))?.is_some());
+            }
+        }
+    }
+    let cap = agent_share_cap();
+    Ok(AgentShareDiagnostic {
+        receipts: usage.agent.receipts,
+        max_receipts: cap.receipts,
+        undo_bytes: usage.agent.undo_bytes,
+        max_undo_bytes: cap.undo_bytes,
+        restore_depth,
+        unsettled: usage
+            .agent_points
+            .values()
+            .filter(|point| !point.settled)
+            .count(),
+    })
+}
+
 /// Find a durable operation owned by the authenticated actor with bounded scanning.
 pub(crate) fn lookup_operation_receipt(
     guard: &MigrationWriteLock,
@@ -1439,18 +2065,29 @@ pub(crate) fn lookup_operation_receipt_after_recovery(
     operation_id: &str,
 ) -> anyhow::Result<Option<BaseReceipt>> {
     migration_journal::refuse_normal_write(guard.tree_io())?;
-    let tree = guard.tree_io();
-    for name in directory_names(&receipts.directory, MAX_RECEIPTS * 2)? {
-        let Some(key) = name.strip_suffix(".json") else {
-            continue;
-        };
-        ensure!(is_hash(key), "invalid receipt store key");
-        if let Some(stored) = receipts.read(key, tree)? {
-            if stored.receipt.actor == actor && stored.receipt.transaction_id == operation_id {
-                return Ok(Some(stored.receipt));
-            }
-        }
+    let mut scan = receipts.scan(guard.tree_io())?;
+    if let Some((_, stored)) = scan.find(|(_, stored)| {
+        stored.receipt.actor == actor && stored.receipt.transaction_id == operation_id
+    }) {
+        return Ok(Some(stored.receipt));
     }
+    // A skipped receipt may be the one asked for, so absence is not known.
+    let unreadable: Vec<_> = scan
+        .skipped
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|name| name.strip_suffix(".json"))
+                .is_some_and(is_hash)
+        })
+        .map(|path| path.display().to_string())
+        .collect();
+    ensure!(
+        unreadable.is_empty(),
+        "operation {operation_id} may be in an unreadable receipt: {}",
+        unreadable.join(", ")
+    );
     Ok(None)
 }
 
@@ -1553,17 +2190,9 @@ pub(crate) fn pending_completion_receipts(
     if let RecoveryOutcome::LegacyActive = recover_active(guard, receipts)? {
         bail!("legacy migration requires its own recovery");
     }
-    let tree = guard.tree_io();
     let mut pending = Vec::new();
-    for name in directory_names(&receipts.directory, MAX_RECEIPTS * 2)? {
-        let Some(key) = name.strip_suffix(".json") else {
-            continue;
-        };
-        ensure!(is_hash(key), "invalid receipt store key");
-        let receipt = receipts
-            .read(key, tree)?
-            .context("receipt disappeared")?
-            .receipt;
+    for (_, stored) in receipts.scan(guard.tree_io())? {
+        let receipt = stored.receipt;
         if receipt.operator_plan_hash.is_some()
             && matches!(
                 receipt.persistence,
@@ -1592,7 +2221,7 @@ pub(crate) fn relocate_receipts_settled(
         return Ok(());
     };
     let tree = guard.tree_io();
-    for name in directory_names(&receipts.directory, MAX_RECEIPTS * 2)? {
+    for name in directory_names(&receipts.directory, STORE_LISTING_CAP)? {
         let Some(key) = name.strip_suffix(".json") else {
             continue;
         };
@@ -1626,7 +2255,7 @@ pub(crate) fn relocate_transactions_settled(guard: &MigrationWriteLock) -> anyho
     let Some(store) = open_store(tree, &owner, false)? else {
         return Ok(());
     };
-    for name in directory_names(&store, MAX_RECEIPTS * 2)? {
+    for name in directory_names(&store, STORE_LISTING_CAP)? {
         if retired_key(&name) {
             continue;
         }
@@ -1675,7 +2304,7 @@ pub(crate) fn rebind_root(
     );
     let mut rewritten = 0;
     if let Some(receipts) = ReceiptStore::open_existing(data_directory, guard)? {
-        for name in directory_names(&receipts.directory, MAX_RECEIPTS * 2)? {
+        for name in directory_names(&receipts.directory, STORE_LISTING_CAP)? {
             let Some(key) = name.strip_suffix(".json") else {
                 continue;
             };
@@ -1704,7 +2333,7 @@ pub(crate) fn rebind_root(
     let tree = guard.tree_io();
     let owner = tree.identity.owner_metadata(tree.root)?;
     if let Some(store) = open_store(tree, &owner, false)? {
-        for name in directory_names(&store, MAX_RECEIPTS * 2)? {
+        for name in directory_names(&store, STORE_LISTING_CAP)? {
             if retired_key(&name) {
                 continue;
             }
@@ -2150,6 +2779,15 @@ fn recover_active_impl(
     authorize(&fence, &owner, &journal.borrow())?;
     if unpublished {
         remove_unpublished_setup(tree.root, &fence, &owner, &journal.borrow())?;
+        // The receipt write of this setup never published; admission would
+        // otherwise remove its stage at the next write.
+        if let Err(error) = receipts.discard_stage(&key) {
+            tracing::warn!(
+                path = %receipts.path.join(format!("{key}.next")).display(),
+                error = %format!("{error:#}"),
+                "kept the receipt stage of a removed policy setup"
+            );
+        }
         return Ok(RecoveryOutcome::SetupRemoved);
     }
     cleanup_staging_receipts(tree, &fence, &owner, &journal)?;
@@ -2244,6 +2882,304 @@ fn recover_active_impl(
     )))
 }
 
+/// What a member of an active transaction holds now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberState {
+    MatchesBefore,
+    MatchesAfter,
+    Foreign,
+    Missing,
+}
+
+impl MemberState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::MatchesBefore => "matches before",
+            Self::MatchesAfter => "matches after",
+            Self::Foreign => "foreign",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// One member of an active transaction as [`inspect_active`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveMember {
+    pub(crate) path: String,
+    pub(crate) state: MemberState,
+    pub(crate) before_digest: Option<String>,
+    pub(crate) after_digest: Option<String>,
+    pub(crate) found_digest: Option<String>,
+    at_before: bool,
+    at_after: bool,
+}
+
+/// The active transaction that recovery refused, as `warden config recover` shows it.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveReport {
+    pub(crate) phase: String,
+    pub(crate) receipt: BaseReceipt,
+    pub(crate) members: Vec<ActiveMember>,
+    /// The terminal phase an abandon records; `None` when the setup never
+    /// published, because recovery removes it.
+    pub(crate) abandon: Option<String>,
+    /// Members that do not hold the image of that terminal phase.
+    pub(crate) drift: Vec<String>,
+}
+
+/// The fence, its journal and its durable receipt, checked as recovery checks them.
+struct ActiveFence {
+    fence: File,
+    owner: Metadata,
+    journal: RefCell<Journal>,
+    stored: Option<StoredReceipt>,
+}
+
+/// Open the active format2 fence with the read and validate steps of
+/// [`recover_active_impl`], and write nothing.
+fn open_active(
+    guard: &MigrationWriteLock,
+    receipts: &ReceiptStore,
+) -> anyhow::Result<Option<ActiveFence>> {
+    guard.verify_root_linked()?;
+    let tree = guard.tree_io();
+    receipts.check_for_tree(tree)?;
+    let owner = tree.identity.owner_metadata(tree.root)?;
+    if inspect_at(tree.root, OsStr::new(TXN_DIR_NAME))?.is_none() {
+        return Ok(None);
+    }
+    let fence = private_dir(tree.root, TXN_DIR_NAME, &owner, false)?;
+    let legacy = "an interrupted v3-to-v4 migration requires `warden migrate v3-to-v4` recovery";
+    let Some(bytes) = read_optional_private(&fence, JOURNAL_NAME, &owner, MAX_MANIFEST_BYTES)?
+    else {
+        ensure!(
+            read_optional_private(&fence, SETUP_MARKER, &owner, 2)?.is_none(),
+            "the transaction setup never published; normal recovery removes it"
+        );
+        bail!(legacy);
+    };
+    #[derive(Deserialize)]
+    struct Format {
+        format_version: u64,
+    }
+    let format: Format =
+        serde_json::from_slice(&bytes).context("invalid migration format discriminator")?;
+    ensure!(format.format_version != 1, legacy);
+    ensure!(
+        format.format_version == FORMAT_VERSION,
+        "unknown migration journal format"
+    );
+    let journal = decode(&bytes, tree)?;
+    receipts.check()?;
+    ensure!(
+        journal.receipt_store == Inode::of(&receipts.directory.metadata()?),
+        "ReceiptStoreMismatch: transaction belongs to another receipt store"
+    );
+    validate_fence_inventory(&fence, &owner, &journal)?;
+    let key = request_key(&journal.receipt.actor, &journal.receipt.request_id);
+    let stored = receipts.read(&key, tree)?;
+    validate_journal_receipt(&journal, stored.as_ref())?;
+    if stored.is_some() && is_schema_migration(&journal) {
+        validate_migration_journal_revisions(&fence, &owner, &journal)?;
+    }
+    Ok(Some(ActiveFence {
+        fence,
+        owner,
+        journal: RefCell::new(journal),
+        stored,
+    }))
+}
+
+/// Match each member against its before and after image with the inode rules
+/// of [`restore_members`].
+fn classify_members(tree: TreeIo<'_>, journal: &Journal) -> anyhow::Result<Vec<ActiveMember>> {
+    let mut members = Vec::with_capacity(journal.members.len());
+    for member in &journal.members {
+        let plan = tree.plan_root_file_no_follow(Path::new(&member.path))?;
+        let at_before = plan_matches(
+            &plan,
+            member.before.as_ref(),
+            member
+                .restored_inode
+                .as_ref()
+                .or(member.before_inode.as_ref()),
+        )?;
+        let at_after = plan_matches(
+            &plan,
+            member.after.as_ref(),
+            if member.operation.is_none() {
+                member.before_inode.as_ref()
+            } else {
+                member.promoted_inode.as_ref()
+            },
+        )?;
+        let found = plan.read_original_capped(MAX_BLOB_BYTES)?;
+        let state = match (at_before, at_after, &found) {
+            (true, _, _) => MemberState::MatchesBefore,
+            (false, true, _) => MemberState::MatchesAfter,
+            (false, false, CappedRead::Missing) => MemberState::Missing,
+            (false, false, _) => MemberState::Foreign,
+        };
+        members.push(ActiveMember {
+            path: member.path.clone(),
+            state,
+            before_digest: member.before.as_ref().map(|state| state.digest.clone()),
+            after_digest: member.after.as_ref().map(|state| state.digest.clone()),
+            found_digest: match found {
+                CappedRead::Contents(bytes) => Some(hash(&bytes)),
+                CappedRead::Missing | CappedRead::LimitExceeded { .. } => None,
+            },
+            at_before,
+            at_after,
+        });
+    }
+    Ok(members)
+}
+
+/// The terminal phase an abandon records, and the members that do not hold its image.
+fn abandon_decision(
+    phase: Phase,
+    stored: Persistence,
+    members: &[ActiveMember],
+) -> (Phase, Vec<String>) {
+    let all_before = members.iter().all(|member| member.at_before);
+    let all_after = members.iter().all(|member| member.at_after);
+    let decision = match phase {
+        // A receipt that already says Committed never regresses to Aborted.
+        Phase::Committing | Phase::Committed if all_after || stored == Persistence::Committed => {
+            Phase::Committed
+        }
+        // The receipt store already holds the commit; only a finished restore
+        // turns it into a rollback, and Aborted would regress it.
+        Phase::RollingBack if !all_before => Phase::Committed,
+        Phase::RollingBack | Phase::RollbackCleanup | Phase::RolledBack => Phase::RolledBack,
+        _ => Phase::Aborted,
+    };
+    let drift = members
+        .iter()
+        .filter(|member| {
+            if decision == Phase::Committed {
+                !member.at_after
+            } else {
+                !member.at_before
+            }
+        })
+        .map(|member| member.path.clone())
+        .collect();
+    (decision, drift)
+}
+
+/// Show the active transaction and what an abandon would record. Writes nothing.
+pub(crate) fn inspect_active(
+    guard: &MigrationWriteLock,
+    receipts: &ReceiptStore,
+) -> anyhow::Result<Option<ActiveReport>> {
+    let Some(active) = open_active(guard, receipts)? else {
+        return Ok(None);
+    };
+    let journal = active.journal.into_inner();
+    let members = classify_members(guard.tree_io(), &journal)?;
+    let (abandon, drift) = if let Some(stored) = &active.stored {
+        let (phase, drift) = abandon_decision(journal.phase, stored.receipt.persistence, &members);
+        (Some(format!("{phase:?}")), drift)
+    } else {
+        (None, Vec::new())
+    };
+    Ok(Some(ActiveReport {
+        phase: format!("{:?}", journal.phase),
+        receipt: journal.receipt,
+        members,
+        abandon,
+        drift,
+    }))
+}
+
+/// Settle a published active transaction that recovery refuses, keeping every
+/// member file as it is. Writes the terminal journal before the fence moves.
+pub(crate) fn abandon_active(
+    guard: &MigrationWriteLock,
+    receipts: &ReceiptStore,
+) -> anyhow::Result<Option<BaseReceipt>> {
+    let Some(ActiveFence {
+        fence,
+        owner,
+        journal,
+        stored,
+    }) = open_active(guard, receipts)?
+    else {
+        return Ok(None);
+    };
+    let stored =
+        stored.context("the transaction setup never published; normal recovery removes it")?;
+    let tree = guard.tree_io();
+    cleanup_staging_receipts(tree, &fence, &owner, &journal)?;
+    let store = open_store(tree, &owner, true)?.context("receipt store missing")?;
+    let members = classify_members(tree, &journal.borrow())?;
+    let (phase, drift) =
+        abandon_decision(journal.borrow().phase, stored.receipt.persistence, &members);
+    forget_consumed_rollback_stages(tree, &fence, &owner, &journal)?;
+    cleanup_rollback_staging(tree, &fence, &owner, &journal)?;
+    {
+        let mut record = journal.borrow_mut();
+        record.phase = phase;
+        record.receipt.persistence = if phase == Phase::Aborted {
+            Persistence::Aborted
+        } else {
+            Persistence::Committed
+        };
+        record.receipt.rollback_restored = phase == Phase::RolledBack;
+        record.receipt.failure = (!drift.is_empty()).then(|| {
+            format!("abandoned: member drift at {}", drift.join(", "))
+                .chars()
+                .take(1024)
+                .collect()
+        });
+        if phase == Phase::Aborted {
+            record.receipt.activation = ReceiptActivation {
+                state: ReceiptActivationState::NotRequired,
+                ..ReceiptActivation::default()
+            };
+        }
+        preserve_post_decision_observations(&mut record.receipt, &stored.receipt);
+        // Lookup and replay must be able to read the terminal journal later.
+        decode(&encode(&record)?, tree)?;
+        validate_journal_receipt(&record, Some(&stored))?;
+        write_journal(&fence, &owner, &record)?;
+    }
+    terminalize(tree, &store, &fence, &journal.borrow())?;
+    receipts.write(&journal.borrow(), tree)?;
+    Ok(Some(journal.into_inner().receipt))
+}
+
+/// Drop the records of rollback stages that their restore rename consumed.
+/// Recovery would prove the member still holds the restored inode; an abandon
+/// keeps whatever the member holds now, so there is nothing left to remove.
+fn forget_consumed_rollback_stages(
+    tree: TreeIo<'_>,
+    fence: &File,
+    owner: &Metadata,
+    journal: &RefCell<Journal>,
+) -> anyhow::Result<()> {
+    let members = journal.borrow().members.clone();
+    for (index, member) in members.iter().enumerate() {
+        let (Some(receipt), Some(state)) = (&member.rollback_staging, &member.before) else {
+            continue;
+        };
+        if member.restored_inode.as_ref() != Some(&receipt.payload) {
+            continue;
+        }
+        let target = tree
+            .plan_root_file_no_follow(Path::new(&member.path))?
+            .materialize()?;
+        if verify_rollback_staging(&target, state, receipt)?.is_none() {
+            let mut record = journal.borrow_mut();
+            record.members[index].rollback_staging = None;
+            write_journal(fence, owner, &record)?;
+        }
+    }
+    Ok(())
+}
+
 /// Restore a committed undo only while its complete after inventory still matches.
 #[allow(
     dead_code,
@@ -2329,6 +3265,8 @@ fn rollback_after_recovery_impl(
     }
     validate_fence_inventory(&undo, &owner, &journal.borrow())?;
     validate_all_blobs(&undo, &owner, &journal.borrow())?;
+    // The last check that can refuse is behind us: from here the tree goes back.
+    super::last_good::discard_copy(&tree.identity.canonical_master)?;
     rename_noreplace_at(
         &store,
         OsStr::new(&key),
@@ -2405,8 +3343,7 @@ fn verify_repair_before(tree: TreeIo<'_>, members: &[Member]) -> anyhow::Result<
         let plan = tree.plan_root_file_no_follow(Path::new(&member.path))?;
         ensure!(
             plan_matches(&plan, member.before.as_ref(), member.before_inode.as_ref())?,
-            "RevisionConflict: repair destination changed: {}",
-            member.path
+            PreIntentRefusal::Revision(format!("repair destination changed: {}", member.path))
         );
     }
     Ok(())
@@ -2472,14 +3409,12 @@ fn plan_members_with_blob_budget<'g>(
         if before.is_some() {
             ensure!(
                 metadata.is_some() == recorded_old_bytes.is_some(),
-                "RevisionConflict: member presence changed: {}",
-                path.display()
+                PreIntentRefusal::Revision(format!("member presence changed: {}", path.display()))
             );
             if let (Some(metadata), Some(bytes)) = (metadata, recorded_old_bytes) {
                 ensure!(
                     metadata.len() == bytes.len() as u64,
-                    "RevisionConflict: member changed: {}",
-                    path.display()
+                    PreIntentRefusal::Revision(format!("member changed: {}", path.display()))
                 );
             }
         }
@@ -2515,13 +3450,11 @@ fn plan_members_with_blob_budget<'g>(
         };
         ensure!(
             live.as_deref() == old_bytes,
-            "RevisionConflict: member changed: {}",
-            path.display()
+            PreIntentRefusal::Revision(format!("member changed: {}", path.display()))
         );
         ensure!(
             metadata.is_some() == old_bytes.is_some(),
-            "RevisionConflict: member presence changed: {}",
-            path.display()
+            PreIntentRefusal::Revision(format!("member presence changed: {}", path.display()))
         );
         let member_blob_bytes = old_bytes
             .map_or(0, |bytes| bytes.len() as u64)
@@ -3421,7 +4354,7 @@ fn verify_effective_policy_graph(
             MemberRole::Master | MemberRole::Include => {
                 let plan = tree.plan_root_file_no_follow(Path::new(&member.path))?;
                 if let Some(state) = state {
-                    let bytes = read_blob(fence, owner, state)?;
+                    let bytes = read_member_image(tree, fence, owner, member, state)?;
                     let text = String::from_utf8(bytes)
                         .with_context(|| format!("policy TOML is not UTF-8: {}", member.path))?;
                     toml_overlay.stage_plan_reachable_only(&plan, text)?;
@@ -3446,7 +4379,10 @@ fn verify_effective_policy_graph(
                 }
                 let id = pack_id_for_member(&member.path)?;
                 if let Some(state) = state {
-                    pack_overlay.stage(id.clone(), read_blob(fence, owner, state)?);
+                    pack_overlay.stage(
+                        id.clone(),
+                        read_member_image(tree, fence, owner, member, state)?,
+                    );
                     expected_packs.insert(id);
                 } else {
                     pack_overlay.omit(id);
@@ -3492,7 +4428,9 @@ fn verify_effective_policy_graph(
                 Some(&pack_overlay),
             )
             .map_err(graph_validation_error)?;
-            let mut warnings = super::schema::validator::AuditWarnings::emitting();
+            // Quiet: boot and reload own the warnings, and log them when
+            // they load this graph.
+            let mut warnings = super::schema::validator::AuditWarnings::silent();
             let secrets = super::secrets::load_secrets_under_tree(tree).ok();
             super::target_v5::validate_v5_collect_with_bodies(
                 &loaded.config,
@@ -3525,14 +4463,17 @@ fn verify_effective_policy_graph(
     Ok(())
 }
 
+/// The receipt keeps this text, so a TOML syntax error's quoted config line
+/// is left out of it.
 fn graph_validation_error(errors: Vec<super::error::ConfigError>) -> anyhow::Error {
+    let joined = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
     anyhow::anyhow!(
         "RevisionConflict: effective policy graph no longer validates: {}",
-        errors
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ")
+        crate::ipc::errors::strip_source_excerpts(&joined)
     )
 }
 
@@ -3681,7 +4622,12 @@ fn lookup_in(
             ..ReceiptActivation::default()
         };
     }
-    journal.receipt.failure = None;
+    // An abandon names the drifted members in the receipt; keep that text.
+    journal.receipt.failure = journal
+        .receipt
+        .failure
+        .take()
+        .filter(|failure| failure.starts_with("abandoned: "));
     // The terminal journal is authoritative for the transaction decision,
     // while the receipt ledger owns observations made after that decision.
     // Replaying an undo journal must not erase a queued or completed
@@ -3797,17 +4743,9 @@ fn reconcile_terminal_receipts(
     receipts: &ReceiptStore,
     owner: &Metadata,
 ) -> anyhow::Result<()> {
-    receipts.check_for_tree(tree)?;
+    let scan = receipts.scan(tree)?;
     let undo = open_store(tree, owner, false)?;
-    for name in directory_names(&receipts.directory, MAX_RECEIPTS * 2)? {
-        if name.ends_with(".next") {
-            continue;
-        }
-        let key = name
-            .strip_suffix(".json")
-            .context("unexpected receipt store member")?;
-        ensure!(is_hash(key), "invalid receipt key");
-        let record = receipts.read(key, tree)?.context("receipt disappeared")?;
+    for (key, record) in scan {
         if matches!(
             record.receipt.persistence,
             Persistence::Prepared | Persistence::DurabilityUncertain
@@ -3816,12 +4754,12 @@ fn reconcile_terminal_receipts(
                 .as_ref()
                 .context("RecoveryConflict: pending receipt has no undo store")?;
             ensure!(
-                inspect_at(undo, OsStr::new(key))?.is_some(),
+                inspect_at(undo, OsStr::new(&key))?.is_some(),
                 "RecoveryConflict: pending receipt has no transaction intent"
             );
             // The decision is durable in the same-filesystem terminal undo. A
             // death before its data-directory ledger write is reconciled here.
-            lookup_in(undo, owner, tree, receipts, key, None)?;
+            lookup_in(undo, owner, tree, receipts, &key, None)?;
         }
     }
     Ok(())
@@ -3853,6 +4791,14 @@ fn terminalize(
     store.sync_all()?;
     fault(FaultPoint::RootFsync)?;
     tree.root.sync_all()?;
+    // The decision is durable; a failure here only keeps bytes until expiry.
+    if let Err(error) = thin_terminal_undo(fence, journal) {
+        tracing::warn!(
+            path = %undo_path(tree, &key).display(),
+            error = %format!("{error:#}"),
+            "kept the images of unchanged policy members; they free when the undo expires"
+        );
+    }
     Ok(())
 }
 
@@ -3877,11 +4823,20 @@ fn validate_request_fields(
     target_schema: u64,
 ) -> anyhow::Result<()> {
     for value in identity {
+        // Control characters and bidi marks: the audit refuses both in a
+        // new identity, so such a receipt would stay audit-pending.
         ensure!(
-            !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control),
+            !value.is_empty()
+                && value.len() <= 256
+                && crate::tui::text::terminal_safe(value) == value,
             "invalid transaction identity"
         );
     }
+    let [actor, _, origin, _] = identity;
+    ensure!(
+        (origin == "mcp") == actor.starts_with("mcp:"),
+        "invalid transaction identity: origin mcp and an mcp: actor go together"
+    );
     ensure!(
         payload.len() <= 64 * 1024,
         "request payload budget exceeded"
@@ -4695,9 +5650,65 @@ fn validate_all_blobs(dir: &File, owner: &Metadata, journal: &Journal) -> anyhow
             .into_iter()
             .flatten()
         {
-            read_blob(dir, owner, state)?;
+            if !image_dropped(dir, member, state)? {
+                read_blob(dir, owner, state)?;
+            }
         }
     }
+    Ok(())
+}
+
+/// Whether terminalize dropped this image of a member with no operation.
+fn image_dropped(dir: &File, member: &Member, state: &FileState) -> anyhow::Result<bool> {
+    Ok(member.operation.is_none() && inspect_at(dir, OsStr::new(&state.blob))?.is_none())
+}
+
+/// The bytes of `state`: its blob, or for a dropped image the live member
+/// when it still matches `state`.
+fn read_member_image(
+    tree: TreeIo<'_>,
+    dir: &File,
+    owner: &Metadata,
+    member: &Member,
+    state: &FileState,
+) -> anyhow::Result<Vec<u8>> {
+    if !image_dropped(dir, member, state)? {
+        return read_blob(dir, owner, state);
+    }
+    let plan = tree.plan_root_file_no_follow(Path::new(&member.path))?;
+    match (
+        plan.read_original_capped(state.length)?,
+        plan.original_metadata(),
+    ) {
+        (CappedRead::Contents(bytes), Some(metadata)) if state.matches(&bytes, metadata) => {
+            Ok(bytes)
+        }
+        _ => bail!("RecoveryConflict: member drift: {}", member.path),
+    }
+}
+
+/// Unlink both images of every member with no operation, which no undo
+/// restores. A schema migration keeps them: its revision proof reads every
+/// image.
+fn thin_terminal_undo(undo: &File, journal: &Journal) -> anyhow::Result<()> {
+    if is_schema_migration(journal) {
+        return Ok(());
+    }
+    for member in journal
+        .members
+        .iter()
+        .filter(|member| member.operation.is_none())
+    {
+        for state in [member.before.as_ref(), member.after.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if inspect_at(undo, OsStr::new(&state.blob))?.is_some() {
+                unlink_at(undo, OsStr::new(&state.blob))?;
+            }
+        }
+    }
+    undo.sync_all()?;
     Ok(())
 }
 
@@ -4832,6 +5843,19 @@ fn unix_seconds() -> anyhow::Result<u64> {
 }
 
 fn directory_names(dir: &File, cap: usize) -> anyhow::Result<Vec<String>> {
+    directory_entries(dir, cap)?
+        .into_iter()
+        .map(|name| {
+            name.into_string()
+                .ok()
+                .context("non-UTF8 transaction artifact")
+        })
+        .collect()
+}
+
+/// The member names of `dir` as raw bytes, sorted, for a scan that skips a
+/// name [`directory_names`] would refuse.
+fn directory_entries(dir: &File, cap: usize) -> anyhow::Result<Vec<OsString>> {
     let file = reopen_inspected(dir, libc::O_RDONLY | libc::O_DIRECTORY)?;
     // SAFETY: file holds a valid descriptor; fcntl duplicates it without borrowing memory.
     let raw_fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
@@ -4877,11 +5901,7 @@ fn directory_names(dir: &File, cap: usize) -> anyhow::Result<Vec<String>> {
             names.len() < cap,
             "transaction directory inventory budget exceeded"
         );
-        names.push(
-            std::str::from_utf8(bytes)
-                .context("non-UTF8 transaction artifact")?
-                .to_owned(),
-        );
+        names.push(OsStr::from_bytes(bytes).to_owned());
     }
     names.sort();
     Ok(names)
@@ -4957,35 +5977,89 @@ fn undo_budget_exempt(origin: &str) -> bool {
     matches!(origin, "migration" | "cluster")
 }
 
-/// Refuse a write whose undo data would push this namespace past `cap`.
-fn ensure_undo_budget(
+/// Add the bytes of every undo directory in this namespace to the agent
+/// point of its key in `usage`; a directory with no agent receipt counts as
+/// the operator's. A malformed undo directory counts 0 bytes and is skipped
+/// with a warning.
+fn scan_undo_usage(
+    tree: TreeIo<'_>,
     store: &File,
     owner: &Metadata,
-    incoming: u64,
-    cap: u64,
+    usage: &mut StoreUsage,
 ) -> anyhow::Result<()> {
-    // ponytail: full scan, up to MAX_RECEIPTS x (2 x MAX_MEMBERS + 3) stats (~33.6 M) per write for this namespace; keep a running total in the store if writes get slow.
-    let mut used = 0_u64;
-    for name in directory_names(store, MAX_RECEIPTS * 2)? {
-        if !is_hash(&name) && !retired_key(&name) {
+    // ponytail: full scan, up to (MAX_RECEIPTS + AGENT_MAX_RECEIPTS) x (2 x MAX_MEMBERS + 3) stats (~50 M) per write for this namespace; keep a running total in the store if writes get slow.
+    for entry in directory_entries(store, STORE_LISTING_CAP)? {
+        let name = match entry.into_string() {
+            Ok(name) => name,
+            Err(entry) => {
+                let path = undo_path(tree, &entry.to_string_lossy());
+                // Debug escapes control characters a planted name can carry.
+                tracing::warn!(
+                    path = ?path,
+                    "skipped a policy undo store entry whose name is not UTF-8; it counts 0 bytes"
+                );
+                usage.skipped.push(path);
+                continue;
+            }
+        };
+        let key = name.strip_prefix("retired-").unwrap_or(&name);
+        if !is_hash(key) {
             continue;
         }
-        let dir = private_dir(store, &name, owner, false)?;
-        for member in directory_names(&dir, MAX_MEMBERS * 2 + 3)? {
-            // O_PATH without following symlinks: fstat sees the entry itself.
-            let meta = open_at(&dir, OsStr::new(&member), libc::O_PATH, 0)?.metadata()?;
-            if meta.is_file() {
-                used = used
-                    .checked_add(meta.len())
+        match undo_directory_bytes(store, &name, owner) {
+            Ok(bytes) => {
+                let share = match usage.agent_points.get_mut(key) {
+                    Some(point) => {
+                        point.undo_bytes += bytes;
+                        &mut usage.agent
+                    }
+                    None => &mut usage.operator,
+                };
+                share.undo_bytes = share
+                    .undo_bytes
+                    .checked_add(bytes)
                     .context("undo budget overflow")?;
+            }
+            Err(error) => {
+                let path = undo_path(tree, &name);
+                tracing::warn!(
+                    path = ?path,
+                    error = %format!("{error:#}"),
+                    "skipped a malformed policy undo store entry; it counts 0 bytes"
+                );
+                usage.skipped.push(path);
             }
         }
     }
+    Ok(())
+}
+
+/// Refuse an operator write whose undo data would push the operator share
+/// past `cap`. Agent data never counts here.
+fn ensure_undo_budget(usage: &StoreUsage, incoming: u64, cap: u64) -> anyhow::Result<()> {
+    let used = usage.operator.undo_bytes;
     ensure!(
         used.checked_add(incoming).is_some_and(|total| total <= cap),
-        "UndoStoreFull: retained undo data {used} B + {incoming} B exceeds {cap} B; it frees as receipts expire 24 h after each write"
+        PreIntentRefusal::UndoCapacity(format!(
+            "retained undo data {used} B + {incoming} B exceeds {cap} B; it frees as receipts expire 24 h after each write"
+        ))
     );
     Ok(())
+}
+
+fn undo_directory_bytes(store: &File, name: &str, owner: &Metadata) -> anyhow::Result<u64> {
+    let dir = private_dir(store, name, owner, false)?;
+    let mut used = 0_u64;
+    for member in directory_names(&dir, MAX_MEMBERS * 2 + 3)? {
+        // O_PATH without following symlinks: fstat sees the entry itself.
+        let meta = open_at(&dir, OsStr::new(&member), libc::O_PATH, 0)?.metadata()?;
+        if meta.is_file() {
+            used = used
+                .checked_add(meta.len())
+                .context("undo budget overflow")?;
+        }
+    }
+    Ok(used)
 }
 
 #[cfg(not(test))]
@@ -4996,6 +6070,9 @@ fn undo_cap() -> u64 {
 #[cfg(test)]
 thread_local! {
     static TEST_UNDO_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_RECEIPT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_AGENT_SHARE_CAP: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
+    static TEST_SPACE: std::cell::Cell<[Option<SpaceStat>; 2]> = const { std::cell::Cell::new([None; 2]) };
 }
 
 #[cfg(test)]
@@ -5010,23 +6087,230 @@ pub(crate) fn set_undo_cap_for_test(cap: Option<u64>) {
     TEST_UNDO_CAP.with(|cell| cell.set(cap));
 }
 
-fn preflight_space(root: &File, required: u64) -> anyhow::Result<()> {
+#[cfg(not(test))]
+fn receipt_cap() -> usize {
+    MAX_RECEIPTS
+}
+
+#[cfg(test)]
+fn receipt_cap() -> usize {
+    TEST_RECEIPT_CAP
+        .with(std::cell::Cell::get)
+        .unwrap_or(MAX_RECEIPTS)
+}
+
+#[cfg(test)]
+pub(crate) fn set_receipt_cap_for_test(cap: Option<usize>) {
+    TEST_RECEIPT_CAP.with(|cell| cell.set(cap));
+}
+
+/// The receipts and undo bytes the agent share holds.
+#[cfg(not(test))]
+fn agent_share_cap() -> ShareUsage {
+    ShareUsage {
+        receipts: AGENT_MAX_RECEIPTS,
+        undo_bytes: AGENT_MAX_UNDO_BYTES,
+    }
+}
+
+#[cfg(test)]
+fn agent_share_cap() -> ShareUsage {
+    let (receipts, undo_bytes) = TEST_AGENT_SHARE_CAP
+        .with(std::cell::Cell::get)
+        .unwrap_or((AGENT_MAX_RECEIPTS, AGENT_MAX_UNDO_BYTES));
+    ShareUsage {
+        receipts,
+        undo_bytes,
+    }
+}
+
+/// Override the agent share's (receipts, undo bytes) cap on this thread.
+#[cfg(test)]
+pub(crate) fn set_agent_share_cap_for_test(cap: Option<(usize, u64)>) {
+    TEST_AGENT_SHARE_CAP.with(|cell| cell.set(cap));
+}
+
+/// A filesystem a transaction writes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpaceTarget {
+    /// The config tree: the fence, its blobs, staging and the undo store.
+    Tree,
+    /// The receipt store, below the node-local state directory.
+    Receipts,
+}
+
+impl std::fmt::Display for SpaceTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tree => "config tree",
+            Self::Receipts => "receipt store",
+        })
+    }
+}
+
+/// The device and the free and total space of one filesystem.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpaceStat {
+    pub(crate) device: u64,
+    pub(crate) free_bytes: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) free_inodes: u64,
+    pub(crate) total_inodes: u64,
+}
+
+/// What a transaction would leave short on one filesystem.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Shortfall {
+    pub(crate) free_bytes: u64,
+    pub(crate) need_bytes: u64,
+    pub(crate) reserve_bytes: u64,
+    pub(crate) free_inodes: u64,
+    pub(crate) need_inodes: u64,
+    /// 0 when the filesystem reports no inode count; inodes are then unchecked.
+    pub(crate) reserve_inodes: u64,
+}
+
+impl std::fmt::Display for Shortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} B free, {} B needed plus a {} B reserve",
+            self.free_bytes, self.need_bytes, self.reserve_bytes
+        )?;
+        if self.reserve_inodes != 0 {
+            write!(
+                f,
+                "; {} inodes free, {} needed plus a {} reserve",
+                self.free_inodes, self.need_inodes, self.reserve_inodes
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Admit a need only when the reserve stays free: max(64 MiB, min(1 %,
+/// 1 GiB)) bytes and max(1024, 1 %) inodes. Inodes are unchecked when the
+/// filesystem reports none, as btrfs does.
+fn space_verdict(stat: SpaceStat, need_bytes: u64, need_inodes: u64) -> Result<(), Shortfall> {
+    let reserve_bytes = (stat.total_bytes / 100).clamp(64 << 20, 1 << 30);
+    let reserve_inodes = match stat.total_inodes {
+        0 => 0,
+        total => (total / 100).max(1024),
+    };
+    let bytes_ok = stat.free_bytes >= need_bytes.saturating_add(reserve_bytes);
+    let inodes_ok =
+        reserve_inodes == 0 || stat.free_inodes >= need_inodes.saturating_add(reserve_inodes);
+    if bytes_ok && inodes_ok {
+        return Ok(());
+    }
+    Err(Shortfall {
+        free_bytes: stat.free_bytes,
+        need_bytes,
+        reserve_bytes,
+        free_inodes: stat.free_inodes,
+        need_inodes,
+        reserve_inodes,
+    })
+}
+
+fn space_stat(target: SpaceTarget, directory: &File) -> anyhow::Result<SpaceStat> {
+    #[cfg(test)]
+    if let Some(stat) = TEST_SPACE.with(std::cell::Cell::get)[target as usize] {
+        return Ok(stat);
+    }
+    let _ = target;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: root is a valid descriptor and stat points to writable statvfs storage.
-    if unsafe { libc::fstatvfs(root.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+    // SAFETY: directory is a valid descriptor and stat points to writable statvfs storage.
+    if unsafe { libc::fstatvfs(directory.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
     // SAFETY: successful fstatvfs initialized the complete output structure.
     let stat = unsafe { stat.assume_init() };
-    ensure!(
-        stat.f_bavail.saturating_mul(stat.f_frsize) >= required,
-        "insufficient transaction space (ENOSPC)"
+    Ok(SpaceStat {
+        device: directory.metadata()?.dev(),
+        free_bytes: stat.f_bavail.saturating_mul(stat.f_frsize),
+        total_bytes: stat.f_blocks.saturating_mul(stat.f_frsize),
+        free_inodes: stat.f_favail,
+        total_inodes: stat.f_files,
+    })
+}
+
+/// Report `stat` for `target` instead of the filesystem's own; `None` asks
+/// the filesystem again.
+#[cfg(test)]
+pub(crate) fn set_space_for_test(target: SpaceTarget, stat: Option<SpaceStat>) {
+    TEST_SPACE.with(|space| {
+        let mut stats = space.get();
+        stats[target as usize] = stat;
+        space.set(stats);
+    });
+}
+
+/// Refuse before the fence when the config tree or the receipt store would
+/// drop below its reserve. The tree needs the blob bytes twice plus one
+/// journal, and a file per blob, three per changed member and 16 more; the
+/// receipt store needs two receipt writes. A filesystem that holds both is
+/// checked once, for the sum.
+fn preflight_space(
+    tree: TreeIo<'_>,
+    receipts: &ReceiptStore,
+    blob_bytes: u64,
+    blob_files: usize,
+    members: &[Member],
+) -> anyhow::Result<()> {
+    let changed = members
+        .iter()
+        .filter(|member| member.operation.is_some())
+        .count();
+    let tree_need = (
+        blob_bytes
+            .saturating_mul(2)
+            .saturating_add(MAX_MANIFEST_BYTES),
+        (blob_files + 3 * changed + 16) as u64,
     );
+    let receipt_need = (2 * MAX_MANIFEST_BYTES, 2);
+    let tree_stat = space_stat(SpaceTarget::Tree, tree.root)?;
+    let receipt_stat = space_stat(SpaceTarget::Receipts, &receipts.directory)?;
+    let check = |filesystem: SpaceTarget, stat: SpaceStat, (bytes, inodes): (u64, u64)| {
+        space_verdict(stat, bytes, inodes).map_err(|shortfall| PreIntentRefusal::Space {
+            filesystem,
+            path: match filesystem {
+                SpaceTarget::Tree => tree.identity.root.clone(),
+                SpaceTarget::Receipts => receipts.path.clone(),
+            },
+            shortfall,
+        })
+    };
+    if tree_stat.device == receipt_stat.device {
+        let sum = (
+            tree_need.0.saturating_add(receipt_need.0),
+            tree_need.1 + receipt_need.1,
+        );
+        check(SpaceTarget::Tree, tree_stat, sum)?;
+    } else {
+        check(SpaceTarget::Tree, tree_stat, tree_need)?;
+        check(SpaceTarget::Receipts, receipt_stat, receipt_need)?;
+    }
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FaultPoint {
+/// Declare `FaultPoint` and, for tests, `FaultPoint::ALL` from one list, so
+/// the list cannot miss a point.
+macro_rules! fault_points {
+    ($($(#[$doc:meta])* $point:ident,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum FaultPoint {
+            $($(#[$doc])* $point,)*
+        }
+
+        #[cfg(test)]
+        impl FaultPoint {
+            pub(crate) const ALL: &[FaultPoint] = &[$(FaultPoint::$point,)*];
+        }
+    };
+}
+
+fault_points! {
     AfterPreparedReceiptHook,
     SetupReady,
     FencePublished,
@@ -5061,6 +6345,19 @@ enum FaultPoint {
     BeforeTerminalRename,
     AfterTerminalRename,
     RootFsync,
+    /// Any receipt write, the prepared receipt after the fence first.
+    ReceiptWrite,
+}
+
+#[cfg(test)]
+impl FaultPoint {
+    /// The point whose `Debug` name is `name`.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|point| format!("{point:?}") == name)
+    }
 }
 
 fn atomic_write_boundary(boundary: AtomicWriteBoundary) -> Result<(), String> {
@@ -5117,6 +6414,18 @@ fn fault(point: FaultPoint) -> anyhow::Result<()> {
 
 #[cfg(test)]
 thread_local! { static TEST_FAULT: RefCell<Option<(FaultPoint, usize)>> = const { RefCell::new(None) }; }
+
+/// Fail `point` with ENOSPC on its `skip + 1`th pass on this thread, once.
+#[cfg(test)]
+pub(crate) fn fail_at_for_test(point: FaultPoint, skip: usize) {
+    TEST_FAULT.with(|fault| *fault.borrow_mut() = Some((point, skip)));
+}
+
+/// SIGKILL this process at `point` on its `skip + 1`th pass on this thread.
+#[cfg(test)]
+pub(crate) fn kill_at_for_test(point: FaultPoint, skip: usize) {
+    TEST_KILL.with(|kill| *kill.borrow_mut() = Some((point, skip)));
+}
 
 #[cfg(test)]
 pub(crate) fn fail_after_prepared_for_test() {
@@ -5232,6 +6541,36 @@ mod tests {
             after,
             validate,
         )
+    }
+
+    /// The failure a receipt keeps for a graph that no longer validates
+    /// holds a TOML syntax error's line number, not the config line it
+    /// quotes.
+    #[test]
+    fn a_graph_failure_holds_no_quoted_config_line() {
+        use crate::config::error::{ConfigError, ErrorContext};
+        let reason = "toml parse error: TOML parse error at line 4, column 22\n  |\n\
+                      4 | note = \"marker-7f3a\" oops\n  |                      ^\n\
+                      expected newline";
+        let error = graph_validation_error(vec![ConfigError::Parse(ErrorContext::new(reason))]);
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("RevisionConflict: effective policy graph no longer validates: "),
+            "{text}"
+        );
+        assert!(!text.contains("marker-7f3a"), "{text}");
+        assert!(text.contains("line 4"), "{text}");
+    }
+
+    #[test]
+    fn transaction_identity_refuses_bidi_marks() {
+        for mark in ['\u{061C}', '\u{200F}', '\u{202E}', '\u{2066}'] {
+            let actor = format!("mcp:cred{mark}1");
+            let error = validate_request_fields([actor.as_str(), "req", "mcp", "op"], b"", 5, 5)
+                .unwrap_err();
+            assert_eq!(error.to_string(), "invalid transaction identity");
+        }
+        validate_request_fields(["mcp:cred-1", "req", "mcp", "op"], b"", 5, 5).unwrap();
     }
 
     fn apply(
@@ -5969,16 +7308,25 @@ mod tests {
             b"external.example\n",
         )
         .unwrap();
-        assert!(apply(
+        let error = apply(
             &guard,
             &fixture.request(),
             &fixture.before,
             &fixture.after,
-            || Ok(())
+            || Ok(()),
         )
-        .unwrap_err()
-        .to_string()
-        .contains("RevisionConflict"));
+        .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(PreIntentRefusal::Revision(reason)) if reason.ends_with("packs/old.txt")
+            ),
+            "{error:#}"
+        );
+        assert!(
+            error.to_string().starts_with("RevisionConflict: "),
+            "{error}"
+        );
         assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
     }
 
@@ -6053,7 +7401,13 @@ mod tests {
         let owner = tree.identity.owner_metadata(tree.root).unwrap();
         let store = open_store(tree, &owner, false).unwrap().unwrap();
         assert!(test_receipts(&guard)
-            .admit(tree, &store, unix_seconds().unwrap(), 1)
+            .admit(
+                tree,
+                &store,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                1
+            )
             .unwrap_err()
             .to_string()
             .starts_with("IdempotencyStoreFull:"));
@@ -6098,6 +7452,27 @@ mod tests {
             *receipt
         );
         assert_eq!(recover_active(&guard).unwrap(), RecoveryOutcome::Absent);
+    }
+
+    /// The promoted tree of an unfinished transaction is on disk here, and the
+    /// fence keeps every capture away from it until recovery has undone it.
+    #[test]
+    fn no_copy_can_be_taken_of_a_transaction_that_recovery_undoes() {
+        let fixture = Fixture::new();
+        {
+            let guard = fixture.guard();
+            let transaction = fixture.prepare(&guard);
+            with_fault(FaultPoint::AfterPromotion, 4, || transaction.commit()).unwrap();
+        }
+        assert!(super::super::write_lock::acquire_for_read(&fixture.master()).is_err());
+        let guard = fixture.guard();
+        let RecoveryOutcome::Recovered(receipt) = recover_active(&guard).unwrap() else {
+            panic!("expected recovery");
+        };
+        assert_eq!(receipt.persistence, Persistence::Aborted);
+        fixture.assert_inventory(&fixture.before);
+        drop(guard);
+        assert!(super::super::write_lock::acquire_for_read(&fixture.master()).is_ok());
     }
 
     #[test]
@@ -6564,6 +7939,112 @@ mod tests {
         assert_eq!(fs::read(&master).unwrap(), before_master);
         assert_eq!(fs::metadata(&orphan).unwrap().ino(), orphan_inode);
         assert_eq!(fs::read(&orphan).unwrap(), b"orphan.example\n");
+    }
+
+    /// A commit checks its graph without logging the validator warnings;
+    /// the boot or reload that loads the graph logs them.
+    #[test]
+    fn schema5_commit_validates_its_graph_without_logging_its_warnings() {
+        let root = tempfile::tempdir().unwrap();
+        let before =
+            schema5_inventory(include_bytes!("../../tests/fixtures/target-v5/config.toml"));
+        write_schema5_inventory(root.path(), &before);
+        // The unmounted archive list gets a rule that names a public suffix.
+        let mut members = before.members().to_vec();
+        members.retain(|member| member.path() != Path::new("packs/archive.txt"));
+        members.push(
+            PolicyRevisionMember::present(
+                PolicyMemberKind::Pack,
+                PathBuf::from("packs/archive.txt"),
+                b"||com^\n".to_vec(),
+            )
+            .unwrap(),
+        );
+        let after = PolicyRevisionInventory::new(members).unwrap();
+        let master = root.path().join("config.toml");
+        let guard = super::super::write_lock::acquire_for_migration(&master).unwrap();
+        let request = TransactionRequest {
+            request_id: "schema5-quiet".into(),
+            actor: "operator".into(),
+            origin: "offline".into(),
+            operation: "edit".into(),
+            payload: Vec::new(),
+            expected_revision: before.revision(),
+            source_schema: 5,
+            target_schema: 5,
+        };
+        let warns = |events: Vec<(tracing::Level, String)>| -> Vec<String> {
+            events
+                .into_iter()
+                .filter(|(level, _)| *level == tracing::Level::WARN)
+                .map(|(_, message)| message)
+                .collect()
+        };
+
+        crate::common::log_capture::arm_log_capture();
+        let receipt = apply(&guard, &request, &before, &after, || Ok(())).unwrap();
+        let committed = warns(crate::common::log_capture::take_log_capture());
+        assert_eq!(receipt.persistence, Persistence::Committed);
+        assert_eq!(committed, Vec::<String>::new());
+        drop(guard);
+
+        let warning = "custom list archive: rule ||com^ names com, which has no registrable";
+        crate::common::log_capture::arm_log_capture();
+        let (loaded, collected) = crate::config::loader::load_current_config_emitting_collect(
+            &master,
+            time::OffsetDateTime::now_utc(),
+        );
+        let booted = warns(crate::common::log_capture::take_log_capture());
+        loaded.unwrap();
+        assert!(
+            collected.iter().any(|line| line.starts_with(warning)),
+            "{collected:?}"
+        );
+        assert!(
+            booted.iter().any(|line| line.starts_with(warning)),
+            "{booted:?}"
+        );
+    }
+
+    /// The quiet graph check still refuses a graph that does not validate:
+    /// the commit is left uncertain, and recovery restores the before image.
+    #[test]
+    fn schema5_commit_refuses_a_graph_that_does_not_validate() {
+        let root = tempfile::tempdir().unwrap();
+        let before_master = include_bytes!("../../tests/fixtures/target-v5/config.toml");
+        let after_master = String::from_utf8(before_master.to_vec()).unwrap().replace(
+            "default_profile = \"streaming\"",
+            "default_profile = \"missing\"",
+        );
+        let before = schema5_inventory(before_master);
+        let after = schema5_inventory(after_master.as_bytes());
+        write_schema5_inventory(root.path(), &before);
+        let master = root.path().join("config.toml");
+        let guard = super::super::write_lock::acquire_for_migration(&master).unwrap();
+        let request = TransactionRequest {
+            request_id: "schema5-invalid".into(),
+            actor: "operator".into(),
+            origin: "offline".into(),
+            operation: "edit".into(),
+            payload: Vec::new(),
+            expected_revision: before.revision(),
+            source_schema: 5,
+            target_schema: 5,
+        };
+        let receipt = apply(&guard, &request, &before, &after, || Ok(())).unwrap();
+        assert_eq!(receipt.persistence, Persistence::DurabilityUncertain);
+        let failure = receipt.failure.as_deref().unwrap_or_default();
+        assert!(
+            failure.starts_with(
+                "RevisionConflict: effective schema-5 policy graph no longer validates"
+            ),
+            "{failure}"
+        );
+        assert!(matches!(
+            recover_active(&guard).unwrap(),
+            RecoveryOutcome::Recovered(_)
+        ));
+        assert_eq!(fs::read(&master).unwrap(), before_master);
     }
 
     #[test]
@@ -7439,7 +8920,10 @@ mod tests {
             super::recover_active(&guard, &receipts).unwrap(),
             RecoveryOutcome::Absent
         );
-        assert!(super::recover_active(&foreign_guard, &foreign_receipts).is_err());
+        assert!(receipts.read(&key, guard.tree_io()).unwrap().is_none());
+        assert!(foreign_receipts
+            .read(&key, foreign_guard.tree_io())
+            .is_err());
         assert!(super::recover_active(&guard, &foreign_receipts)
             .unwrap_err()
             .to_string()
@@ -7609,7 +9093,9 @@ mod tests {
         let key = request_key("operator-1", "request-1");
         let record = receipts.read(&key, tree).unwrap().unwrap();
         assert_ne!(record.tree.device, tree.root.metadata().unwrap().dev());
-        receipts.admit(tree, &undo, record.retain_until, 1).unwrap();
+        receipts
+            .admit(tree, &undo, record.retain_until, ActorClass::Operator, 1)
+            .unwrap();
         assert!(receipts.read(&key, tree).unwrap().is_none());
         assert!(inspect_at(&undo, OsStr::new(&key)).unwrap().is_none());
     }
@@ -7761,13 +9247,346 @@ mod tests {
         let record = receipts.read(&key, tree).unwrap().unwrap();
         assert!(record.retain_until >= receipt.created_unix_seconds + MIN_RETENTION_SECONDS);
         assert!(receipts
-            .admit(tree, &undo, record.retain_until - 1, 1)
+            .admit(
+                tree,
+                &undo,
+                record.retain_until - 1,
+                ActorClass::Operator,
+                1
+            )
             .is_err());
         assert!(receipts.read(&key, tree).unwrap().is_some());
-        receipts.admit(tree, &undo, record.retain_until, 1).unwrap();
+        receipts
+            .admit(tree, &undo, record.retain_until, ActorClass::Operator, 1)
+            .unwrap();
         assert!(receipts.read(&key, tree).unwrap().is_none());
         assert!(inspect_at(&undo, OsStr::new(&key)).unwrap().is_none());
         fixture.assert_inventory(&fixture.after);
+    }
+
+    /// Write `name` into the receipt namespace of `test_receipts` as the
+    /// daemon would, 0600, and return its path.
+    fn write_receipt_member(
+        guard: &MigrationWriteLock,
+        receipts: &ReceiptStore,
+        name: &str,
+        bytes: &[u8],
+    ) -> PathBuf {
+        write_new(&receipts.directory, name, bytes, &receipts.owner).unwrap();
+        guard
+            .tree_io()
+            .identity
+            .root
+            .join("node-data")
+            .join(RECEIPT_DIR)
+            .join(master_namespace(guard.canonical_master()))
+            .join(name)
+    }
+
+    #[test]
+    fn corrupt_receipt_is_skipped_by_admission_and_named() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let tree = guard.tree_io();
+        let receipts = test_receipts(&guard);
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let undo = open_store(tree, &owner, true).unwrap().unwrap();
+        let corrupt =
+            write_receipt_member(&guard, &receipts, &format!("{}.json", "a".repeat(64)), b"{");
+
+        let skipped = receipts
+            .admit(
+                tree,
+                &undo,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                2,
+            )
+            .unwrap()
+            .skipped;
+        assert_eq!(skipped, vec![corrupt.clone()]);
+        assert!(corrupt.exists());
+        assert_eq!(
+            fixture.prepare(&guard).commit().unwrap().persistence,
+            Persistence::Committed
+        );
+        assert!(corrupt.exists());
+    }
+
+    #[test]
+    fn unexpected_receipt_member_is_skipped_and_named() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let tree = guard.tree_io();
+        let receipts = test_receipts(&guard);
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let undo = open_store(tree, &owner, true).unwrap().unwrap();
+        let stray = write_receipt_member(&guard, &receipts, "stray.txt", b"stray");
+        let stage = write_receipt_member(&guard, &receipts, "not-a-key.next", b"stage");
+
+        let skipped = receipts
+            .admit(
+                tree,
+                &undo,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                3,
+            )
+            .unwrap()
+            .skipped;
+        assert_eq!(skipped, vec![stage.clone(), stray.clone()]);
+        assert!(stray.exists() && stage.exists());
+        assert_eq!(
+            super::lookup_operation_receipt(&guard, &receipts, "operator-1", &"0".repeat(32))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn corrupt_receipt_does_not_block_recover_active() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        let committed = fixture.prepare(&guard).commit().unwrap();
+        let corrupt =
+            write_receipt_member(&guard, &receipts, &format!("{}.json", "a".repeat(64)), b"{");
+
+        assert_eq!(
+            super::recover_active(&guard, &receipts).unwrap(),
+            RecoveryOutcome::Absent
+        );
+        assert!(super::pending_completion_receipts(&guard, &receipts)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            super::lookup_operation_receipt(
+                &guard,
+                &receipts,
+                "operator-1",
+                &committed.transaction_id
+            )
+            .unwrap(),
+            Some(committed)
+        );
+        assert!(corrupt.exists());
+    }
+
+    #[test]
+    fn corrupt_receipt_lookup_of_same_key_fails_naming_file() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        fixture.prepare(&guard).commit().unwrap();
+        let (receipt, _) = record_paths(&fixture, &guard);
+        fs::write(&receipt, b"{").unwrap();
+
+        let error = lookup_receipt(&guard, "operator-1", "request-1").unwrap_err();
+        let path = fs::canonicalize(&receipt).unwrap();
+        assert!(
+            format!("{error:#}").contains(&path.display().to_string()),
+            "{error:#}"
+        );
+        assert!(apply(
+            &guard,
+            &fixture.request(),
+            &fixture.before,
+            &fixture.after,
+            || Ok(())
+        )
+        .is_err());
+        assert_eq!(fs::read(&receipt).unwrap(), b"{");
+    }
+
+    #[test]
+    fn corrupt_receipt_counts_toward_capacity() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let tree = guard.tree_io();
+        let receipts = test_receipts(&guard);
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let undo = open_store(tree, &owner, true).unwrap().unwrap();
+        write_receipt_member(&guard, &receipts, &format!("{}.json", "a".repeat(64)), b"{");
+
+        assert!(receipts
+            .admit(
+                tree,
+                &undo,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                1
+            )
+            .unwrap_err()
+            .to_string()
+            .starts_with("IdempotencyStoreFull:"));
+    }
+
+    #[test]
+    fn malformed_undo_entry_is_skipped_by_budget_with_path() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let tree = guard.tree_io();
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let store = open_store(tree, &owner, true).unwrap().unwrap();
+        let namespace = fs::canonicalize(
+            fixture
+                .root
+                .path()
+                .join(STORE_DIR_NAME)
+                .join(master_namespace(guard.canonical_master())),
+        )
+        .unwrap();
+        let file = namespace.join("a".repeat(64));
+        write_new(&store, &"a".repeat(64), b"not a directory", &owner).unwrap();
+        let open = namespace.join(format!("retired-{}", "b".repeat(64)));
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, Permissions::from_mode(0o755)).unwrap();
+
+        let usage = test_receipts(&guard)
+            .admit(
+                tree,
+                &store,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                1,
+            )
+            .unwrap();
+        assert_eq!(usage.skipped, vec![file.clone(), open.clone()]);
+        assert_eq!(usage.operator, ShareUsage::default());
+        ensure_undo_budget(&usage, 0, 0).unwrap();
+        assert_eq!(
+            fixture.prepare(&guard).commit().unwrap().persistence,
+            Persistence::Committed
+        );
+        assert!(file.exists() && open.exists());
+    }
+
+    #[test]
+    fn failed_expiry_keeps_receipt_live_and_admits() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        fixture.prepare(&guard).commit().unwrap();
+        let tree = guard.tree_io();
+        let receipts = test_receipts(&guard);
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let undo = open_store(tree, &owner, false).unwrap().unwrap();
+        let key = request_key("operator-1", "request-1");
+        let record = receipts.read(&key, tree).unwrap().unwrap();
+        let (_, journal) = record_paths(&fixture, &guard);
+        let undo_dir = fs::canonicalize(journal.parent().unwrap()).unwrap();
+        let unexpected = undo_dir.join("unexpected");
+        fs::write(&unexpected, b"x").unwrap();
+        fs::set_permissions(&unexpected, Permissions::from_mode(0o600)).unwrap();
+
+        assert_eq!(
+            receipts
+                .admit(tree, &undo, record.retain_until, ActorClass::Operator, 2)
+                .unwrap()
+                .skipped,
+            vec![undo_dir.clone()]
+        );
+        assert!(receipts.read(&key, tree).unwrap().is_some());
+        assert!(unexpected.exists());
+        assert!(receipts
+            .admit(tree, &undo, record.retain_until, ActorClass::Operator, 1)
+            .unwrap_err()
+            .to_string()
+            .starts_with("IdempotencyStoreFull:"));
+    }
+
+    /// Commit one write and leave its receipt an unsettled operator-rule
+    /// receipt with a Pending activation. Returns its key and retention.
+    fn commit_unsettled(
+        fixture: &Fixture,
+        guard: &MigrationWriteLock,
+        audit_pending: bool,
+    ) -> (String, u64) {
+        fixture.prepare(guard).commit().unwrap();
+        let receipts = test_receipts(guard);
+        let key = request_key("operator-1", "request-1");
+        let mut record = receipts.read(&key, guard.tree_io()).unwrap().unwrap();
+        record.receipt.operator_plan_hash = Some("a".repeat(64));
+        record.receipt.audit_pending = audit_pending;
+        record.receipt.activation.state = ReceiptActivationState::Pending;
+        receipts.write_record(&key, &record).unwrap();
+        (key, record.retain_until)
+    }
+
+    #[test]
+    fn pending_activation_expires_after_24h_grace() {
+        assert_eq!(ACTIVATION_GRACE_SECONDS, 86_400);
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let (key, retain_until) = commit_unsettled(&fixture, &guard, false);
+        let tree = guard.tree_io();
+        let receipts = test_receipts(&guard);
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let undo = open_store(tree, &owner, false).unwrap().unwrap();
+        let deadline = retain_until + ACTIVATION_GRACE_SECONDS;
+
+        receipts
+            .admit(tree, &undo, deadline - 1, ActorClass::Operator, 2)
+            .unwrap();
+        assert!(receipts.read(&key, tree).unwrap().is_some());
+        assert!(inspect_at(&undo, OsStr::new(&key)).unwrap().is_some());
+        receipts
+            .admit(tree, &undo, deadline + 1, ActorClass::Operator, 2)
+            .unwrap();
+        assert!(receipts.read(&key, tree).unwrap().is_none());
+        assert!(inspect_at(&undo, OsStr::new(&key)).unwrap().is_none());
+    }
+
+    #[test]
+    fn audit_pending_receipt_never_expires_by_time() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let (key, _) = commit_unsettled(&fixture, &guard, true);
+        let tree = guard.tree_io();
+        let receipts = test_receipts(&guard);
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let undo = open_store(tree, &owner, false).unwrap().unwrap();
+        let mut record = receipts.read(&key, tree).unwrap().unwrap();
+        for state in [
+            ReceiptActivationState::Pending,
+            ReceiptActivationState::Applied,
+        ] {
+            record.receipt.activation.state = state;
+            receipts.write_record(&key, &record).unwrap();
+            receipts
+                .admit(tree, &undo, u64::MAX, ActorClass::Operator, 2)
+                .unwrap();
+            assert!(receipts.read(&key, tree).unwrap().is_some(), "{state:?}");
+            assert!(inspect_at(&undo, OsStr::new(&key)).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn store_full_names_unsettled_receipts() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        commit_unsettled(&fixture, &guard, true);
+        let tree = guard.tree_io();
+        let receipts = test_receipts(&guard);
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let undo = open_store(tree, &owner, false).unwrap().unwrap();
+        let path = fs::canonicalize(record_paths(&fixture, &guard).0).unwrap();
+
+        let message = receipts
+            .admit(
+                tree,
+                &undo,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                1,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(message.starts_with("IdempotencyStoreFull:"), "{message}");
+        assert!(
+            message.contains("1 receipts await completion (1 audit pending, 1 activation pending)"),
+            "{message}"
+        );
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("audit.log"), "{message}");
     }
 
     #[test]
@@ -8040,46 +9859,13 @@ mod tests {
             &PathBuf::from(root).join("config.toml"),
         )
         .unwrap();
-        let point = match std::env::var("WARDEN_POLICY_CRASH_POINT").unwrap().as_str() {
-            "SetupReady" => FaultPoint::SetupReady,
-            "FencePublished" => FaultPoint::FencePublished,
-            "SetupCleanupPublished" => FaultPoint::SetupCleanupPublished,
-            "SetupCleanupMemberUnlinked" => FaultPoint::SetupCleanupMemberUnlinked,
-            "JournalRename" => FaultPoint::JournalRename,
-            "JournalFsync" => FaultPoint::JournalFsync,
-            "BeforeBlobFsync" => FaultPoint::BeforeBlobFsync,
-            "AfterBlobFsync" => FaultPoint::AfterBlobFsync,
-            "BeforePromotion" => FaultPoint::BeforePromotion,
-            "AfterStagingLink" => FaultPoint::AfterStagingLink,
-            "AfterPromotion" => FaultPoint::AfterPromotion,
-            "BeforeAnonymousInodeFsync" => FaultPoint::BeforeAnonymousInodeFsync,
-            "AfterAnonymousInodeFsync" => FaultPoint::AfterAnonymousInodeFsync,
-            "BeforeStagingLink" => FaultPoint::BeforeStagingLink,
-            "BeforeStagingLinkParentFsync" => FaultPoint::BeforeStagingLinkParentFsync,
-            "AfterStagingLinkParentFsync" => FaultPoint::AfterStagingLinkParentFsync,
-            "BeforePromotionRename" => FaultPoint::BeforePromotionRename,
-            "AfterPromotionRename" => FaultPoint::AfterPromotionRename,
-            "BeforePostRenameParentFsync" => FaultPoint::BeforePostRenameParentFsync,
-            "AfterPostRenameParentFsync" => FaultPoint::AfterPostRenameParentFsync,
-            "BeforeRollbackStageLink" => FaultPoint::BeforeRollbackStageLink,
-            "AfterRollbackStageLink" => FaultPoint::AfterRollbackStageLink,
-            "BeforeRollbackStageUnlink" => FaultPoint::BeforeRollbackStageUnlink,
-            "AfterRollbackStageUnlink" => FaultPoint::AfterRollbackStageUnlink,
-            "RollbackReady" => FaultPoint::RollbackReady,
-            "BeforeRollbackRestoreRename" => FaultPoint::BeforeRollbackRestoreRename,
-            "AfterRollbackRestoreRename" => FaultPoint::AfterRollbackRestoreRename,
-            "BeforeRollbackRestoreParentFsync" => FaultPoint::BeforeRollbackRestoreParentFsync,
-            "AfterRollbackRestoreParentFsync" => FaultPoint::AfterRollbackRestoreParentFsync,
-            "BeforeTerminalRename" => FaultPoint::BeforeTerminalRename,
-            "AfterTerminalRename" => FaultPoint::AfterTerminalRename,
-            "RootFsync" => FaultPoint::RootFsync,
-            _ => panic!("unknown crash point"),
-        };
+        let point = FaultPoint::named(&std::env::var("WARDEN_POLICY_CRASH_POINT").unwrap())
+            .expect("unknown crash point");
         let skip = std::env::var("WARDEN_POLICY_CRASH_SKIP")
             .unwrap()
             .parse()
             .unwrap();
-        TEST_KILL.with(|kill| *kill.borrow_mut() = Some((point, skip)));
+        kill_at_for_test(point, skip);
         if std::env::var("WARDEN_POLICY_CRASH_RECOVER").unwrap() == "1" {
             recover_active(&guard).unwrap();
         } else if std::env::var("WARDEN_POLICY_CRASH_REPAIR").unwrap() == "1" {
@@ -8097,6 +9883,66 @@ mod tests {
             .unwrap();
         }
         panic!("requested crash point was not reached");
+    }
+
+    #[test]
+    fn every_fault_point_is_armable_by_name() {
+        for point in FaultPoint::ALL {
+            assert_eq!(FaultPoint::named(&format!("{point:?}")), Some(*point));
+        }
+        assert!(FaultPoint::ALL.contains(&FaultPoint::ReceiptWrite));
+        assert_eq!(FaultPoint::named("NoSuchPoint"), None);
+    }
+
+    #[test]
+    fn receipt_write_failure_after_fence_recovers_to_before() {
+        let fixture = Fixture::new();
+        {
+            let guard = fixture.guard();
+            fail_at_for_test(FaultPoint::ReceiptWrite, 0);
+            let error = apply(
+                &guard,
+                &fixture.request(),
+                &fixture.before,
+                &fixture.after,
+                || Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error),
+                Some(libc::ENOSPC),
+                "{error:#}"
+            );
+            assert!(fixture.root.path().join(TXN_DIR_NAME).exists());
+            fixture.assert_inventory(&fixture.before);
+        }
+        let guard = fixture.guard();
+        // No receipt published, so recovery removes the setup.
+        assert_eq!(
+            recover_active(&guard).unwrap(),
+            RecoveryOutcome::SetupRemoved
+        );
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+        fixture.assert_inventory(&fixture.before);
+        assert_eq!(
+            lookup_receipt(&guard, "operator-1", "request-1").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn receipt_write_kill_after_fence_recovers_to_before() {
+        let fixture = Fixture::new();
+        child_crash(fixture.root.path(), FaultPoint::ReceiptWrite, 0, false);
+        assert!(fixture.root.path().join(TXN_DIR_NAME).exists());
+        let guard = fixture.guard();
+        assert_eq!(
+            recover_active(&guard).unwrap(),
+            RecoveryOutcome::SetupRemoved
+        );
+        fixture.assert_inventory(&fixture.before);
     }
 
     #[test]
@@ -8425,6 +10271,74 @@ mod tests {
         unpublished_recovers_after_identical_rename_save(1, "prepared");
     }
 
+    #[test]
+    fn unpublished_setup_recovery_removes_stale_receipt_stage() {
+        let fixture = Fixture::new();
+        {
+            let guard = fixture.guard();
+            assert!(with_fault(FaultPoint::JournalFsync, 0, || prepare(
+                &guard,
+                &fixture.request(),
+                &fixture.before,
+                &fixture.after,
+                || Ok(())
+            ))
+            .is_err());
+        }
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        let stage = write_receipt_member(
+            &guard,
+            &receipts,
+            &format!("{}.next", request_key("operator-1", "request-1")),
+            b"{}",
+        );
+
+        assert_eq!(
+            super::recover_active(&guard, &receipts).unwrap(),
+            RecoveryOutcome::SetupRemoved
+        );
+        assert!(!stage.exists());
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+        fixture.assert_inventory(&fixture.before);
+    }
+
+    #[test]
+    fn repair_undo_cap_refuses_operator_and_exempts_migration() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_undo_cap_for_test(None);
+            }
+        }
+        for origin in ["cli", "migration"] {
+            let fixture = Fixture::new();
+            let guard = fixture.guard();
+            let destinations = RepairDestinationSet::capture(&guard, &fixture.after).unwrap();
+            let request = RepairRequest {
+                origin: origin.into(),
+                ..repair_request(&destinations)
+            };
+            set_undo_cap_for_test(Some(1));
+            let _reset = Reset;
+            match prepare_repair(&test_receipts(&guard), &request, destinations, || Ok(())) {
+                Err(error) if origin == "cli" => {
+                    assert!(format!("{error:#}").contains("UndoStoreFull"), "{error:#}");
+                    assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+                    fixture.assert_inventory(&fixture.before);
+                }
+                Ok(PrepareOutcome::Prepared(transaction)) if origin == "migration" => {
+                    assert_eq!(
+                        transaction.commit().unwrap().persistence,
+                        Persistence::Committed
+                    );
+                }
+                Err(error) => panic!("{origin}: {error:#}"),
+                Ok(_) => panic!("{origin}: unexpected outcome"),
+            }
+        }
+    }
+
     /// Commit one write, then revert it from `origin` under a 1-byte cap.
     fn second_write_under_tiny_cap(origin: &str) -> (Fixture, anyhow::Result<BaseReceipt>) {
         struct Reset;
@@ -8496,6 +10410,354 @@ mod tests {
         assert_eq!(MAX_UNDO_BYTES, 2 << 30);
     }
 
+    #[test]
+    fn pre_intent_refusals_are_typed() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let mut request = fixture.request();
+        request.expected_revision = fixture.after.revision();
+        let error =
+            apply(&guard, &request, &fixture.before, &fixture.after, || Ok(())).unwrap_err();
+        assert!(
+            matches!(error.downcast_ref(), Some(PreIntentRefusal::Revision(_))),
+            "{error:#}"
+        );
+        assert_eq!(error.to_string(), "RevisionConflict: stale base revision");
+
+        let destinations = RepairDestinationSet::capture(&guard, &fixture.after).unwrap();
+        let request = RepairRequest {
+            expected_destinations: RepairDestinationRevision("0".repeat(64)),
+            ..repair_request(&destinations)
+        };
+        let Err(error) = prepare_repair(&test_receipts(&guard), &request, destinations, || Ok(()))
+        else {
+            panic!("a stale repair destination set must refuse");
+        };
+        assert!(
+            matches!(error.downcast_ref(), Some(PreIntentRefusal::Revision(_))),
+            "{error:#}"
+        );
+
+        let destinations = RepairDestinationSet::capture(&guard, &fixture.after).unwrap();
+        let request = repair_request(&destinations);
+        let changed = fixture.root.path().join("packs/new.txt");
+        fs::write(&changed, b"external.example\n").unwrap();
+        let Err(error) = prepare_repair(&test_receipts(&guard), &request, destinations, || Ok(()))
+        else {
+            panic!("a changed repair destination must refuse");
+        };
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(PreIntentRefusal::Revision(reason)) if reason.ends_with("packs/new.txt")
+            ),
+            "{error:#}"
+        );
+        fs::remove_file(changed).unwrap();
+
+        set_undo_cap_for_test(Some(1));
+        let error = apply(
+            &guard,
+            &fixture.request(),
+            &fixture.before,
+            &fixture.after,
+            || Ok(()),
+        )
+        .unwrap_err();
+        set_undo_cap_for_test(None);
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(PreIntentRefusal::UndoCapacity(_))
+            ),
+            "{error:#}"
+        );
+        assert!(error.to_string().starts_with("UndoStoreFull: "), "{error}");
+
+        fixture.prepare(&guard).commit().unwrap();
+        let tree = guard.tree_io();
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let store = open_store(tree, &owner, false).unwrap().unwrap();
+        let error = test_receipts(&guard)
+            .admit(
+                tree,
+                &store,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                1,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(PreIntentRefusal::ReceiptCapacity(_))
+            ),
+            "{error:#}"
+        );
+        assert!(
+            error.to_string().starts_with("IdempotencyStoreFull: "),
+            "{error}"
+        );
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    /// 10 GiB and a million inodes: the reserve is 1 % of each.
+    fn space(free_bytes: u64, free_inodes: u64) -> SpaceStat {
+        SpaceStat {
+            device: 1,
+            free_bytes,
+            total_bytes: 10 * GIB,
+            free_inodes,
+            total_inodes: 1_000_000,
+        }
+    }
+
+    /// Filesystem sizes and their byte reserve: 1 %, the 64 MiB floor and
+    /// the 1 GiB ceiling.
+    const BYTE_RESERVES: [(u64, u64); 3] =
+        [(10 * GIB, 10 * GIB / 100), (GIB, 64 << 20), (1 << 40, GIB)];
+
+    /// Inode counts and their reserve: 1 % and the 1024 floor.
+    const INODE_RESERVES: [(u64, u64); 2] = [(1_000_000, 10_000), (50_000, 1024)];
+
+    #[test]
+    fn space_verdict_refuses_one_byte_below_reserve() {
+        for (total_bytes, reserve) in BYTE_RESERVES {
+            let stat = SpaceStat {
+                total_bytes,
+                ..space(reserve + 99, u64::MAX)
+            };
+            let shortfall = space_verdict(stat, 100, 1).unwrap_err();
+            assert_eq!(shortfall.reserve_bytes, reserve, "{total_bytes}");
+        }
+    }
+
+    #[test]
+    fn space_verdict_admits_at_reserve() {
+        for (total_bytes, reserve) in BYTE_RESERVES {
+            let stat = SpaceStat {
+                total_bytes,
+                ..space(reserve + 100, u64::MAX)
+            };
+            assert_eq!(space_verdict(stat, 100, 1), Ok(()), "{total_bytes}");
+        }
+    }
+
+    #[test]
+    fn space_verdict_refuses_one_inode_below_reserve() {
+        for (total_inodes, reserve) in INODE_RESERVES {
+            let stat = SpaceStat {
+                total_inodes,
+                ..space(u64::MAX, reserve + 9)
+            };
+            let shortfall = space_verdict(stat, 0, 10).unwrap_err();
+            assert_eq!(shortfall.reserve_inodes, reserve, "{total_inodes}");
+        }
+    }
+
+    #[test]
+    fn space_verdict_admits_at_inode_reserve() {
+        for (total_inodes, reserve) in INODE_RESERVES {
+            let stat = SpaceStat {
+                total_inodes,
+                ..space(u64::MAX, reserve + 10)
+            };
+            assert_eq!(space_verdict(stat, 0, 10), Ok(()), "{total_inodes}");
+        }
+    }
+
+    #[test]
+    fn space_verdict_skips_inodes_when_fs_reports_none() {
+        let stat = SpaceStat {
+            total_inodes: 0,
+            ..space(u64::MAX, 0)
+        };
+        assert_eq!(space_verdict(stat, 0, 10), Ok(()));
+        let shortfall = space_verdict(
+            SpaceStat {
+                free_bytes: 0,
+                ..stat
+            },
+            1,
+            10,
+        )
+        .unwrap_err();
+        assert_eq!(shortfall.reserve_inodes, 0);
+        assert!(!shortfall.to_string().contains("inodes"), "{shortfall}");
+    }
+
+    /// Report fixed space for both filesystems until dropped.
+    struct SpaceOverride;
+
+    impl SpaceOverride {
+        fn set(tree: SpaceStat, receipts: SpaceStat) -> Self {
+            set_space_for_test(SpaceTarget::Tree, Some(tree));
+            set_space_for_test(SpaceTarget::Receipts, Some(receipts));
+            Self
+        }
+    }
+
+    impl Drop for SpaceOverride {
+        fn drop(&mut self) {
+            set_space_for_test(SpaceTarget::Tree, None);
+            set_space_for_test(SpaceTarget::Receipts, None);
+        }
+    }
+
+    fn space_refusal(error: &anyhow::Error) -> (SpaceTarget, &Path) {
+        match error.downcast_ref() {
+            Some(PreIntentRefusal::Space {
+                filesystem, path, ..
+            }) => (*filesystem, path),
+            _ => panic!("not a space refusal: {error:#}"),
+        }
+    }
+
+    /// Plenty on the tree, nothing on a receipt store on another device.
+    fn full_receipt_store() -> SpaceOverride {
+        SpaceOverride::set(
+            space(u64::MAX, u64::MAX),
+            SpaceStat {
+                device: 2,
+                ..space(0, u64::MAX)
+            },
+        )
+    }
+
+    #[test]
+    fn space_refusal_names_path_and_amounts() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let _space = SpaceOverride::set(space(1, 2), space(u64::MAX, u64::MAX));
+        let error = apply(
+            &guard,
+            &fixture.request(),
+            &fixture.before,
+            &fixture.after,
+            || Ok(()),
+        )
+        .unwrap_err();
+        let root = &guard.tree_io().identity.root;
+        assert_eq!(space_refusal(&error), (SpaceTarget::Tree, root.as_path()));
+        let message = error.to_string();
+        assert!(
+            message.starts_with(&format!(
+                "insufficient transaction space (ENOSPC) on the config tree filesystem at {}: 1 B free, ",
+                root.display()
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                " B needed plus a {} B reserve; 2 inodes free, ",
+                10 * GIB / 100
+            )),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(" needed plus a 10000 reserve"),
+            "{message}"
+        );
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+        fixture.assert_inventory(&fixture.before);
+    }
+
+    #[test]
+    fn receipt_store_full_refuses_before_fence() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let space = full_receipt_store();
+        let error = apply(
+            &guard,
+            &fixture.request(),
+            &fixture.before,
+            &fixture.after,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(space_refusal(&error).0, SpaceTarget::Receipts, "{error:#}");
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+        fixture.assert_inventory(&fixture.before);
+        drop(space);
+        fixture.prepare(&guard).commit().unwrap();
+        fixture.assert_inventory(&fixture.after);
+    }
+
+    #[test]
+    fn receipt_store_full_refuses_repair_before_fence() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let destinations = RepairDestinationSet::capture(&guard, &fixture.after).unwrap();
+        let request = repair_request(&destinations);
+        let _space = full_receipt_store();
+        let Err(error) = prepare_repair(&test_receipts(&guard), &request, destinations, || Ok(()))
+        else {
+            panic!("a full receipt store must refuse the repair");
+        };
+        assert_eq!(space_refusal(&error).0, SpaceTarget::Receipts, "{error:#}");
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+        fixture.assert_inventory(&fixture.before);
+    }
+
+    #[test]
+    fn same_device_checks_summed_need() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        // The tree needs one manifest and the receipt store two: each fits
+        // alone, both do not.
+        let free = 10 * GIB / 100 + 3 * MAX_MANIFEST_BYTES - 1;
+        let other_device = SpaceStat {
+            device: 2,
+            ..space(free, u64::MAX)
+        };
+        let _space = SpaceOverride::set(space(free, u64::MAX), other_device);
+        preflight_space(guard.tree_io(), &receipts, 0, 0, &[]).unwrap();
+        set_space_for_test(SpaceTarget::Receipts, Some(space(free, u64::MAX)));
+        let error = preflight_space(guard.tree_io(), &receipts, 0, 0, &[]).unwrap_err();
+        assert_eq!(space_refusal(&error).0, SpaceTarget::Tree);
+        assert!(
+            error
+                .to_string()
+                .contains(&format!(" {} B needed ", 3 * MAX_MANIFEST_BYTES)),
+            "{error}"
+        );
+        set_space_for_test(SpaceTarget::Tree, Some(space(free + 1, u64::MAX)));
+        set_space_for_test(SpaceTarget::Receipts, Some(space(free + 1, u64::MAX)));
+        preflight_space(guard.tree_io(), &receipts, 0, 0, &[]).unwrap();
+    }
+
+    #[test]
+    fn space_refusal_names_receipt_filesystem() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        let _space = SpaceOverride::set(
+            space(u64::MAX, u64::MAX),
+            SpaceStat {
+                device: 2,
+                ..space(5, 6)
+            },
+        );
+        let error = preflight_space(guard.tree_io(), &receipts, 0, 0, &[]).unwrap_err();
+        assert_eq!(
+            space_refusal(&error),
+            (SpaceTarget::Receipts, receipts.path.as_path())
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "insufficient transaction space (ENOSPC) on the receipt store filesystem at {}: \
+                 5 B free, {} B needed plus a {} B reserve; 6 inodes free, 2 needed plus a 10000 reserve",
+                receipts.path.display(),
+                2 * MAX_MANIFEST_BYTES,
+                10 * GIB / 100
+            )
+        );
+    }
+
     /// After the terminal rename the fence descriptor is the retained undo
     /// journal. A later failure must not write the uncertain receipt into it,
     /// or member evidence never matches the reconciled receipt again.
@@ -8524,5 +10786,2332 @@ mod tests {
             assert!(!evidence.is_empty(), "{point:?}");
             fixture.assert_inventory(&fixture.after);
         }
+    }
+
+    /// Leave a published Prepared fence whose include member was edited after
+    /// publish. Returns the edited path.
+    fn prepared_with_drift(
+        fixture: &Fixture,
+        guard: &MigrationWriteLock,
+        receipts: &ReceiptStore,
+    ) -> PathBuf {
+        let include = fixture.root.path().join("include.toml");
+        let prepared = with_fault(FaultPoint::AfterPreparedReceiptHook, 0, || {
+            super::prepare_with_hook(
+                guard,
+                receipts,
+                &fixture.request(),
+                PolicyRevisionTransition::new(&fixture.before, &fixture.after),
+                ReceiptPreparationContext::default(),
+                || Ok(()),
+                |_| fs::write(&include, b"# operator edit\n").unwrap(),
+            )
+        });
+        assert!(prepared.is_err());
+        include
+    }
+
+    /// Leave a Committed fence whose terminal rename failed.
+    fn committed_fence(fixture: &Fixture) {
+        let guard = fixture.guard();
+        let transaction = fixture.prepare(&guard);
+        let receipt =
+            with_fault(FaultPoint::BeforeTerminalRename, 0, || transaction.commit()).unwrap();
+        assert_eq!(receipt.persistence, Persistence::DurabilityUncertain);
+        let journal: serde_json::Value = serde_json::from_slice(
+            &fs::read(fixture.root.path().join(TXN_DIR_NAME).join(JOURNAL_NAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(journal["phase"], "committed");
+    }
+
+    fn stored_persistence(guard: &MigrationWriteLock, receipts: &ReceiptStore) -> Persistence {
+        receipts
+            .read(&request_key("operator-1", "request-1"), guard.tree_io())
+            .unwrap()
+            .unwrap()
+            .receipt
+            .persistence
+    }
+
+    fn tree_snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut snapshot = BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if fs::symlink_metadata(&path).unwrap().is_dir() {
+                    pending.push(path.clone());
+                    snapshot.insert(path, None);
+                } else {
+                    let bytes = fs::read(&path).unwrap();
+                    snapshot.insert(path, Some(bytes));
+                }
+            }
+        }
+        snapshot
+    }
+
+    #[test]
+    fn abandon_after_member_drift_in_prepared_keeps_current_files() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        let include = prepared_with_drift(&fixture, &guard, &receipts);
+        let refusal = format!(
+            "{:#}",
+            super::recover_active(&guard, &receipts).unwrap_err()
+        );
+        assert!(refusal.contains("member drift"), "{refusal}");
+
+        let receipt = super::abandon_active(&guard, &receipts).unwrap().unwrap();
+        assert_eq!(receipt.persistence, Persistence::Aborted);
+        assert!(!receipt.rollback_restored);
+        assert_eq!(
+            receipt.failure.as_deref(),
+            Some("abandoned: member drift at include.toml")
+        );
+        assert_eq!(fs::read(&include).unwrap(), b"# operator edit\n");
+        for member in fixture.before.members() {
+            if member.path() != Path::new("include.toml") {
+                assert_eq!(
+                    fs::read(fixture.root.path().join(member.path())).unwrap(),
+                    member_bytes(member).unwrap()
+                );
+            }
+        }
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+
+        assert_eq!(
+            super::recover_active(&guard, &receipts).unwrap(),
+            RecoveryOutcome::Absent
+        );
+        let stored = receipts
+            .read(&request_key("operator-1", "request-1"), guard.tree_io())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.receipt.persistence, Persistence::Aborted);
+        assert_eq!(stored.receipt.failure, receipt.failure);
+        let looked_up = lookup_receipt(&guard, "operator-1", "request-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked_up.persistence, Persistence::Aborted);
+        assert_eq!(looked_up.failure, receipt.failure);
+        let stored = receipts
+            .read(&request_key("operator-1", "request-1"), guard.tree_io())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.receipt.failure, receipt.failure);
+    }
+
+    #[test]
+    fn abandon_committed_drift_records_aborted() {
+        let fixture = Fixture::new();
+        committed_fence(&fixture);
+        let include = fixture.root.path().join("include.toml");
+        fs::write(&include, b"# operator edit\n").unwrap();
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        let refusal = format!(
+            "{:#}",
+            super::recover_active(&guard, &receipts).unwrap_err()
+        );
+        assert!(refusal.contains("member drift"), "{refusal}");
+
+        let receipt = super::abandon_active(&guard, &receipts).unwrap().unwrap();
+        assert_eq!(receipt.persistence, Persistence::Aborted);
+        assert!(!receipt.rollback_restored);
+        let failure = receipt.failure.unwrap();
+        assert!(
+            failure.starts_with("abandoned: member drift at ") && failure.contains("include.toml"),
+            "{failure}"
+        );
+        assert_eq!(fs::read(&include).unwrap(), b"# operator edit\n");
+        assert!(fs::read_to_string(fixture.master())
+            .unwrap()
+            .contains("# after"));
+        assert_eq!(
+            super::recover_active(&guard, &receipts).unwrap(),
+            RecoveryOutcome::Absent
+        );
+        assert_eq!(stored_persistence(&guard, &receipts), Persistence::Aborted);
+    }
+
+    #[test]
+    fn abandon_committed_without_drift_records_committed() {
+        let fixture = Fixture::new();
+        committed_fence(&fixture);
+        let fence = fixture.root.path().join(TXN_DIR_NAME);
+        let blob = fs::read_dir(&fence)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap().as_bytes().starts_with(b"a"))
+            .unwrap();
+        let mut bytes = fs::read(&blob).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&blob, bytes).unwrap();
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        let refusal = format!(
+            "{:#}",
+            super::recover_active(&guard, &receipts).unwrap_err()
+        );
+        assert!(refusal.contains("blob digest mismatch"), "{refusal}");
+
+        let receipt = super::abandon_active(&guard, &receipts).unwrap().unwrap();
+        assert_eq!(receipt.persistence, Persistence::Committed);
+        assert!(!receipt.rollback_restored);
+        assert_eq!(receipt.failure, None);
+        fixture.assert_inventory(&fixture.after);
+        assert!(!fence.exists());
+        assert_eq!(
+            super::recover_active(&guard, &receipts).unwrap(),
+            RecoveryOutcome::Absent
+        );
+        assert_eq!(
+            stored_persistence(&guard, &receipts),
+            Persistence::Committed
+        );
+    }
+
+    #[test]
+    fn inspect_active_writes_nothing() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        prepared_with_drift(&fixture, &guard, &receipts);
+        let before = tree_snapshot(fixture.root.path());
+
+        let report = super::inspect_active(&guard, &receipts).unwrap().unwrap();
+        assert_eq!(tree_snapshot(fixture.root.path()), before);
+        assert_eq!(report.phase, "Prepared");
+        assert_eq!(report.receipt.request_id, "request-1");
+        assert_eq!(report.abandon.as_deref(), Some("Aborted"));
+        assert_eq!(report.drift, ["include.toml"]);
+        for member in &report.members {
+            if member.path == "include.toml" {
+                assert_eq!(member.state, MemberState::Foreign);
+                assert_eq!(member.found_digest, Some(hash(b"# operator edit\n")));
+            } else {
+                assert_eq!(member.state, MemberState::MatchesBefore, "{}", member.path);
+            }
+        }
+    }
+
+    #[test]
+    fn abandon_without_fence_reports_nothing() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        assert!(super::inspect_active(&guard, &receipts).unwrap().is_none());
+        assert!(super::abandon_active(&guard, &receipts).unwrap().is_none());
+        fixture.assert_inventory(&fixture.before);
+    }
+
+    #[test]
+    fn abandon_refuses_foreign_owner() {
+        // An unprivileged test cannot chown; the same check refuses a foreign mode.
+        for (fence_mode, journal_mode, reason) in [
+            (
+                0o750,
+                0o600,
+                "unsafe transaction directory ownership or permissions",
+            ),
+            (
+                0o700,
+                0o644,
+                "unsafe transaction file type, owner, mode or size",
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let guard = fixture.guard();
+            let receipts = test_receipts(&guard);
+            prepared_with_drift(&fixture, &guard, &receipts);
+            let fence = fixture.root.path().join(TXN_DIR_NAME);
+            let journal = fs::read(fence.join(JOURNAL_NAME)).unwrap();
+            fs::set_permissions(
+                fence.join(JOURNAL_NAME),
+                Permissions::from_mode(journal_mode),
+            )
+            .unwrap();
+            fs::set_permissions(&fence, Permissions::from_mode(fence_mode)).unwrap();
+
+            let refusal = format!(
+                "{:#}",
+                super::abandon_active(&guard, &receipts).unwrap_err()
+            );
+            assert!(refusal.contains(reason), "{refusal}");
+            assert_eq!(fs::read(fence.join(JOURNAL_NAME)).unwrap(), journal);
+            assert_eq!(stored_persistence(&guard, &receipts), Persistence::Prepared);
+        }
+    }
+
+    #[test]
+    fn abandon_crash_after_terminal_rename_reconciles() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        let include = prepared_with_drift(&fixture, &guard, &receipts);
+        assert!(with_fault(FaultPoint::AfterTerminalRename, 0, || {
+            super::abandon_active(&guard, &receipts)
+        })
+        .is_err());
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+        assert_eq!(stored_persistence(&guard, &receipts), Persistence::Prepared);
+
+        assert_eq!(
+            super::recover_active(&guard, &receipts).unwrap(),
+            RecoveryOutcome::Absent
+        );
+        assert_eq!(stored_persistence(&guard, &receipts), Persistence::Aborted);
+        let stored = receipts
+            .read(&request_key("operator-1", "request-1"), guard.tree_io())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.receipt.failure.as_deref(),
+            Some("abandoned: member drift at include.toml")
+        );
+        assert_eq!(fs::read(&include).unwrap(), b"# operator edit\n");
+    }
+
+    /// Rewrite the phase of the active journal in place. A cleanup phase whose
+    /// rollback copies are gone holds the same records as the terminal phase
+    /// that follows it.
+    fn set_fence_phase(fixture: &Fixture, phase: &str) {
+        let path = fixture.root.path().join(TXN_DIR_NAME).join(JOURNAL_NAME);
+        let mut journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        journal["phase"] = phase.into();
+        fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    }
+
+    fn fence_phase(fixture: &Fixture) -> serde_json::Value {
+        let path = fixture.root.path().join(TXN_DIR_NAME).join(JOURNAL_NAME);
+        serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap()["phase"]
+            .clone()
+    }
+
+    /// The terminal journal an abandon moved into the undo store, checked
+    /// against the stored receipt as every later lookup checks it.
+    fn abandoned_journal(guard: &MigrationWriteLock, receipts: &ReceiptStore) -> Journal {
+        let tree = guard.tree_io();
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let store = open_store(tree, &owner, false).unwrap().unwrap();
+        let key = request_key("operator-1", "request-1");
+        let undo = private_dir(&store, &key, &owner, false).unwrap();
+        let journal = read_journal(&undo, &owner, tree).unwrap();
+        validate_journal_receipt(&journal, receipts.read(&key, tree).unwrap().as_ref()).unwrap();
+        journal
+    }
+
+    #[test]
+    fn abandon_never_regresses_a_durable_commit_or_rollback() {
+        for (case, phase, recorded) in [
+            ("rollback intent", "rolling_back", Phase::Committed),
+            ("rollback ready", "rolling_back", Phase::Committed),
+            (
+                "rollback moved the undo back",
+                "committed",
+                Phase::Committed,
+            ),
+            ("rollback restored", "rollback_cleanup", Phase::RolledBack),
+            ("rollback finished", "rolled_back", Phase::RolledBack),
+            ("abort restored", "abort_cleanup", Phase::Aborted),
+        ] {
+            let fixture = Fixture::new();
+            let guard = fixture.guard();
+            let receipts = test_receipts(&guard);
+            if case == "abort restored" {
+                drop(fixture.prepare(&guard));
+                assert!(with_fault(FaultPoint::BeforeTerminalRename, 0, || {
+                    super::recover_active(&guard, &receipts)
+                })
+                .is_err());
+            } else {
+                fixture.prepare(&guard).commit().unwrap();
+                let point = match case {
+                    "rollback intent" => FaultPoint::JournalFsync,
+                    "rollback ready" => FaultPoint::RollbackReady,
+                    "rollback moved the undo back" => FaultPoint::JournalRename,
+                    _ => FaultPoint::BeforeTerminalRename,
+                };
+                assert!(
+                    with_fault(point, 0, || rollback(&guard, "operator-1", "request-1")).is_err(),
+                    "{case}"
+                );
+            }
+            if phase.ends_with("_cleanup") {
+                set_fence_phase(&fixture, phase);
+            }
+            assert_eq!(fence_phase(&fixture), phase, "{case}");
+            let include = fixture.root.path().join("include.toml");
+            fs::write(&include, b"# operator edit\n").unwrap();
+            let refusal = format!(
+                "{:#}",
+                super::recover_active(&guard, &receipts).unwrap_err()
+            );
+            assert!(refusal.contains("RecoveryConflict"), "{case}: {refusal}");
+
+            let receipt = super::abandon_active(&guard, &receipts)
+                .unwrap_or_else(|error| panic!("{case}: {error:#}"))
+                .unwrap();
+            let persistence = if recorded == Phase::Aborted {
+                Persistence::Aborted
+            } else {
+                Persistence::Committed
+            };
+            assert_eq!(receipt.persistence, persistence, "{case}");
+            assert_eq!(
+                receipt.rollback_restored,
+                recorded == Phase::RolledBack,
+                "{case}"
+            );
+            assert_eq!(
+                receipt.failure.as_deref(),
+                Some("abandoned: member drift at include.toml"),
+                "{case}"
+            );
+            assert_eq!(fs::read(&include).unwrap(), b"# operator edit\n", "{case}");
+            assert_eq!(
+                abandoned_journal(&guard, &receipts).phase,
+                recorded,
+                "{case}"
+            );
+            assert_eq!(
+                super::recover_active(&guard, &receipts).unwrap(),
+                RecoveryOutcome::Absent,
+                "{case}"
+            );
+            assert_eq!(stored_persistence(&guard, &receipts), persistence, "{case}");
+            assert_no_write_stages(fixture.root.path());
+        }
+    }
+
+    #[test]
+    fn abandon_forgets_a_rollback_stage_its_restore_consumed() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        let transaction = fixture.prepare(&guard);
+        with_fault(FaultPoint::AfterPromotion, 2, || transaction.commit()).unwrap();
+        assert!(with_fault(FaultPoint::AfterRollbackRestoreRename, 0, || {
+            super::recover_active(&guard, &receipts)
+        })
+        .is_err());
+        let restored = {
+            let tree = guard.tree_io();
+            let owner = tree.identity.owner_metadata(tree.root).unwrap();
+            let fence = private_dir(tree.root, TXN_DIR_NAME, &owner, false).unwrap();
+            read_journal(&fence, &owner, tree)
+                .unwrap()
+                .members
+                .into_iter()
+                .find(|member| member.restored_inode.is_some() && member.rollback_staging.is_some())
+                .unwrap()
+                .path
+        };
+        let path = fixture.root.path().join(&restored);
+        fs::write(&path, b"# operator edit\n").unwrap();
+        let refusal = format!(
+            "{:#}",
+            super::recover_active(&guard, &receipts).unwrap_err()
+        );
+        assert!(refusal.contains("foreign member"), "{refusal}");
+
+        let receipt = super::abandon_active(&guard, &receipts).unwrap().unwrap();
+        assert_eq!(receipt.persistence, Persistence::Aborted);
+        let failure = receipt.failure.unwrap();
+        assert!(failure.contains(&restored), "{failure}");
+        assert_eq!(fs::read(&path).unwrap(), b"# operator edit\n");
+        assert_eq!(
+            super::recover_active(&guard, &receipts).unwrap(),
+            RecoveryOutcome::Absent
+        );
+        assert_no_write_stages(fixture.root.path());
+    }
+
+    #[test]
+    fn abandon_refuses_an_unreadable_journal_or_another_receipt_store() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let receipts = test_receipts(&guard);
+        prepared_with_drift(&fixture, &guard, &receipts);
+        let other_data = fixture.root.path().join("other-data");
+        fs::create_dir(&other_data).unwrap();
+        let other = ReceiptStore::open(&File::open(&other_data).unwrap(), &guard).unwrap();
+        let before = tree_snapshot(fixture.root.path());
+        let refusal = format!("{:#}", super::abandon_active(&guard, &other).unwrap_err());
+        assert!(refusal.contains("ReceiptStoreMismatch"), "{refusal}");
+        assert_eq!(tree_snapshot(fixture.root.path()), before);
+
+        let journal = fixture.root.path().join(TXN_DIR_NAME).join(JOURNAL_NAME);
+        File::options()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_len(16)
+            .unwrap();
+        let before = tree_snapshot(fixture.root.path());
+        let refusal = format!(
+            "{:#}",
+            super::abandon_active(&guard, &receipts).unwrap_err()
+        );
+        assert!(
+            refusal.contains("invalid migration format discriminator"),
+            "{refusal}"
+        );
+        assert_eq!(tree_snapshot(fixture.root.path()), before);
+    }
+
+    const EDITED_INCLUDE: &str = "# edited include\n";
+
+    /// `before` with only `include.toml` changed: three members have no
+    /// operation.
+    fn include_edit(before: &PolicyRevisionInventory) -> PolicyRevisionInventory {
+        PolicyRevisionInventory::new(
+            before
+                .members()
+                .iter()
+                .map(|member| {
+                    let bytes = if member.path() == Path::new("include.toml") {
+                        EDITED_INCLUDE.as_bytes().to_vec()
+                    } else {
+                        member_bytes(member).unwrap().to_vec()
+                    };
+                    PolicyRevisionMember::present(member.kind(), member.path().to_path_buf(), bytes)
+                        .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    /// Commit the fixture's include edit; returns its receipt and undo directory.
+    fn commit_include_edit(
+        fixture: &Fixture,
+        guard: &MigrationWriteLock,
+    ) -> (BaseReceipt, PathBuf) {
+        let after = include_edit(&fixture.before);
+        let receipt = apply(
+            guard,
+            &fixture.request(),
+            &fixture.before,
+            &after,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(receipt.changed_members, 1);
+        let (_, journal) = record_paths(fixture, guard);
+        (receipt, journal.parent().unwrap().to_path_buf())
+    }
+
+    fn blob_names(dir: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".blob"))
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    fn directory_bytes(dir: &Path) -> u64 {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum()
+    }
+
+    fn changed_member_blobs(journal: &Journal) -> Vec<String> {
+        let mut names = journal
+            .members
+            .iter()
+            .filter(|member| member.operation.is_some())
+            .flat_map(|member| [member.before.as_ref(), member.after.as_ref()])
+            .flatten()
+            .map(|state| state.blob.clone())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    fn fixture_journal(guard: &MigrationWriteLock) -> Journal {
+        let tree = guard.tree_io();
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let store = open_store(tree, &owner, false).unwrap().unwrap();
+        let key = request_key("operator-1", "request-1");
+        read_journal(
+            &private_dir(&store, &key, &owner, false).unwrap(),
+            &owner,
+            tree,
+        )
+        .unwrap()
+    }
+
+    /// Blob bytes a transaction from `before` to `after` stages.
+    fn staged_bytes(before: &PolicyRevisionInventory, after: &PolicyRevisionInventory) -> u64 {
+        before
+            .members()
+            .iter()
+            .chain(after.members())
+            .map(|member| member_bytes(member).unwrap().len() as u64)
+            .sum()
+    }
+
+    /// Apply `before` to `after` as `request-2` under an undo cap one byte
+    /// below `needed`, which refuses before intent, then at `needed`.
+    fn assert_undo_cap_boundary(
+        fixture: &Fixture,
+        guard: &MigrationWriteLock,
+        before: &PolicyRevisionInventory,
+        after: &PolicyRevisionInventory,
+        needed: u64,
+    ) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_undo_cap_for_test(None);
+            }
+        }
+        let _reset = Reset;
+        let request = TransactionRequest {
+            request_id: "request-2".into(),
+            expected_revision: before.revision(),
+            ..fixture.request()
+        };
+        set_undo_cap_for_test(Some(needed - 1));
+        let error = apply(guard, &request, before, after, || Ok(())).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(PreIntentRefusal::UndoCapacity(_))
+            ),
+            "{error:#}"
+        );
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+        fixture.assert_inventory(before);
+        set_undo_cap_for_test(Some(needed));
+        assert_eq!(
+            apply(guard, &request, before, after, || Ok(()))
+                .unwrap()
+                .persistence,
+            Persistence::Committed
+        );
+        fixture.assert_inventory(after);
+    }
+
+    #[test]
+    fn terminal_undo_keeps_only_changed_member_blobs() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let (_, undo) = commit_include_edit(&fixture, &guard);
+        let journal = fixture_journal(&guard);
+        assert_eq!(FORMAT_VERSION, 2);
+        assert_eq!(journal.format_version, FORMAT_VERSION);
+        // The journal still names every member and every blob it planned.
+        assert_eq!(journal.members.len(), fixture.before.members().len());
+        assert!(journal
+            .members
+            .iter()
+            .all(|member| member.before.is_some() && member.after.is_some()));
+        let kept = changed_member_blobs(&journal);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(blob_names(&undo), kept);
+        assert!(undo.join(JOURNAL_NAME).is_file());
+
+        // A schema migration keeps every image for its revision proof.
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let manifest = serde_json::json!({"manifest_version": 1, "kind": "v4_to_v5_migration"});
+        let after = include_edit(&fixture.before);
+        let PrepareOutcome::Prepared(transaction) = super::prepare_with_hook(
+            &guard,
+            &test_receipts(&guard),
+            &fixture.request(),
+            PolicyRevisionTransition::new(&fixture.before, &after),
+            ReceiptPreparationContext {
+                operation_manifest: Some(manifest),
+                ..ReceiptPreparationContext::default()
+            },
+            || Ok(()),
+            |_| {},
+        )
+        .unwrap() else {
+            panic!("unexpected replay");
+        };
+        transaction.commit().unwrap();
+        let (_, journal_path) = record_paths(&fixture, &guard);
+        assert_eq!(
+            blob_names(journal_path.parent().unwrap()).len(),
+            2 * fixture.before.members().len()
+        );
+    }
+
+    #[test]
+    fn thinned_point_validates_and_expires() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let (receipt, undo) = commit_include_edit(&fixture, &guard);
+        assert_eq!(blob_names(&undo).len(), 2);
+
+        assert_eq!(recover_active(&guard).unwrap(), RecoveryOutcome::Absent);
+        assert_eq!(
+            lookup_receipt(&guard, "operator-1", "request-1")
+                .unwrap()
+                .unwrap(),
+            receipt
+        );
+        let receipts = test_receipts(&guard);
+        let (stored, evidence) = lookup_operation_member_evidence(
+            &guard,
+            &receipts,
+            "operator-1",
+            &receipt.transaction_id,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stored, receipt);
+        assert_eq!(evidence.len(), fixture.before.members().len());
+        assert!(evidence
+            .iter()
+            .filter(|member| member.operation.is_none())
+            .all(|member| member.before_digest.is_some()
+                && member.before_digest == member.after_digest));
+        relocate_transactions_settled(&guard).unwrap();
+
+        let tree = guard.tree_io();
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let store = open_store(tree, &owner, false).unwrap().unwrap();
+        let key = request_key("operator-1", "request-1");
+        let record = receipts.read(&key, tree).unwrap().unwrap();
+        receipts
+            .admit(tree, &store, record.retain_until, ActorClass::Operator, 2)
+            .unwrap();
+        assert!(!undo.exists());
+        assert!(receipts.read(&key, tree).unwrap().is_none());
+    }
+
+    #[test]
+    fn rollback_after_thinning_restores_changed_members() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let kept = fixture.root.path().join("packs/kept.txt");
+        let kept_inode = fs::metadata(&kept).unwrap().ino();
+        let (receipt, undo) = commit_include_edit(&fixture, &guard);
+        assert_eq!(blob_names(&undo).len(), 2);
+
+        let RollbackOutcome::Restored(restored) =
+            rollback(&guard, "operator-1", "request-1").unwrap()
+        else {
+            panic!("expected restore");
+        };
+        assert_eq!(restored.transaction_id, receipt.transaction_id);
+        assert!(restored.rollback_restored);
+        fixture.assert_inventory(&fixture.before);
+        assert_eq!(fs::metadata(&kept).unwrap().ino(), kept_inode);
+        assert_eq!(
+            blob_names(&undo),
+            changed_member_blobs(&fixture_journal(&guard))
+        );
+        let (_, evidence) = lookup_operation_member_evidence(
+            &guard,
+            &test_receipts(&guard),
+            "operator-1",
+            &receipt.transaction_id,
+        )
+        .unwrap()
+        .unwrap();
+        let include = evidence
+            .iter()
+            .find(|member| member.operation == Some(MemberOperation::Replace))
+            .unwrap();
+        assert_eq!(include.path, "include.toml");
+        assert_eq!(include.restored_digest, include.before_digest);
+        assert!(matches!(
+            rollback(&guard, "operator-1", "request-1").unwrap(),
+            RollbackOutcome::Restored(_)
+        ));
+    }
+
+    /// A rollback moves the thinned point back into the active fence; a
+    /// crash there leaves a fence without the images of unchanged members.
+    #[test]
+    fn crashed_rollback_of_a_thinned_point_recovers() {
+        for point in [
+            FaultPoint::BeforeRollbackStageLink,
+            FaultPoint::BeforeRollbackRestoreRename,
+            FaultPoint::AfterRollbackRestoreRename,
+            FaultPoint::BeforeRollbackRestoreParentFsync,
+        ] {
+            let fixture = Fixture::new();
+            let guard = fixture.guard();
+            let (receipt, undo) = commit_include_edit(&fixture, &guard);
+            let edited = include_edit(&fixture.before);
+            let crashed = with_fault(point, 0, || rollback(&guard, "operator-1", "request-1"));
+            assert!(crashed.is_err(), "{point:?}");
+            assert!(!undo.exists(), "{point:?}");
+            assert_eq!(
+                blob_names(&fixture.root.path().join(TXN_DIR_NAME)).len(),
+                2,
+                "{point:?}"
+            );
+
+            let RecoveryOutcome::Recovered(recovered) = recover_active(&guard).unwrap() else {
+                panic!("{point:?}: expected a recovered fence");
+            };
+            assert_eq!(recovered.transaction_id, receipt.transaction_id);
+            assert_eq!(recovered.persistence, Persistence::Committed);
+            if point == FaultPoint::BeforeRollbackStageLink {
+                // No member changed before the crash: the point stays committed.
+                assert!(!recovered.rollback_restored);
+                fixture.assert_inventory(&edited);
+            } else {
+                assert!(recovered.rollback_restored, "{point:?}");
+                fixture.assert_inventory(&fixture.before);
+            }
+            assert_eq!(
+                blob_names(&undo),
+                changed_member_blobs(&fixture_journal(&guard)),
+                "{point:?}"
+            );
+            assert_no_write_stages(fixture.root.path());
+        }
+    }
+
+    #[test]
+    fn crash_between_terminal_rename_and_thinning_leaves_valid_point() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let after = include_edit(&fixture.before);
+        let PrepareOutcome::Prepared(transaction) =
+            prepare(&guard, &fixture.request(), &fixture.before, &after, || {
+                Ok(())
+            })
+            .unwrap()
+        else {
+            panic!("unexpected replay");
+        };
+        let uncertain =
+            with_fault(FaultPoint::AfterTerminalRename, 0, || transaction.commit()).unwrap();
+        assert_eq!(uncertain.persistence, Persistence::DurabilityUncertain);
+        let (_, journal) = record_paths(&fixture, &guard);
+        let undo = journal.parent().unwrap().to_path_buf();
+        let full = 2 * fixture.before.members().len();
+        assert_eq!(blob_names(&undo).len(), full);
+
+        let settled = lookup_receipt(&guard, "operator-1", "request-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.persistence, Persistence::Committed);
+        let (_, evidence) = lookup_operation_member_evidence(
+            &guard,
+            &test_receipts(&guard),
+            "operator-1",
+            &settled.transaction_id,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(evidence.len(), fixture.before.members().len());
+        assert_eq!(blob_names(&undo).len(), full);
+        let tree = guard.tree_io();
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let store = open_store(tree, &owner, false).unwrap().unwrap();
+        assert_eq!(
+            undo_directory_bytes(&store, &request_key("operator-1", "request-1"), &owner).unwrap(),
+            directory_bytes(&undo)
+        );
+        fixture.assert_inventory(&after);
+        assert!(matches!(
+            rollback(&guard, "operator-1", "request-1").unwrap(),
+            RollbackOutcome::Restored(_)
+        ));
+        fixture.assert_inventory(&fixture.before);
+    }
+
+    #[test]
+    fn undo_bytes_count_only_changed_members_after_thinning() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let (_, undo) = commit_include_edit(&fixture, &guard);
+        let used = directory_bytes(&undo);
+        let bookkeeping: u64 = [JOURNAL_NAME, SETUP_MARKER]
+            .into_iter()
+            .filter_map(|name| fs::metadata(undo.join(name)).ok())
+            .map(|metadata| metadata.len())
+            .sum();
+        assert_eq!(
+            used,
+            bookkeeping + ("# original include\n".len() + EDITED_INCLUDE.len()) as u64
+        );
+        let tree = guard.tree_io();
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let store = open_store(tree, &owner, false).unwrap().unwrap();
+        assert_eq!(
+            undo_directory_bytes(&store, &request_key("operator-1", "request-1"), &owner).unwrap(),
+            used
+        );
+        let edited = include_edit(&fixture.before);
+        assert_undo_cap_boundary(
+            &fixture,
+            &guard,
+            &edited,
+            &fixture.before,
+            used + staged_bytes(&edited, &fixture.before),
+        );
+    }
+
+    #[test]
+    fn operator_admission_unchanged_at_4095_live() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        fixture.prepare(&guard).commit().unwrap();
+        let (receipt_path, _) = record_paths(&fixture, &guard);
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        // Plain writes without fsync keep 4094 receipts fast to stage.
+        for index in 0..MAX_RECEIPTS - 2 {
+            let request_id = format!("synthetic-{index}");
+            record["receipt"]["request_id"] = request_id.clone().into();
+            let path = receipt_path
+                .with_file_name(format!("{}.json", request_key("operator-1", &request_id)));
+            fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let revert = TransactionRequest {
+            request_id: "request-2".into(),
+            expected_revision: fixture.after.revision(),
+            ..fixture.request()
+        };
+        assert_eq!(
+            apply(&guard, &revert, &fixture.after, &fixture.before, || Ok(()))
+                .unwrap()
+                .persistence,
+            Persistence::Committed
+        );
+        let again = TransactionRequest {
+            request_id: "request-3".into(),
+            ..fixture.request()
+        };
+        let error = apply(&guard, &again, &fixture.before, &fixture.after, || Ok(())).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(PreIntentRefusal::ReceiptCapacity(_))
+            ),
+            "{error:#}"
+        );
+        assert!(error.to_string().starts_with("IdempotencyStoreFull:"));
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+        fixture.assert_inventory(&fixture.before);
+    }
+
+    #[test]
+    fn operator_undo_cap_unchanged_with_usage_scan() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        fixture.prepare(&guard).commit().unwrap();
+        let (_, journal) = record_paths(&fixture, &guard);
+        let used = directory_bytes(journal.parent().unwrap());
+        assert_undo_cap_boundary(
+            &fixture,
+            &guard,
+            &fixture.after,
+            &fixture.before,
+            used + staged_bytes(&fixture.after, &fixture.before),
+        );
+    }
+
+    #[test]
+    fn usage_scan_counts_receipts_and_undo_bytes_per_class() {
+        assert_eq!(actor_class("mcp", "mcp:token-a"), ActorClass::Agent);
+        assert_eq!(actor_class("mcp", "operator-1"), ActorClass::Operator);
+        assert_eq!(actor_class("cli", "mcp:token-a"), ActorClass::Operator);
+
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        fixture.prepare(&guard).commit().unwrap();
+        let agent = TransactionRequest {
+            request_id: "agent-1".into(),
+            actor: "mcp:token-a".into(),
+            origin: "mcp".into(),
+            expected_revision: fixture.after.revision(),
+            ..fixture.request()
+        };
+        agent_apply(
+            &guard,
+            &agent,
+            PolicyRevisionTransition::new(&fixture.after, &fixture.before),
+        )
+        .unwrap();
+
+        let tree = guard.tree_io();
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let store = open_store(tree, &owner, false).unwrap().unwrap();
+        let (_, journal) = record_paths(&fixture, &guard);
+        let namespace = journal.parent().unwrap().parent().unwrap();
+        let undo_bytes = |actor: &str, request_id: &str| {
+            directory_bytes(&namespace.join(request_key(actor, request_id)))
+        };
+        let usage = test_receipts(&guard)
+            .admit(
+                tree,
+                &store,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                3,
+            )
+            .unwrap();
+        assert_eq!(
+            usage.operator,
+            ShareUsage {
+                receipts: 1,
+                undo_bytes: undo_bytes("operator-1", "request-1"),
+            }
+        );
+        assert_eq!(
+            usage.agent,
+            ShareUsage {
+                receipts: 1,
+                undo_bytes: undo_bytes("mcp:token-a", "agent-1"),
+            }
+        );
+        assert!(usage.skipped.is_empty());
+        let point = &usage.agent_points[&request_key("mcp:token-a", "agent-1")];
+        assert_eq!(point.undo_bytes, usage.agent.undo_bytes);
+        assert!(point.settled);
+        // Each share has its own cap: agent data never refuses an operator write.
+        test_receipts(&guard)
+            .admit(
+                tree,
+                &store,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                2,
+            )
+            .unwrap();
+        assert!(test_receipts(&guard)
+            .admit(
+                tree,
+                &store,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                1
+            )
+            .unwrap_err()
+            .to_string()
+            .starts_with("IdempotencyStoreFull:"));
+        let used = usage.operator.undo_bytes;
+        ensure_undo_budget(&usage, 1, used + 1).unwrap();
+        assert!(matches!(
+            ensure_undo_budget(&usage, 2, used + 1)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(PreIntentRefusal::UndoCapacity(_))
+        ));
+    }
+
+    fn agent_request(
+        fixture: &Fixture,
+        actor: &str,
+        request_id: &str,
+        base: &PolicyRevisionInventory,
+    ) -> TransactionRequest {
+        TransactionRequest {
+            request_id: request_id.into(),
+            actor: actor.into(),
+            origin: "mcp".into(),
+            expected_revision: base.revision(),
+            ..fixture.request()
+        }
+    }
+
+    /// Apply an agent write as the operator-rules service does: with an
+    /// operator plan hash, then with its audit and activation settled.
+    fn agent_apply(
+        guard: &MigrationWriteLock,
+        request: &TransactionRequest,
+        transition: PolicyRevisionTransition<'_>,
+    ) -> anyhow::Result<BaseReceipt> {
+        let plan_hash = "a".repeat(64);
+        let receipts = test_receipts(guard);
+        let receipt = match super::prepare_with_hook(
+            guard,
+            &receipts,
+            request,
+            transition,
+            ReceiptPreparationContext {
+                operator_plan_hash: Some(&plan_hash),
+                ..ReceiptPreparationContext::default()
+            },
+            || Ok(()),
+            |_| {},
+        )? {
+            PrepareOutcome::Prepared(transaction) => transaction.commit()?,
+            PrepareOutcome::Replay(receipt) => return Ok(*receipt),
+        };
+        let key = request_key(&receipt.actor, &receipt.request_id);
+        let mut record = receipts
+            .read(&key, guard.tree_io())?
+            .context("agent receipt")?;
+        record.receipt.audit_pending = false;
+        if record.receipt.activation.state == ReceiptActivationState::Pending {
+            record.receipt.activation.state = ReceiptActivationState::Applied;
+        }
+        receipts.write_record(&key, &record)?;
+        Ok(record.receipt)
+    }
+
+    /// Commit agent writes, one second apart, that flip the tree between
+    /// `trees`, starting from `trees.0`; returns their undo directories.
+    fn agent_flips(
+        fixture: &Fixture,
+        guard: &MigrationWriteLock,
+        trees: (&PolicyRevisionInventory, &PolicyRevisionInventory),
+        writes: &[(&str, &str)],
+    ) -> Vec<PathBuf> {
+        let mut path = trees;
+        writes
+            .iter()
+            .enumerate()
+            .map(|(index, (actor, request_id))| {
+                if index > 0 {
+                    // Each write gets its own creation second.
+                    std::thread::sleep(std::time::Duration::from_millis(1001));
+                }
+                let request = agent_request(fixture, actor, request_id, path.0);
+                agent_apply(
+                    guard,
+                    &request,
+                    PolicyRevisionTransition::new(path.0, path.1),
+                )
+                .unwrap();
+                path = (path.1, path.0);
+                undo_path(guard.tree_io(), &request_key(actor, request_id))
+            })
+            .collect()
+    }
+
+    /// Admission's view of the store at `now` for an agent write.
+    fn agent_usage(guard: &MigrationWriteLock, now: u64) -> (ReceiptStore, File, StoreUsage) {
+        let tree = guard.tree_io();
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let store = open_store(tree, &owner, false).unwrap().unwrap();
+        let receipts = test_receipts(guard);
+        let usage = receipts
+            .admit(tree, &store, now, ActorClass::Agent, MAX_RECEIPTS)
+            .unwrap();
+        (receipts, store, usage)
+    }
+
+    fn has_receipt(guard: &MigrationWriteLock, actor: &str, request_id: &str) -> bool {
+        test_receipts(guard)
+            .read(&request_key(actor, request_id), guard.tree_io())
+            .unwrap()
+            .is_some()
+    }
+
+    fn is_agent_share_full(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref(),
+            Some(PreIntentRefusal::AgentShareFull(_))
+        ) && error
+            .to_string()
+            .starts_with("AgentShareFull: agent share holds ")
+    }
+
+    /// Caps the agent share on this thread until it drops.
+    struct AgentShareCap;
+
+    impl AgentShareCap {
+        fn set(receipts: usize, undo_bytes: u64) -> Self {
+            set_agent_share_cap_for_test(Some((receipts, undo_bytes)));
+            Self
+        }
+    }
+
+    impl Drop for AgentShareCap {
+        fn drop(&mut self) {
+            set_agent_share_cap_for_test(None);
+        }
+    }
+
+    #[test]
+    fn mcp_origin_requires_mcp_actor() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let request = TransactionRequest {
+            origin: "mcp".into(),
+            ..fixture.request()
+        };
+        let error =
+            apply(&guard, &request, &fixture.before, &fixture.after, || Ok(())).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("invalid transaction identity"),
+            "{error:#}"
+        );
+        assert!(!has_receipt(&guard, "operator-1", "request-1"));
+        fixture.assert_inventory(&fixture.before);
+    }
+
+    #[test]
+    fn mcp_actor_requires_mcp_origin() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        for origin in ["cli", "rest", "ipc"] {
+            let request = TransactionRequest {
+                actor: "mcp:cred-a".into(),
+                origin: origin.into(),
+                ..fixture.request()
+            };
+            let error =
+                apply(&guard, &request, &fixture.before, &fixture.after, || Ok(())).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("invalid transaction identity"),
+                "{origin}: {error:#}"
+            );
+        }
+        assert!(!has_receipt(&guard, "mcp:cred-a", "request-1"));
+        fixture.assert_inventory(&fixture.before);
+    }
+
+    #[test]
+    fn agent_write_needs_an_operator_plan_hash() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let request = agent_request(&fixture, "mcp:cred-a", "a1", &fixture.before);
+        let error =
+            apply(&guard, &request, &fixture.before, &fixture.after, || Ok(())).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("invalid transaction identity"),
+            "{error:#}"
+        );
+        assert!(!has_receipt(&guard, "mcp:cred-a", "a1"));
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+        fixture.assert_inventory(&fixture.before);
+
+        let destinations = RepairDestinationSet::capture(&guard, &fixture.after).unwrap();
+        let repair = RepairRequest {
+            actor: "mcp:cred-a".into(),
+            origin: "mcp".into(),
+            ..repair_request(&destinations)
+        };
+        let Err(error) = prepare_repair(&test_receipts(&guard), &repair, destinations, || Ok(()))
+        else {
+            panic!("an agent repair was admitted");
+        };
+        assert!(
+            error
+                .to_string()
+                .starts_with("invalid transaction identity"),
+            "{error:#}"
+        );
+        assert!(!has_receipt(&guard, "mcp:cred-a", "repair-1"));
+        fixture.assert_inventory(&fixture.before);
+    }
+
+    #[test]
+    fn agent_retention_is_seven_days_operator_one_day() {
+        assert_eq!(AGENT_RETENTION_SECONDS, 7 * 86_400);
+        assert_eq!(AGENT_MAX_RECEIPTS, 2048);
+        assert_eq!(AGENT_MAX_UNDO_BYTES, 512 * 1024 * 1024);
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let operator = fixture.prepare(&guard).commit().unwrap();
+        let request = agent_request(&fixture, "mcp:cred-a", "agent-1", &fixture.after);
+        let agent = agent_apply(
+            &guard,
+            &request,
+            PolicyRevisionTransition::new(&fixture.after, &fixture.before),
+        )
+        .unwrap();
+        let retention = |receipt: &BaseReceipt| {
+            test_receipts(&guard)
+                .read(
+                    &request_key(&receipt.actor, &receipt.request_id),
+                    guard.tree_io(),
+                )
+                .unwrap()
+                .unwrap()
+                .retain_until
+                - receipt.created_unix_seconds
+        };
+        assert!((MIN_RETENTION_SECONDS..MIN_RETENTION_SECONDS + 60).contains(&retention(&operator)));
+        assert!(
+            (AGENT_RETENTION_SECONDS..AGENT_RETENTION_SECONDS + 60).contains(&retention(&agent))
+        );
+
+        let day = agent.created_unix_seconds + MIN_RETENTION_SECONDS + 60;
+        let (_, _, usage) = agent_usage(&guard, day);
+        assert_eq!((usage.operator.receipts, usage.agent.receipts), (0, 1));
+        assert!(!has_receipt(&guard, "operator-1", "request-1"));
+        let undo = undo_path(guard.tree_io(), &request_key("mcp:cred-a", "agent-1"));
+        assert!(undo.exists());
+        let week = agent.created_unix_seconds + AGENT_RETENTION_SECONDS + 60;
+        let (_, _, usage) = agent_usage(&guard, week);
+        assert_eq!(usage.agent.receipts, 0);
+        assert!(!has_receipt(&guard, "mcp:cred-a", "agent-1"));
+        assert!(!undo.exists());
+    }
+
+    #[test]
+    fn agent_pending_activation_gets_24h_past_seven_days() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let undo = agent_flips(
+            &fixture,
+            &guard,
+            (&fixture.before, &fixture.after),
+            &[("mcp:cred-a", "a1")],
+        );
+        let receipts = test_receipts(&guard);
+        let key = request_key("mcp:cred-a", "a1");
+        let mut record = receipts.read(&key, guard.tree_io()).unwrap().unwrap();
+        record.receipt.activation.state = ReceiptActivationState::Pending;
+        receipts.write_record(&key, &record).unwrap();
+        let week = record.receipt.created_unix_seconds + AGENT_RETENTION_SECONDS;
+        assert!((week..week + 60).contains(&record.retain_until));
+        let deadline = record.retain_until + ACTIVATION_GRACE_SECONDS;
+
+        for now in [record.retain_until + 1, deadline - 1] {
+            agent_usage(&guard, now);
+            assert!(has_receipt(&guard, "mcp:cred-a", "a1") && undo[0].exists());
+        }
+        agent_usage(&guard, deadline + 1);
+        assert!(!has_receipt(&guard, "mcp:cred-a", "a1") && !undo[0].exists());
+    }
+
+    #[test]
+    fn agent_bytes_evict_oldest_but_keep_newest_per_credential_24h() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let trees = (&fixture.before, &fixture.after);
+        let undo = agent_flips(
+            &fixture,
+            &guard,
+            trees,
+            &[
+                ("mcp:cred-a", "a1"),
+                ("mcp:cred-b", "b1"),
+                ("mcp:cred-a", "a2"),
+            ],
+        );
+        let incoming = staged_bytes(&fixture.after, &fixture.before);
+        let now = unix_seconds().unwrap();
+        let (receipts, store, mut usage) = agent_usage(&guard, now);
+        let tree = guard.tree_io();
+
+        // a1 is the only image that is not its credential's newest.
+        let _cap = AgentShareCap::set(100, usage.agent.undo_bytes + incoming - 1);
+        receipts
+            .fit_agent_share(tree, &store, &mut usage, incoming, None)
+            .unwrap();
+        assert_eq!(
+            undo.iter().map(|dir| dir.exists()).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        assert!(has_receipt(&guard, "mcp:cred-a", "a1"));
+        assert_eq!(usage.agent.receipts, 3);
+
+        // The newest image of each credential stays for 24 h.
+        let _cap = AgentShareCap::set(100, usage.agent.undo_bytes + incoming - 1);
+        let error = receipts
+            .fit_agent_share(tree, &store, &mut usage, incoming, None)
+            .unwrap_err();
+        assert!(is_agent_share_full(&error), "{error:#}");
+        assert!(
+            error.to_string().contains("becomes evictable in"),
+            "{error:#}"
+        );
+        assert!(undo[1].exists() && undo[2].exists());
+
+        let (receipts, store, mut usage) = agent_usage(&guard, now + MIN_RETENTION_SECONDS + 1);
+        receipts
+            .fit_agent_share(tree, &store, &mut usage, incoming, None)
+            .unwrap();
+        assert_eq!(undo.iter().filter(|dir| dir.exists()).count(), 1);
+        assert_eq!(usage.agent.receipts, 3);
+    }
+
+    #[test]
+    fn agent_newest_restore_point_outlives_a_later_no_op_write() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let real = agent_flips(
+            &fixture,
+            &guard,
+            (&fixture.before, &fixture.after),
+            &[("mcp:cred-a", "a1")],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1001));
+        let request = agent_request(&fixture, "mcp:cred-a", "a2", &fixture.after);
+        let no_op = agent_apply(
+            &guard,
+            &request,
+            PolicyRevisionTransition::new(&fixture.after, &fixture.after),
+        )
+        .unwrap();
+        assert_eq!(no_op.changed_members, 0);
+        let no_op_undo = undo_path(guard.tree_io(), &request_key("mcp:cred-a", "a2"));
+        assert!(no_op_undo.exists());
+
+        // The no-op write is newer but restores nothing: a1 stays protected.
+        let (receipts, store, mut usage) = agent_usage(&guard, unix_seconds().unwrap());
+        let _cap = AgentShareCap::set(100, usage.agent.undo_bytes);
+        receipts
+            .fit_agent_share(guard.tree_io(), &store, &mut usage, 1, None)
+            .unwrap();
+        assert!(real[0].exists() && !no_op_undo.exists());
+        assert!(has_receipt(&guard, "mcp:cred-a", "a2"));
+    }
+
+    #[test]
+    fn agent_count_evicts_oldest_settled_older_than_24h() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let writes = [
+            ("mcp:cred-a", "x1"),
+            ("mcp:cred-a", "x2"),
+            ("mcp:cred-a", "x3"),
+        ];
+        let undo = agent_flips(&fixture, &guard, (&fixture.before, &fixture.after), &writes);
+        let key = |request_id: &str| request_key("mcp:cred-a", request_id);
+        let now = unix_seconds().unwrap();
+        let tree = guard.tree_io();
+        let age = |usage: &mut StoreUsage, request_id: &str, seconds: u64| {
+            usage
+                .agent_points
+                .get_mut(&key(request_id))
+                .unwrap()
+                .created = now - seconds;
+        };
+
+        let _cap = AgentShareCap::set(3, u64::MAX);
+        let (receipts, store, mut usage) = agent_usage(&guard, now);
+        age(&mut usage, "x1", MIN_RETENTION_SECONDS + 10);
+        age(&mut usage, "x2", 2 * MIN_RETENTION_SECONDS);
+        receipts
+            .fit_agent_share(tree, &store, &mut usage, 1, None)
+            .unwrap();
+        assert_eq!(usage.agent.receipts, 2);
+        assert!(!has_receipt(&guard, "mcp:cred-a", "x2") && !undo[1].exists());
+        assert!(has_receipt(&guard, "mcp:cred-a", "x1") && undo[0].exists());
+
+        let _cap = AgentShareCap::set(1, u64::MAX);
+        let (receipts, store, mut usage) = agent_usage(&guard, now);
+        age(&mut usage, "x1", MIN_RETENTION_SECONDS + 10);
+        let error = receipts
+            .fit_agent_share(tree, &store, &mut usage, 1, None)
+            .unwrap_err();
+        assert!(is_agent_share_full(&error), "{error:#}");
+        assert!(!has_receipt(&guard, "mcp:cred-a", "x1") && !undo[0].exists());
+        assert!(has_receipt(&guard, "mcp:cred-a", "x3") && undo[2].exists());
+        assert_eq!(usage.agent.receipts, 1);
+    }
+
+    #[test]
+    fn agent_unsettled_receipts_are_not_evicted() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let writes = [
+            ("mcp:cred-a", "p1"),
+            ("mcp:cred-a", "p2"),
+            ("mcp:cred-a", "p3"),
+        ];
+        let undo = agent_flips(&fixture, &guard, (&fixture.before, &fixture.after), &writes);
+        let tree = guard.tree_io();
+        let receipts = test_receipts(&guard);
+        for (_, request_id) in writes {
+            let key = request_key("mcp:cred-a", request_id);
+            let mut record = receipts.read(&key, tree).unwrap().unwrap();
+            let receipt = &mut record.receipt;
+            match request_id {
+                "p1" => receipt.persistence = Persistence::Prepared,
+                "p2" => receipt.persistence = Persistence::DurabilityUncertain,
+                _ => {
+                    receipt.operator_plan_hash = Some("a".repeat(64));
+                    receipt.audit_pending = true;
+                }
+            }
+            receipts.write_record(&key, &record).unwrap();
+        }
+
+        let _cap = AgentShareCap::set(1, 0);
+        let now = unix_seconds().unwrap();
+        let (receipts, store, mut usage) = agent_usage(&guard, now);
+        for point in usage.agent_points.values_mut() {
+            assert!(!point.settled);
+            point.created = now - 2 * MIN_RETENTION_SECONDS;
+        }
+        let error = receipts
+            .fit_agent_share(tree, &store, &mut usage, 1, None)
+            .unwrap_err();
+        assert!(is_agent_share_full(&error), "{error:#}");
+        assert!(error
+            .to_string()
+            .ends_with("it frees as pending agent receipts settle"));
+        for ((_, request_id), dir) in writes.iter().zip(&undo) {
+            assert!(has_receipt(&guard, "mcp:cred-a", request_id) && dir.exists());
+        }
+    }
+
+    #[test]
+    fn agent_share_full_refuses_agent_only() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let _cap = AgentShareCap::set(1, u64::MAX);
+        agent_flips(
+            &fixture,
+            &guard,
+            (&fixture.before, &fixture.after),
+            &[("mcp:cred-a", "a1")],
+        );
+        let request = agent_request(&fixture, "mcp:cred-a", "a2", &fixture.after);
+        let error = agent_apply(
+            &guard,
+            &request,
+            PolicyRevisionTransition::new(&fixture.after, &fixture.before),
+        )
+        .unwrap_err();
+        assert!(is_agent_share_full(&error), "{error:#}");
+        assert!(!fixture.root.path().join(TXN_DIR_NAME).exists());
+        assert!(!has_receipt(&guard, "mcp:cred-a", "a2"));
+        fixture.assert_inventory(&fixture.after);
+
+        let operator = TransactionRequest {
+            expected_revision: fixture.after.revision(),
+            ..fixture.request()
+        };
+        let receipt = apply(
+            &guard,
+            &operator,
+            &fixture.after,
+            &fixture.before,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(receipt.persistence, Persistence::Committed);
+        fixture.assert_inventory(&fixture.before);
+    }
+
+    #[test]
+    fn operator_write_admitted_with_full_agent_share_by_count() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let _cap = AgentShareCap::set(1, u64::MAX);
+        let undo = agent_flips(
+            &fixture,
+            &guard,
+            (&fixture.before, &fixture.after),
+            &[("mcp:cred-a", "a1")],
+        );
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_receipt_cap_for_test(None);
+            }
+        }
+        let _reset = Reset;
+        set_receipt_cap_for_test(Some(2));
+        let mut trees = (&fixture.after, &fixture.before);
+        for request_id in ["op-1", "op-2"] {
+            let request = TransactionRequest {
+                request_id: request_id.into(),
+                expected_revision: trees.0.revision(),
+                ..fixture.request()
+            };
+            let receipt = apply(&guard, &request, trees.0, trees.1, || Ok(())).unwrap();
+            assert_eq!(receipt.persistence, Persistence::Committed);
+            trees = (trees.1, trees.0);
+        }
+        let request = TransactionRequest {
+            request_id: "op-3".into(),
+            expected_revision: trees.0.revision(),
+            ..fixture.request()
+        };
+        let error = apply(&guard, &request, trees.0, trees.1, || Ok(())).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(PreIntentRefusal::ReceiptCapacity(_))
+            ),
+            "{error:#}"
+        );
+        assert!(has_receipt(&guard, "mcp:cred-a", "a1") && undo[0].exists());
+    }
+
+    #[test]
+    fn operator_write_admitted_with_full_agent_share_by_bytes() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let undo = agent_flips(
+            &fixture,
+            &guard,
+            (&fixture.before, &fixture.after),
+            &[("mcp:cred-a", "a1")],
+        );
+        let (_, _, usage) = agent_usage(&guard, unix_seconds().unwrap());
+        let _cap = AgentShareCap::set(100, usage.agent.undo_bytes);
+        assert_undo_cap_boundary(
+            &fixture,
+            &guard,
+            &fixture.after,
+            &fixture.before,
+            staged_bytes(&fixture.after, &fixture.before),
+        );
+        assert!(undo[0].exists());
+        let request = agent_request(&fixture, "mcp:cred-a", "a2", &fixture.before);
+        let error = agent_apply(
+            &guard,
+            &request,
+            PolicyRevisionTransition::new(&fixture.before, &fixture.after),
+        )
+        .unwrap_err();
+        assert!(is_agent_share_full(&error), "{error:#}");
+        assert!(undo[0].exists());
+    }
+
+    #[test]
+    fn operator_undo_never_evicted_for_agent() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        fixture.prepare(&guard).commit().unwrap();
+        let operator_undo = undo_path(guard.tree_io(), &request_key("operator-1", "request-1"));
+        let agent = agent_flips(
+            &fixture,
+            &guard,
+            (&fixture.after, &fixture.before),
+            &[("mcp:cred-a", "a1")],
+        );
+        let now = unix_seconds().unwrap();
+        let tree = guard.tree_io();
+        for receipts_cap in [100, 0] {
+            let _cap = AgentShareCap::set(receipts_cap, 0);
+            let (receipts, store, mut usage) = agent_usage(&guard, now);
+            for point in usage.agent_points.values_mut() {
+                point.created = now - 2 * MIN_RETENTION_SECONDS;
+            }
+            let error = receipts
+                .fit_agent_share(tree, &store, &mut usage, 1, None)
+                .unwrap_err();
+            assert!(is_agent_share_full(&error), "{error:#}");
+            assert_eq!(usage.operator.receipts, 1);
+            assert!(!agent[0].exists());
+            assert!(has_receipt(&guard, "operator-1", "request-1") && operator_undo.exists());
+        }
+        assert!(!has_receipt(&guard, "mcp:cred-a", "a1"));
+    }
+
+    /// `base` with the member at `path` replaced by `bytes`.
+    fn replace_member(
+        base: &PolicyRevisionInventory,
+        path: &str,
+        bytes: &[u8],
+    ) -> PolicyRevisionInventory {
+        PolicyRevisionInventory::new(
+            base.members()
+                .iter()
+                .map(|member| {
+                    let content = if member.path() == Path::new(path) {
+                        bytes
+                    } else {
+                        member_bytes(member).unwrap()
+                    };
+                    PolicyRevisionMember::present(
+                        member.kind(),
+                        member.path().to_path_buf(),
+                        content.to_vec(),
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn large_pack_agent_write_evicts_older_images() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let pack = 4 << 20;
+        let big_a = "a.example\n".repeat(pack / 10);
+        let big_b = "b.example\n".repeat(pack / 10);
+        let master = [
+            fs::read(fixture.master()).unwrap(),
+            b"\n[custom_list_limits]\nmax_file_bytes = 8388608\n".to_vec(),
+        ]
+        .concat();
+        let base = replace_member(&fixture.before, "config.toml", &master);
+        let a = replace_member(&base, "packs/kept.txt", big_a.as_bytes());
+        let b = replace_member(&base, "packs/kept.txt", big_b.as_bytes());
+        fs::write(fixture.master(), &master).unwrap();
+        fs::write(fixture.root.path().join("packs/kept.txt"), &big_a).unwrap();
+        let _cap = AgentShareCap::set(100, 20 << 20);
+        let undo = agent_flips(
+            &fixture,
+            &guard,
+            (&a, &b),
+            &[
+                ("mcp:cred-a", "p1"),
+                ("mcp:cred-a", "p2"),
+                ("mcp:cred-a", "p3"),
+            ],
+        );
+        assert_eq!(
+            undo.iter().map(|dir| dir.exists()).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        for dir in &undo[1..] {
+            assert!(directory_bytes(dir) > 2 * big_a.len() as u64);
+        }
+        let p1 = lookup_receipt(&guard, "mcp:cred-a", "p1").unwrap().unwrap();
+        assert_eq!(p1.persistence, Persistence::Committed);
+        fixture.assert_inventory(&b);
+    }
+
+    #[test]
+    fn evicted_point_replays_receipt() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let writes = [("mcp:cred-a", "a1"), ("mcp:cred-a", "a2")];
+        let request = agent_request(&fixture, "mcp:cred-a", "a1", &fixture.before);
+        let undo = agent_flips(&fixture, &guard, (&fixture.before, &fixture.after), &writes);
+        let original = lookup_receipt(&guard, "mcp:cred-a", "a1").unwrap().unwrap();
+        let (receipts, store, mut usage) = agent_usage(&guard, unix_seconds().unwrap());
+        let _cap = AgentShareCap::set(100, usage.agent.undo_bytes - 1);
+        receipts
+            .fit_agent_share(guard.tree_io(), &store, &mut usage, 0, None)
+            .unwrap();
+        assert!(!undo[0].exists() && undo[1].exists());
+
+        let replay = agent_apply(
+            &guard,
+            &request,
+            PolicyRevisionTransition::new(&fixture.before, &fixture.after),
+        )
+        .unwrap();
+        assert_eq!(replay, original);
+        assert!(!undo[0].exists());
+        fixture.assert_inventory(&fixture.before);
+    }
+
+    #[test]
+    fn restore_never_evicts_its_own_point() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let writes = [("mcp:cred-a", "a1"), ("mcp:cred-a", "a2")];
+        let undo = agent_flips(&fixture, &guard, (&fixture.before, &fixture.after), &writes);
+        let incoming = staged_bytes(&fixture.before, &fixture.after);
+        let (_, _, usage) = agent_usage(&guard, unix_seconds().unwrap());
+        let _cap = AgentShareCap::set(100, usage.agent.undo_bytes + incoming - 1);
+        let restore = |request_id: &str, pinned: bool| -> anyhow::Result<BaseReceipt> {
+            let request = agent_request(&fixture, "mcp:cred-a", request_id, &fixture.before);
+            let mut transition = PolicyRevisionTransition::new(&fixture.before, &fixture.after);
+            if pinned {
+                transition = transition.restoring("mcp:cred-a", "a1");
+            }
+            agent_apply(&guard, &request, transition)
+        };
+        let error = restore("restore-1", true).unwrap_err();
+        assert!(is_agent_share_full(&error), "{error:#}");
+        assert!(undo[0].exists() && undo[1].exists());
+        fixture.assert_inventory(&fixture.before);
+
+        assert_eq!(
+            restore("restore-2", false).unwrap().persistence,
+            Persistence::Committed
+        );
+        assert!(!undo[0].exists() && undo[1].exists());
+    }
+
+    fn point_state(guard: &MigrationWriteLock, actor: &str, request_id: &str) -> RestorePointState {
+        restore_point_state(guard, &test_receipts(guard), actor, request_id).unwrap()
+    }
+
+    /// Evict the images of the oldest evictable agent point.
+    fn evict_oldest_agent_images(guard: &MigrationWriteLock) {
+        let (receipts, store, mut usage) = agent_usage(guard, unix_seconds().unwrap());
+        let _cap = AgentShareCap::set(100, usage.agent.undo_bytes - 1);
+        receipts
+            .fit_agent_share(guard.tree_io(), &store, &mut usage, 0, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn restore_point_state_retained_evicted_gone() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let writes = [("mcp:cred-a", "a1"), ("mcp:cred-a", "a2")];
+        let undo = agent_flips(&fixture, &guard, (&fixture.before, &fixture.after), &writes);
+        assert_eq!(
+            point_state(&guard, "mcp:cred-a", "a1"),
+            RestorePointState::Retained
+        );
+        evict_oldest_agent_images(&guard);
+        assert!(!undo[0].exists() && undo[1].exists());
+        assert_eq!(
+            point_state(&guard, "mcp:cred-a", "a1"),
+            RestorePointState::Evicted
+        );
+        assert_eq!(
+            point_state(&guard, "mcp:cred-a", "a2"),
+            RestorePointState::Retained
+        );
+        assert_eq!(
+            point_state(&guard, "mcp:cred-a", "a3"),
+            RestorePointState::Gone
+        );
+        assert_eq!(
+            point_state(&guard, "mcp:cred-b", "a2"),
+            RestorePointState::Gone
+        );
+
+        let created = lookup_receipt(&guard, "mcp:cred-a", "a2")
+            .unwrap()
+            .unwrap()
+            .created_unix_seconds;
+        agent_usage(&guard, created + AGENT_RETENTION_SECONDS + 60);
+        for request_id in ["a1", "a2"] {
+            assert_eq!(
+                point_state(&guard, "mcp:cred-a", request_id),
+                RestorePointState::Gone
+            );
+        }
+    }
+
+    #[test]
+    fn undo_images_returns_changed_members_of_thinned_point() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let edited = replace_member(&fixture.before, "include.toml", EDITED_INCLUDE.as_bytes());
+        let writes = [("mcp:cred-a", "a1"), ("mcp:cred-a", "a2")];
+        let undo = agent_flips(&fixture, &guard, (&fixture.before, &edited), &writes);
+        assert_eq!(blob_names(&undo[0]).len(), 2);
+        let images = undo_images(&guard, &test_receipts(&guard), "mcp:cred-a", "a1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            images.receipt,
+            lookup_receipt(&guard, "mcp:cred-a", "a1").unwrap().unwrap()
+        );
+        assert_eq!(
+            images.members,
+            [UndoImage {
+                path: "include.toml".into(),
+                role: MemberRole::Include,
+                operation: MemberOperation::Replace,
+                before: Some(b"# original include\n".to_vec()),
+                after: Some(EDITED_INCLUDE.as_bytes().to_vec()),
+            }]
+        );
+        assert!(
+            undo_images(&guard, &test_receipts(&guard), "mcp:cred-a", "a3")
+                .unwrap()
+                .is_none()
+        );
+
+        evict_oldest_agent_images(&guard);
+        assert!(!undo[0].exists() && undo[1].exists());
+        assert!(
+            undo_images(&guard, &test_receipts(&guard), "mcp:cred-a", "a1")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn share_diagnostic_reports_restore_depth() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let empty = agent_share_diagnostic(&guard, &test_receipts(&guard)).unwrap();
+        assert_eq!(
+            empty,
+            AgentShareDiagnostic {
+                receipts: 0,
+                max_receipts: AGENT_MAX_RECEIPTS,
+                undo_bytes: 0,
+                max_undo_bytes: AGENT_MAX_UNDO_BYTES,
+                restore_depth: 0,
+                unsettled: 0,
+            }
+        );
+
+        let writes = [
+            ("mcp:cred-a", "a1"),
+            ("mcp:cred-a", "a2"),
+            ("mcp:cred-b", "b1"),
+            ("mcp:cred-a", "a3"),
+        ];
+        let undo = agent_flips(&fixture, &guard, (&fixture.before, &fixture.after), &writes);
+        assert!(matches!(
+            rollback(&guard, "mcp:cred-a", "a3").unwrap(),
+            RollbackOutcome::Restored(_)
+        ));
+        evict_oldest_agent_images(&guard);
+        assert!(!undo[0].exists() && undo[1].exists());
+        let tree = guard.tree_io();
+        let receipts = test_receipts(&guard);
+        let key = request_key("mcp:cred-b", "b1");
+        let mut record = receipts.read(&key, tree).unwrap().unwrap();
+        record.receipt.audit_pending = true;
+        receipts.write_record(&key, &record).unwrap();
+        let operator = TransactionRequest {
+            expected_revision: fixture.after.revision(),
+            ..fixture.request()
+        };
+        apply(
+            &guard,
+            &operator,
+            &fixture.after,
+            &fixture.before,
+            || Ok(()),
+        )
+        .unwrap();
+
+        let (_, _, usage) = agent_usage(&guard, unix_seconds().unwrap());
+        let diagnostic = agent_share_diagnostic(&guard, &receipts).unwrap();
+        assert_eq!(
+            diagnostic,
+            AgentShareDiagnostic {
+                receipts: 4,
+                undo_bytes: usage.agent.undo_bytes,
+                restore_depth: 2,
+                unsettled: 1,
+                ..empty
+            }
+        );
+        let _cap = AgentShareCap::set(7, 9);
+        let capped = agent_share_diagnostic(&guard, &receipts).unwrap();
+        assert_eq!((capped.max_receipts, capped.max_undo_bytes), (7, 9));
+    }
+
+    /// The synthetic tree the agent share measurement writes to.
+    struct MeasuredTree {
+        device_names: Vec<String>,
+        profile_ttls: Vec<u32>,
+        pack: String,
+    }
+
+    impl MeasuredTree {
+        fn master(&self) -> String {
+            let mut text = String::from(
+                "schema_version = 4\nincludes = [\"devices.toml\"]\n\n[upstream]\nservers = [\"192.0.2.1:53\"]\n",
+            );
+            for (index, ttl) in self.profile_ttls.iter().enumerate() {
+                text.push_str(&format!(
+                    "\n[profiles.p{index}]\ndisplay_name = \"Profile {index}\"\nblock_response = \"zero\"\nblocked_ttl_secs = {ttl}\n"
+                ));
+            }
+            for id in ["agent", "small-a", "small-b"] {
+                text.push_str(&format!("\n[[custom_lists]]\nid = \"{id}\"\n"));
+            }
+            text
+        }
+
+        fn devices(&self) -> String {
+            let mut text = String::new();
+            for (index, name) in self.device_names.iter().enumerate() {
+                text.push_str(&format!(
+                    "[[devices]]\nid = \"dev-{index:02}\"\ndisplay_name = \"{name}\"\nip = \"198.51.100.{}\"\nmac = \"02:00:00:00:00:{index:02x}\"\nprofile = \"p{}\"\ndevice_type = \"Laptop\"\n\n",
+                    index + 10,
+                    index % self.profile_ttls.len(),
+                ));
+            }
+            text
+        }
+
+        fn inventory(&self, small: &str) -> PolicyRevisionInventory {
+            let (master, devices) = (self.master(), self.devices());
+            inventory(&[
+                (PolicyMemberKind::Master, "config.toml", &master),
+                (PolicyMemberKind::Include, "devices.toml", &devices),
+                (PolicyMemberKind::Pack, "packs/agent.txt", &self.pack),
+                (PolicyMemberKind::Pack, "packs/small-a.txt", small),
+                (PolicyMemberKind::Pack, "packs/small-b.txt", small),
+            ])
+        }
+    }
+
+    /// Measures the undo data of agent-shaped writes against the agent share.
+    /// Run with `cargo test --lib -- --ignored --nocapture agent_share_measurement`.
+    #[test]
+    #[ignore = "measurement, prints the undo sizes of 200 agent writes"]
+    fn agent_share_measurement() {
+        const WRITES: usize = 200;
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("packs")).unwrap();
+        let mut pack = String::new();
+        for index in 0.. {
+            if pack.len() >= 1_045_000 {
+                break;
+            }
+            pack.push_str(&format!("h{index:06}.blocked.example\n"));
+        }
+        let small = (0..200)
+            .map(|index| format!("s{index:04}.small.example\n"))
+            .collect::<String>();
+        let pack_start = pack.len();
+        let mut tree = MeasuredTree {
+            device_names: (0..40).map(|index| format!("Device {index:02}")).collect(),
+            profile_ttls: vec![60; 8],
+            pack,
+        };
+        let mut current = tree.inventory(&small);
+        for member in current.members() {
+            let path = root.path().join(member.path());
+            fs::write(&path, member_bytes(member).unwrap()).unwrap();
+            fs::set_permissions(path, Permissions::from_mode(0o640)).unwrap();
+        }
+        let guard =
+            super::super::write_lock::acquire_for_migration(&root.path().join("config.toml"))
+                .unwrap();
+        let actor = "mcp:cred-measure";
+        let mut written = Vec::new();
+        for index in 0..WRITES {
+            let kind = match index % 3 {
+                0 => {
+                    let device = index % tree.device_names.len();
+                    tree.device_names[device] = format!("Renamed device {index:03}");
+                    "device rename"
+                }
+                1 => {
+                    let profile = index % tree.profile_ttls.len();
+                    tree.profile_ttls[profile] += 1;
+                    "profile edit"
+                }
+                _ => {
+                    tree.pack.push_str(&format!("a{index:05}.added.example\n"));
+                    "rule add"
+                }
+            };
+            let next = tree.inventory(&small);
+            let request = TransactionRequest {
+                request_id: format!("measure-{index:03}"),
+                actor: actor.into(),
+                origin: "mcp".into(),
+                operation: "agent_apply".into(),
+                payload: kind.as_bytes().to_vec(),
+                expected_revision: current.revision(),
+                source_schema: 4,
+                target_schema: 4,
+            };
+            let receipt = agent_apply(
+                &guard,
+                &request,
+                PolicyRevisionTransition::new(&current, &next),
+            )
+            .unwrap();
+            assert_eq!(receipt.persistence, Persistence::Committed);
+            written.push((kind, request_key(actor, &request.request_id)));
+            current = next;
+        }
+
+        let du = |path: &Path| -> u64 {
+            let output = std::process::Command::new("du")
+                .arg("-sb")
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let mut sizes = Vec::new();
+        let mut by_kind: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+        for (kind, key) in &written {
+            let bytes = du(&undo_path(guard.tree_io(), key));
+            sizes.push(bytes);
+            by_kind.entry(kind).or_default().push(bytes);
+        }
+        let summary = |values: &mut Vec<u64>| {
+            values.sort_unstable();
+            let p95 = values[(values.len() * 95).div_ceil(100) - 1];
+            let mean = values.iter().sum::<u64>() / values.len() as u64;
+            (
+                values[0],
+                values[values.len() / 2],
+                mean,
+                p95,
+                values[values.len() - 1],
+            )
+        };
+        let (min, median, mean, p95, max) = summary(&mut sizes);
+        let needed = 30 * 24 * p95;
+        let (_, _, usage) = agent_usage(&guard, unix_seconds().unwrap());
+        let store = undo_path(guard.tree_io(), &written[0].1);
+        let store = store.parent().unwrap();
+        println!("agent share measurement: {WRITES} agent writes, actor {actor}, origin mcp");
+        println!(
+            "tree: config.toml {} B, devices.toml {} B (40 devices), packs/agent.txt {} B at start, 2 packs of {} B",
+            tree.master().len(),
+            tree.devices().len(),
+            pack_start,
+            small.len()
+        );
+        println!("undo dir du -sb: min {min} B, median {median} B, mean {mean} B, p95 {p95} B, max {max} B");
+        for (kind, values) in &mut by_kind {
+            let (min, median, mean, p95, max) = summary(values);
+            println!(
+                "  {kind}: {} writes, min {min} B, median {median} B, mean {mean} B, p95 {p95} B, max {max} B",
+                values.len()
+            );
+        }
+        println!(
+            "agent share after the run: {} receipts, {} B undo data (file bytes); undo store du -sb {} B",
+            usage.agent.receipts,
+            usage.agent.undo_bytes,
+            du(store)
+        );
+        println!(
+            "needed = 30 x 24 x p95 = {needed} B ({:.1} MiB); AGENT_MAX_UNDO_BYTES {} B (512 MiB): {}",
+            needed as f64 / (1024.0 * 1024.0),
+            AGENT_MAX_UNDO_BYTES,
+            if needed <= AGENT_MAX_UNDO_BYTES { "fits" } else { "does not fit" }
+        );
+        println!(
+            "receipts: 30 x 24 = 720 a day, {} in 7 days; AGENT_MAX_RECEIPTS {}: {}",
+            30 * 24 * 7,
+            AGENT_MAX_RECEIPTS,
+            if 30 * 24 * 7 <= AGENT_MAX_RECEIPTS {
+                "fits"
+            } else {
+                "does not fit 7 days"
+            }
+        );
+    }
+
+    #[test]
+    fn journal_receipts_map_retained_evicted_and_gone_points() {
+        use crate::config::audit::AuditWriter;
+        use crate::config::journal::{
+            append_journal_intent, read_journal, JournalIntent, JournalOutcome, JournalQuery,
+            JournalRestore,
+        };
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let writes = [
+            ("mcp:cred-a", "evicted"),
+            ("mcp:cred-a", "gone"),
+            ("mcp:cred-a", "retained"),
+        ];
+        agent_flips(&fixture, &guard, (&fixture.before, &fixture.after), &writes);
+        evict_oldest_agent_images(&guard);
+        // Past its retention but not yet removed by an admission.
+        let receipts = test_receipts(&guard);
+        let key = request_key("mcp:cred-a", "gone");
+        let mut record = receipts.read(&key, guard.tree_io()).unwrap().unwrap();
+        record.receipt.created_unix_seconds -= 2 * MIN_RETENTION_SECONDS;
+        record.retain_until = record.receipt.created_unix_seconds + MIN_RETENTION_SECONDS;
+        receipts.write_record(&key, &record).unwrap();
+        assert_eq!(
+            point_state(&guard, "mcp:cred-a", "gone"),
+            RestorePointState::Gone
+        );
+
+        let listed = journal_receipts(&guard, &receipts).unwrap();
+        let mut images: Vec<(&str, bool)> = listed
+            .iter()
+            .map(|live| (live.receipt.request_id.as_str(), live.images_retained))
+            .collect();
+        images.sort_unstable();
+        assert_eq!(images, [("evicted", false), ("retained", true)]);
+        drop(guard);
+
+        let now = unix_seconds().unwrap();
+        let audit = fixture.root.path().join("audit/audit.log");
+        let writer = AuditWriter::open(audit.clone()).unwrap();
+        for (created, (actor, request_id)) in (now - 10..).zip(writes) {
+            let intent = JournalIntent {
+                actor: actor.into(),
+                request_id: request_id.into(),
+                credential_id: Some("cred-a".into()),
+                tier: 1,
+                approved_by: None,
+                level: None,
+                created_unix_seconds: created,
+                operations: vec![format!("device.rename {request_id}")],
+                inverse: Vec::new(),
+                payload_hash: listed[0].receipt.payload_hash.clone(),
+            };
+            append_journal_intent(&writer, &intent).unwrap();
+        }
+        let query = JournalQuery {
+            before: None,
+            now_unix_seconds: now,
+        };
+        let page = read_journal(&audit, &listed, &query).unwrap();
+        let states: Vec<(&str, &JournalOutcome, &JournalRestore)> = page
+            .entries
+            .iter()
+            .map(|entry| (entry.request_id.as_str(), &entry.outcome, &entry.restore))
+            .collect();
+        let not_restorable = |reason: &str| JournalRestore::NotRestorable {
+            reason: reason.into(),
+        };
+        let applied = &JournalOutcome::Applied;
+        assert_eq!(
+            states,
+            [
+                ("retained", applied, &JournalRestore::Restorable),
+                (
+                    "gone",
+                    &JournalOutcome::OutcomeUnknown,
+                    &not_restorable("outcome unknown")
+                ),
+                ("evicted", applied, &not_restorable("restore point evicted")),
+            ]
+        );
+    }
+
+    #[test]
+    fn journal_receipts_list_past_a_damaged_undo_journal_and_a_pending_receipt() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let writes = [
+            ("mcp:cred-a", "damaged"),
+            ("mcp:cred-a", "good"),
+            ("mcp:cred-a", "pending"),
+        ];
+        let undo = agent_flips(&fixture, &guard, (&fixture.before, &fixture.after), &writes);
+        fs::write(undo[0].join("journal.json"), b"{").unwrap();
+        // A prepared receipt with no transaction intent.
+        fs::remove_dir_all(&undo[2]).unwrap();
+        let receipts = test_receipts(&guard);
+        let key = request_key("mcp:cred-a", "pending");
+        let mut record = receipts.read(&key, guard.tree_io()).unwrap().unwrap();
+        record.receipt.persistence = Persistence::Prepared;
+        receipts.write_record(&key, &record).unwrap();
+        // A lookup of either key still refuses.
+        for request_id in ["damaged", "pending"] {
+            assert!(
+                lookup_receipt_after_recovery(&guard, &receipts, "mcp:cred-a", request_id).is_err()
+            );
+        }
+
+        let listed = journal_receipts(&guard, &receipts).unwrap();
+        let mut states: Vec<(&str, Persistence, bool)> = listed
+            .iter()
+            .map(|live| {
+                let receipt = &live.receipt;
+                (
+                    receipt.request_id.as_str(),
+                    receipt.persistence,
+                    live.images_retained,
+                )
+            })
+            .collect();
+        states.sort_unstable_by_key(|state| state.0);
+        assert_eq!(
+            states,
+            [
+                ("damaged", Persistence::Committed, true),
+                ("good", Persistence::Committed, true),
+                ("pending", Persistence::Prepared, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_utf8_receipt_member_is_skipped_but_relocate_refuses() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let tree = guard.tree_io();
+        let receipts = test_receipts(&guard);
+        let committed = fixture.prepare(&guard).commit().unwrap();
+        let stray = tree
+            .identity
+            .root
+            .join("node-data")
+            .join(RECEIPT_DIR)
+            .join(master_namespace(guard.canonical_master()))
+            .join(OsStr::from_bytes(b"\xff.json"));
+        fs::write(&stray, b"{").unwrap();
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let undo = open_store(tree, &owner, false).unwrap().unwrap();
+
+        let skipped = receipts
+            .admit(
+                tree,
+                &undo,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                3,
+            )
+            .unwrap()
+            .skipped;
+        assert_eq!(skipped, vec![stray.clone()]);
+        assert_eq!(
+            super::recover_active(&guard, &receipts).unwrap(),
+            RecoveryOutcome::Absent
+        );
+        assert_eq!(
+            lookup_receipt(&guard, "operator-1", "request-1").unwrap(),
+            Some(committed.clone())
+        );
+        assert_eq!(
+            super::lookup_operation_receipt(
+                &guard,
+                &receipts,
+                "operator-1",
+                &committed.transaction_id
+            )
+            .unwrap(),
+            Some(committed)
+        );
+        let data = File::open(tree.identity.root.join("node-data")).unwrap();
+        let refused = relocate_receipts_settled(&guard, &data).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("non-UTF8 transaction artifact"),
+            "{refused:#}"
+        );
+        assert!(stray.exists());
+    }
+
+    #[test]
+    fn non_utf8_undo_entry_does_not_refuse_a_write() {
+        let fixture = Fixture::new();
+        let guard = fixture.guard();
+        let tree = guard.tree_io();
+        let owner = tree.identity.owner_metadata(tree.root).unwrap();
+        let store = open_store(tree, &owner, true).unwrap().unwrap();
+        let namespace = fs::canonicalize(
+            fixture
+                .root
+                .path()
+                .join(STORE_DIR_NAME)
+                .join(master_namespace(guard.canonical_master())),
+        )
+        .unwrap();
+        let entry = namespace.join(OsStr::from_bytes(b"\xff"));
+        fs::create_dir(&entry).unwrap();
+
+        let usage = test_receipts(&guard)
+            .admit(
+                tree,
+                &store,
+                unix_seconds().unwrap(),
+                ActorClass::Operator,
+                1,
+            )
+            .unwrap();
+        assert_eq!(usage.skipped, vec![namespace.join("\u{FFFD}")]);
+        assert_eq!(usage.operator, ShareUsage::default());
+        assert_eq!(
+            fixture.prepare(&guard).commit().unwrap().persistence,
+            Persistence::Committed
+        );
+        assert!(entry.exists());
     }
 }

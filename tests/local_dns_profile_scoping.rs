@@ -1,4 +1,4 @@
-//! Sprint 44 T2 — Local DNS Scoping v2 integration tests.
+//! an earlier release — Local DNS Scoping v2 integration tests.
 //!
 //! Exercises the full config → validator → resolver-map → `ResolvedProfile.local_records`
 //! pipeline with realistic TOML inputs. Where the unit tests in

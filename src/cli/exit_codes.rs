@@ -16,6 +16,7 @@
 //! | [`FAILURE`] (1) | the operation failed |
 //! | [`CONFIG`]  (2) | the configuration could not be loaded, or is invalid |
 //! | [`NEGATIVE`] (3) | "the answer is no" — the diagnostic verbs only |
+//! | [`DEGRADED`] (7) | the daemon filters DNS but needs the operator — `warden status` and, on the last good copy, `warden cluster status` |
 //! | 141 | stdout was closed by its reader (`warden … \| head`): 128 + SIGPIPE, no text; every verb except `start` and `dashboard` |
 //!
 //! [`NEGATIVE`] is the one that earns its keep. `warden query <domain>`
@@ -46,6 +47,25 @@
 //! the second is the one that must abort a restore. Finding a difference
 //! is the verb succeeding.
 //!
+//! # `warden status`
+//!
+//! `warden status` exits 0 for a healthy daemon and [`DEGRADED`] while DNS
+//! filters but a reason needs the operator. It exits [`FAILURE`] when the
+//! daemon is not reachable or reports that DNS would not filter, and
+//! [`CONFIG`] when the daemon is down and the config cannot be loaded.
+//! `warden cluster status` exits [`DEGRADED`] while the daemon serves the last
+//! good copy, because it has no cluster state to show.
+//!
+//! # `warden reload`
+//!
+//! `warden reload` waits for the daemon's verdict: 0 the reload applied, 1
+//! it did not (with the daemon's reason when the config was refused, or
+//! because another writer kept the config locked), 2 the config did not
+//! load, so nothing was sent, and 5 the reload is still running and may
+//! still apply. The 5 means what it
+//! means for the custom-list verbs below: not active yet. Check `warden
+//! status` or `warden audit tail` before reloading again.
+//!
 //! # The custom-list and profile mount verbs
 //!
 //! `custom-list` and `profile mount`/`unmount` follow the operator-rules
@@ -56,17 +76,21 @@
 //! | 0 | a read, a valid plan, a no-op, or a committed change whose activation is `applied` or `not_required` |
 //! | 2 | invalid input or validation failure |
 //! | 3 | conflict: revision, row, plan, idempotency, stale cursor, already exists, list mounted |
-//! | 4 | failed before the commit (prepared or aborted), or the daemon's reply was lost and the change may have committed: check before a retry |
+//! | 4 | failed before the commit (prepared or aborted) |
 //! | 5 | committed but not active yet: activation `pending`, `failed`, `unknown` or `superseded`, or durability uncertain |
+//! | 6 | outcome unknown: the daemon's reply to an apply was lost and the change may have committed |
 //!
 //! A lost reply carries no operation id, so `warden custom-list operation
-//! <operation-id>` cannot look it up. Rerun the command with the same
-//! `--request-id` (an `apply --plan` file keeps its own): a used request id
-//! never commits twice. The rerun prints the stored receipt, or exits 3
-//! ("request_id was already used") when the config revision has moved and
-//! `--expect-revision` does not pin the first run's. Without `--request-id`
-//! each run draws a fresh id, so read the state first (`warden custom-list
-//! show <id>`, `warden profile show <id>`).
+//! <operation-id>` cannot look it up. Exit 6 prints the request id and the
+//! rerun that tells: the same command with the first run's `--request-id`
+//! and `--expect-revision`, or the same `apply --plan` file, within the
+//! 24 hours an operator receipt lives. A used request id never commits
+//! twice. A replay prints the stored receipt: Committed means applied; a
+//! stored Aborted receipt exits 4 and means not applied. "plan is unknown
+//! or expired" with the same request id means not applied: plan again.
+//! Without the first run's `--expect-revision` the rerun can exit 3
+//! ("request_id was already used"), which also means the first run was
+//! recorded.
 //!
 //! # Collision with clap: usage errors are also 2
 //!
@@ -107,10 +131,17 @@ pub const CONFIG: i32 = 2;
 /// Never returned by a mutating verb.
 pub const NEGATIVE: i32 = 3;
 
+/// The daemon answered and DNS filters, but at least one reason needs the
+/// operator. Distinct from [`FAILURE`] because a load balancer should keep
+/// this host, and from [`SUCCESS`] because a monitor must see it.
+///
+/// Returned only by `warden status`.
+pub const DEGRADED: i32 = 7;
+
 /// One-line summary of the contract, for a `--help` epilogue or an error
 /// hint. Kept next to the constants so the prose cannot drift from them.
 pub const CONTRACT_SUMMARY: &str =
-    "exit codes: 0 success · 1 failed · 2 config invalid · 3 negative answer (query BLOCKED, resolve REFUSED, config diff DIFFERS)";
+    "exit codes: 0 success · 1 failed · 2 config invalid · 3 negative answer (query BLOCKED, resolve REFUSED, config diff DIFFERS) · 7 degraded (status)";
 
 /// Exit the process with `code`, skipping the `std::process::exit` call
 /// entirely when the code is [`SUCCESS`].
@@ -132,12 +163,12 @@ pub fn exit_with(code: i32) {
 mod tests {
     use super::*;
 
-    /// The four codes must stay distinct — a duplicate would silently
-    /// merge two operator-visible states into one, which is the exact
-    /// defect this module exists to remove.
+    /// The codes must stay distinct — a duplicate would silently merge two
+    /// operator-visible states into one, which is the exact defect this
+    /// module exists to remove.
     #[test]
-    fn the_four_codes_are_distinct() {
-        let all = [SUCCESS, FAILURE, CONFIG, NEGATIVE];
+    fn the_codes_are_distinct() {
+        let all = [SUCCESS, FAILURE, CONFIG, NEGATIVE, DEGRADED];
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
                 assert_ne!(a, b, "two contract codes collided");
@@ -149,7 +180,7 @@ mod tests {
     #[test]
     fn success_is_zero_and_the_rest_are_not() {
         assert_eq!(SUCCESS, 0);
-        for code in [FAILURE, CONFIG, NEGATIVE] {
+        for code in [FAILURE, CONFIG, NEGATIVE, DEGRADED] {
             assert_ne!(code, 0, "a failure code that is 0 is the original bug");
         }
     }
@@ -158,7 +189,7 @@ mod tests {
     /// renumbered, this catches the prose going stale.
     #[test]
     fn contract_summary_names_every_code() {
-        for code in [SUCCESS, FAILURE, CONFIG, NEGATIVE] {
+        for code in [SUCCESS, FAILURE, CONFIG, NEGATIVE, DEGRADED] {
             assert!(
                 CONTRACT_SUMMARY.contains(&code.to_string()),
                 "CONTRACT_SUMMARY does not mention code {code}: {CONTRACT_SUMMARY}"

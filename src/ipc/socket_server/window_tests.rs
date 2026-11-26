@@ -9,6 +9,8 @@ fn bucket(hour: u64, q: u64, b: u64, h: u64) -> TimeBucketDto {
         queries: q,
         blocked: b,
         cache_hits: h,
+        failed: 0,
+        refused: 0,
     }
 }
 
@@ -126,4 +128,21 @@ fn intrahour_fragments_share_the_same_rate_and_delta_bucket() {
         compute_24h_stats(&fragmented, 100 * 3600 + 30),
         compute_24h_stats(&canonical, 100 * 3600 + 30)
     );
+}
+
+#[test]
+fn security_refusals_leave_the_block_share_and_not_the_cache_rate() {
+    let bucket_with = |hour, q, b, h, refused| TimeBucketDto {
+        refused,
+        ..bucket(hour, q, b, h)
+    };
+    let buckets = [
+        bucket_with(99, 100, 20, 40, 0),
+        bucket_with(100, 1000, 920, 40, 900),
+    ];
+    let (cache, blocked, cache_delta, blocked_delta) = compute_24h_stats(&buckets, NOW);
+    assert!((blocked - 20.0).abs() < 1e-9, "got {blocked}");
+    assert!(blocked_delta.abs() < 1e-9, "got {blocked_delta}");
+    assert!((cache - 50.0).abs() < 1e-9, "got {cache}");
+    assert!(cache_delta.abs() < 1e-9, "got {cache_delta}");
 }

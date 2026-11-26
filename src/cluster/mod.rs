@@ -9,6 +9,7 @@ pub(crate) mod artifact_apply;
 mod artifact_tests;
 pub mod certgen;
 pub(crate) mod corpus;
+mod credential_set;
 pub mod dto;
 pub(crate) mod ledger;
 pub mod lifecycle;

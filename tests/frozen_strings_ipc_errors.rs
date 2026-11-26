@@ -16,6 +16,7 @@
 //! literal here in the same commit. Byte-for-byte equality is the
 //! whole point of the trip-wire.
 
+use purge_warden::ipc::errors::IPC_ERROR_CONFIG_UNWRITABLE;
 use purge_warden::ipc::errors::{
     ipc_error, IpcError, IPC_ERROR_COMMAND_TOO_LARGE, IPC_ERROR_CONCURRENT_EDIT,
     IPC_ERROR_CONFIG_READ_FAILED, IPC_ERROR_CONFIG_SAVED_RELOAD_CLOSED,
@@ -33,6 +34,7 @@ use purge_warden::ipc::errors::{
     IPC_ERROR_NO_ARP_MAC_FOR_IP, IPC_ERROR_NO_CONFIG_PATH, IPC_ERROR_NO_PROFILES_RESOLVER_PROMOTE,
     IPC_ERROR_NO_PROFILE_RESOLVER, IPC_ERROR_OPERATOR_RULES_UNAVAILABLE,
     IPC_ERROR_PROFILE_NOT_FOUND, IPC_ERROR_RELOAD_CHANNEL_CLOSED, IPC_ERROR_RELOAD_NOT_AVAILABLE,
+    IPC_ERROR_RELOAD_OUTCOME_PENDING, IPC_ERROR_RELOAD_REJECTED_PREFIX,
     IPC_ERROR_RETENTION_OUT_OF_RANGE, IPC_ERROR_SHUTDOWN_CHANNEL_CLOSED,
     IPC_ERROR_SHUTDOWN_NOT_AVAILABLE, IPC_ERROR_STAGE_FAILED, IPC_ERROR_TARGET_READ_FAILED,
     IPC_ERROR_TARGET_SCAN_FAILED, IPC_ERROR_TARGET_WRITE_FAILED, IPC_ERROR_TOKEN_MISMATCH,
@@ -40,6 +42,7 @@ use purge_warden::ipc::errors::{
     IPC_ERROR_VALIDATOR_REJECTED,
 };
 use purge_warden::ipc::protocol::IpcResponse;
+use purge_warden::ipc::RELOAD_OUTCOME_TIMEOUT;
 
 // ─────────────────────────────────────────────────────────────────────
 // Byte-for-byte literal pins.
@@ -145,6 +148,31 @@ fn ipc_error_reload_channel_closed_is_frozen() {
 #[test]
 fn ipc_error_reload_not_available_is_frozen() {
     assert_eq!(IPC_ERROR_RELOAD_NOT_AVAILABLE, "reload not available");
+}
+
+#[test]
+fn ipc_error_reload_outcome_pending_is_frozen() {
+    assert_eq!(
+        IPC_ERROR_RELOAD_OUTCOME_PENDING,
+        "reload is still running after 25 seconds; it may still apply. Check `warden status` or `warden audit tail`. Do not retry automatically."
+    );
+    // The text names the daemon's real wait, so changing one moves both.
+    assert!(IPC_ERROR_RELOAD_OUTCOME_PENDING.contains(&format!(
+        "after {} seconds",
+        RELOAD_OUTCOME_TIMEOUT.as_secs()
+    )));
+}
+
+#[test]
+fn ipc_error_reload_rejected_prefix_is_frozen() {
+    assert_eq!(IPC_ERROR_RELOAD_REJECTED_PREFIX, "reload rejected: ");
+    assert_eq!(
+        IpcError::ReloadRejected {
+            reason: "reload requires daemon restart for runtime sections: cache".into()
+        }
+        .operator_message(),
+        "reload rejected: reload requires daemon restart for runtime sections: cache"
+    );
 }
 
 #[test]
@@ -297,6 +325,14 @@ fn ipc_error_target_scan_failed_is_frozen() {
 }
 
 #[test]
+fn ipc_error_config_unwritable_is_frozen() {
+    assert_eq!(
+        IPC_ERROR_CONFIG_UNWRITABLE,
+        "the config tree cannot be written now; see the daemon log; nothing was written"
+    );
+}
+
+#[test]
 fn ipc_error_internal_is_frozen() {
     assert_eq!(IPC_ERROR_INTERNAL, "internal error; see daemon log");
 }
@@ -352,8 +388,8 @@ fn ipc_error_config_saved_reload_closed_is_frozen() {
 fn ipc_error_duplicate_device_name_template_is_frozen() {
     assert_eq!(
         IPC_ERROR_DUPLICATE_DEVICE_NAME,
-        "a device named \"{name}\" already exists. Pick a different name, or use \
-         `warden device set {name} ...` to update the existing one."
+        "a device named \"{name}\" already exists. Pick a different name, or update the \
+         existing device."
     );
 }
 
@@ -365,8 +401,8 @@ fn ipc_error_duplicate_device_name_substitutes_name() {
     .operator_message();
     assert_eq!(
         msg,
-        "a device named \"laptop\" already exists. Pick a different name, or use \
-         `warden device set laptop ...` to update the existing one."
+        "a device named \"laptop\" already exists. Pick a different name, or update the \
+         existing device."
     );
     assert!(!msg.contains("{name}"), "leftover placeholder in {msg:?}");
 }
@@ -395,7 +431,7 @@ fn ipc_error_duplicate_device_ip_substitutes_ip() {
 fn ipc_error_device_not_found_template_is_frozen() {
     assert_eq!(
         IPC_ERROR_DEVICE_NOT_FOUND,
-        "no device named \"{name}\" is configured. Run `warden device list` to see what is."
+        "no device named \"{name}\" is configured; list the devices to see which are."
     );
 }
 
@@ -407,7 +443,7 @@ fn ipc_error_device_not_found_substitutes_name() {
     .operator_message();
     assert_eq!(
         msg,
-        "no device named \"tablet\" is configured. Run `warden device list` to see what is."
+        "no device named \"tablet\" is configured; list the devices to see which are."
     );
 }
 
@@ -415,7 +451,7 @@ fn ipc_error_device_not_found_substitutes_name() {
 fn ipc_error_profile_not_found_template_is_frozen() {
     assert_eq!(
         IPC_ERROR_PROFILE_NOT_FOUND,
-        "no profile with id \"{id}\" is configured. Run `warden profile list` to see what is."
+        "no profile with id \"{id}\" is configured; list the profiles to see which are."
     );
 }
 
@@ -424,7 +460,7 @@ fn ipc_error_profile_not_found_substitutes_id() {
     let msg = IpcError::ProfileNotFound { id: "kids".into() }.operator_message();
     assert_eq!(
         msg,
-        "no profile with id \"kids\" is configured. Run `warden profile list` to see what is."
+        "no profile with id \"kids\" is configured; list the profiles to see which are."
     );
 }
 
@@ -432,8 +468,8 @@ fn ipc_error_profile_not_found_substitutes_id() {
 fn ipc_error_duplicate_profile_id_template_is_frozen() {
     assert_eq!(
         IPC_ERROR_DUPLICATE_PROFILE_ID,
-        "a profile with id \"{id}\" already exists. Pick a different id, or use \
-         `warden profile set {id} ...` to update the existing one."
+        "a profile with id \"{id}\" already exists. Pick a different id, or update the \
+         existing profile."
     );
 }
 
@@ -445,8 +481,8 @@ fn ipc_error_duplicate_profile_id_substitutes_id() {
     .operator_message();
     assert_eq!(
         msg,
-        "a profile with id \"default\" already exists. Pick a different id, or use \
-         `warden profile set default ...` to update the existing one."
+        "a profile with id \"default\" already exists. Pick a different id, or update the \
+         existing profile."
     );
 }
 
@@ -517,7 +553,7 @@ fn ipc_error_helper_wraps_payload_bearing_variant() {
         IpcResponse::Error { message } => {
             assert_eq!(
                 message,
-                "no device named \"phone\" is configured. Run `warden device list` to see what is."
+                "no device named \"phone\" is configured; list the devices to see which are."
             );
         }
         other => panic!("expected IpcResponse::Error, got {other:?}"),
@@ -563,6 +599,10 @@ fn ipc_error_wire_payload_carries_no_path() {
         IpcError::ListForgetCompletionTimeout,
         IpcError::ReloadChannelClosed,
         IpcError::ReloadNotAvailable,
+        IpcError::ReloadOutcomePending,
+        IpcError::ReloadRejected {
+            reason: "cannot read /etc/purge-warden/x.toml".into(),
+        },
         IpcError::ShutdownChannelClosed,
         IpcError::ShutdownNotAvailable,
         IpcError::TrackingNotEnabled,
@@ -592,6 +632,9 @@ fn ipc_error_wire_payload_carries_no_path() {
         IpcError::ConcurrentEdit,
         IpcError::TargetScanFailed,
         IpcError::ConfigSavedReloadClosed,
+        IpcError::ConfigLocked {
+            text: IPC_ERROR_CONFIG_UNWRITABLE.into(),
+        },
         IpcError::Internal,
     ] {
         let msg = kind.operator_message();
@@ -635,7 +678,7 @@ fn list_policy_unknown_list_names_profile_and_list() {
 ///
 /// It must name the **verb** that declares the ack, not merely the field:
 /// the old TUI consent gate earned its reputation by telling operators to
-/// set a TOML key the interface gave them no way to set (CLAUDE.md
+/// set a TOML key the interface gave them no way to set (the project rules
 /// §Neutrality). It must also name the profile as well as the list — the
 /// ack lives on the list's row, the offence lives in the profile.
 #[test]

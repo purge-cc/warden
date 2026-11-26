@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -8,11 +9,14 @@ use super::error::{ErrorCode, OperatorRulesError as Error};
 use crate::config::custom_list::grammar::compose_line;
 use crate::config::loader::LoadedConfigV5;
 use crate::config::policy_revision::{
-    PolicyMemberKind as Kind, PolicyMemberState, PolicyRevisionInventory as Inventory,
-    PolicyRevisionMember as Member, PolicyRevisionSnapshot,
+    PolicyMemberKind as Kind, PolicyRevisionInventory as Inventory, PolicyRevisionMember as Member,
+    PolicyRevisionSnapshot,
 };
+use crate::config::schema::validator::{DISPLAY_NAME_MAX_BYTES, FREE_TEXT_MAX_BYTES};
 use crate::config::schema::Id;
 use crate::filter::operator_rules::parse_rule_ast;
+use crate::mcp::psl::suffix_warning;
+use crate::policy_write::{PolicyOp, Workspace};
 
 pub(crate) fn digest(bytes: &[u8]) -> String {
     hex_key(Sha256::digest(bytes).into())
@@ -97,8 +101,12 @@ fn valid_id(id: &str) -> Result<(), Error> {
         .map_err(|e| Error::new(ErrorCode::InvalidId, e.to_string()))
 }
 
+/// `ops`, when given, are the operations of a policy plan, which stage in
+/// place of the operations of `request`; those are then only the custom
+/// list operations of `ops`.
 pub(crate) fn validate_request(
     request: &BatchRequest,
+    ops: Option<&[PolicyOp]>,
     limits: TransportLimits,
 ) -> Result<(), Error> {
     if request.contract_version != CONTRACT_VERSION {
@@ -109,20 +117,21 @@ pub(crate) fn validate_request(
     }
     if request.request_id.is_empty()
         || request.request_id.len() > 128
-        || request.request_id.chars().any(char::is_control)
+        || crate::tui::text::terminal_safe(&request.request_id) != request.request_id
     {
         return Err(Error::new(
             ErrorCode::InvalidRequest,
             "request_id must contain 1–128 non-control bytes",
         ));
     }
-    if request.operations.is_empty() {
+    let count = ops.map_or(request.operations.len(), <[_]>::len);
+    if count == 0 {
         return Err(Error::new(
             ErrorCode::InvalidRequest,
             "operations must not be empty",
         ));
     }
-    if request.operations.len() > limits.max_operations || request.operations.len() > 256 {
+    if count > limits.max_operations || count > 256 {
         return Err(Error::new(
             ErrorCode::TransportLimitExceeded,
             "batch exceeds transport operation limit; use REST for larger atomic batches",
@@ -194,25 +203,45 @@ fn canonical_rule(rule: &str) -> Result<String, Error> {
     Ok(rule.trim().to_string())
 }
 
+/// Refuses list text longer than `max` bytes, the bounds the validator
+/// puts on the same fields of other entities, or text that would act on
+/// the terminal of the operator who lists it. The refusal never quotes
+/// the value.
+fn shown_text(field: &str, value: &str, max: usize) -> Result<(), Error> {
+    if value.len() > max {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            format!("{field} must be at most {max} bytes"),
+        ));
+    }
+    if value.chars().any(crate::tui::text::is_terminal_unsafe) {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            format!("{field} must not contain control or bidi characters"),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) struct Candidate {
     pub plan: Plan,
     pub inventory: Inventory,
 }
 
-struct PackEdit {
+struct PackEdit<'a> {
     revision: String,
-    original: String,
+    original: &'a str,
     replacements: BTreeMap<usize, String>,
     deletions: BTreeSet<usize>,
     appended: Vec<String>,
     edited_original_rows: BTreeSet<usize>,
 }
 
-impl PackEdit {
-    fn new(original: &str) -> Self {
+impl<'a> PackEdit<'a> {
+    fn new(original: &'a str) -> Self {
         Self {
             revision: digest(original.as_bytes()),
-            original: original.to_string(),
+            original,
             replacements: BTreeMap::new(),
             deletions: BTreeSet::new(),
             appended: Vec::new(),
@@ -283,14 +312,18 @@ impl PackEdit {
         original.chain(self.appended.iter().map(String::as_str))
     }
 
-    fn render(self) -> String {
+    fn render(self) -> Cow<'a, str> {
+        // An untouched pack keeps its snapshot text as the member bytes.
+        if self.replacements.is_empty() && self.deletions.is_empty() && self.appended.is_empty() {
+            return Cow::Borrowed(self.original);
+        }
         let mut body = String::with_capacity(
             self.original.len() + self.appended.iter().map(String::len).sum::<usize>(),
         );
         for raw in self.effective_rows() {
             body.push_str(raw);
         }
-        body
+        Cow::Owned(body)
     }
 }
 
@@ -301,13 +334,15 @@ fn row_conflict() -> Error {
     )
 }
 
+/// Stages `request` on one workspace; `ops` as in [`validate_request`].
 pub(crate) fn build(
     request: &BatchRequest,
+    ops: Option<&[PolicyOp]>,
     snapshot: &PolicyRevisionSnapshot,
     loaded: &LoadedConfigV5,
     limits: TransportLimits,
 ) -> Result<Candidate, Error> {
-    validate_request(request, limits)?;
+    validate_request(request, ops, limits)?;
     primary_only(loaded)?;
     if request.expected_config_revision != snapshot.revision().to_string() {
         return Err(Error::new(
@@ -315,36 +350,31 @@ pub(crate) fn build(
             "configuration changed; read and plan again",
         ));
     }
-    let mut docs = BTreeMap::<PathBuf, (Kind, toml::Value)>::new();
-    let mut packs = BTreeMap::<String, PackEdit>::new();
-    let mut original = BTreeMap::new();
-    let mut master = PathBuf::new();
-    for member in snapshot.inventory().members() {
-        let PolicyMemberState::Present(bytes) = member.state() else {
+    let (mut workspace, texts) = Workspace::open(snapshot)?;
+    let mut packs = texts
+        .into_iter()
+        .map(|(id, text)| (id, PackEdit::new(text)))
+        .collect::<BTreeMap<_, _>>();
+    let before_mounts = profile_mounts(workspace.before())?;
+    let rules_only: Vec<_>;
+    let ops = match ops {
+        Some(ops) => ops,
+        None => {
+            rules_only = request
+                .operations
+                .iter()
+                .cloned()
+                .map(PolicyOp::CustomList)
+                .collect();
+            rules_only.as_slice()
+        }
+    };
+    let mut warnings = vec![];
+    for op in ops {
+        let PolicyOp::CustomList(operation) = op else {
+            op.stage_entity(&mut workspace)?;
             continue;
         };
-        original.insert(member.path().to_path_buf(), bytes.clone());
-        let text = std::str::from_utf8(bytes).map_err(Error::storage)?;
-        if member.kind() == Kind::Pack {
-            let id = member
-                .path()
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| Error::new(ErrorCode::UnsafePath, "invalid pack path"))?;
-            packs.insert(id.to_string(), PackEdit::new(text));
-        } else {
-            if member.kind() == Kind::Master {
-                master = member.path().to_path_buf();
-            }
-            docs.insert(
-                member.path().to_path_buf(),
-                (member.kind(), toml::from_str(text).map_err(Error::storage)?),
-            );
-        }
-    }
-    let original_docs = docs.clone();
-    let before_mounts = profile_mounts(&original_docs)?;
-    for operation in &request.operations {
         let id = match operation {
             Operation::CreateList { id, .. }
             | Operation::SetMetadata { id, .. }
@@ -357,7 +387,8 @@ pub(crate) fn build(
             | Operation::DeleteList { id, .. } => id,
         };
         valid_id(id)?;
-        let declaration_path = docs
+        let declaration_path = workspace
+            .docs
             .iter()
             .find(|(_, (_, doc))| {
                 entries(doc)
@@ -378,6 +409,8 @@ pub(crate) fn build(
                 into,
                 ..
             } => {
+                shown_text("display_name", display_name, DISPLAY_NAME_MAX_BYTES)?;
+                shown_text("description", description, FREE_TEXT_MAX_BYTES)?;
                 if declaration_path.is_some()
                     || snapshot
                         .orphan_packs()
@@ -389,7 +422,9 @@ pub(crate) fn build(
                         format!("custom list or orphan pack {id} already exists"),
                     ));
                 }
-                let path = into.as_ref().map_or_else(|| master.clone(), PathBuf::from);
+                let path = into
+                    .as_ref()
+                    .map_or_else(|| workspace.master().to_path_buf(), PathBuf::from);
                 if path.is_absolute()
                     || path
                         .components()
@@ -400,19 +435,19 @@ pub(crate) fn build(
                         "into must be a canonical relative member path",
                     ));
                 }
-                if !docs.contains_key(&path) {
+                if !workspace.docs.contains_key(&path) {
                     if path.extension().and_then(|s| s.to_str()) != Some("toml") {
                         return Err(Error::new(
                             ErrorCode::UnsafePath,
                             "into must name a relative TOML member",
                         ));
                     }
-                    docs.insert(
+                    workspace.docs.insert(
                         path.clone(),
                         (Kind::Include, toml::Value::Table(toml::map::Map::new())),
                     );
                 }
-                let doc = &mut docs.get_mut(&path).unwrap().1;
+                let doc = &mut workspace.docs.get_mut(&path).unwrap().1;
                 let mut row = toml::map::Map::new();
                 row.insert("id".into(), id.clone().into());
                 row.insert("display_name".into(), display_name.clone().into());
@@ -433,7 +468,17 @@ pub(crate) fn build(
                 description,
                 ..
             } => {
-                let doc = &mut docs.get_mut(&declaration_path.unwrap()).unwrap().1;
+                if let Some(value) = display_name {
+                    shown_text("display_name", value, DISPLAY_NAME_MAX_BYTES)?;
+                }
+                if let Some(value) = description {
+                    shown_text("description", value, FREE_TEXT_MAX_BYTES)?;
+                }
+                let doc = &mut workspace
+                    .docs
+                    .get_mut(&declaration_path.unwrap())
+                    .unwrap()
+                    .1;
                 let row = doc
                     .get_mut("custom_lists")
                     .unwrap()
@@ -454,13 +499,17 @@ pub(crate) fn build(
             Operation::AddDomainRule { domain, action, .. } => {
                 let line = compose_line(domain, *action == RuleAction::Allow)
                     .map_err(|e| Error::new(ErrorCode::InvalidRule, e.to_string()))?;
+                warnings.extend(suffix_warning(id, &line));
                 append_rule(packs.get_mut(id).unwrap(), &line)?;
             }
             Operation::AddRawRule { rule, .. } => {
-                append_rule(packs.get_mut(id).unwrap(), &canonical_rule(rule)?)?;
+                let rule = canonical_rule(rule)?;
+                warnings.extend(suffix_warning(id, &rule));
+                append_rule(packs.get_mut(id).unwrap(), &rule)?;
             }
             Operation::ReplaceRule { row_ref, rule, .. } => {
                 let rule = canonical_rule(rule)?;
+                warnings.extend(suffix_warning(id, &rule));
                 let pack = packs.get_mut(id).unwrap();
                 let line = pack.begin_original_edit(id, row_ref)?;
                 let original = pack.original_raw(line)?;
@@ -482,7 +531,8 @@ pub(crate) fn build(
             }
             Operation::Mount { profile_id, .. } | Operation::Unmount { profile_id, .. } => {
                 valid_id(profile_id)?;
-                let profile = docs
+                let profile = workspace
+                    .docs
                     .values_mut()
                     .find_map(|(_, doc)| {
                         doc.get_mut("profiles").and_then(|p| p.get_mut(profile_id))
@@ -498,7 +548,7 @@ pub(crate) fn build(
             Operation::DeleteList {
                 cascade_unmount, ..
             } => {
-                for (_, doc) in docs.values_mut() {
+                for (_, doc) in workspace.docs.values_mut() {
                     if let Some(profiles) =
                         doc.get_mut("profiles").and_then(toml::Value::as_table_mut)
                     {
@@ -512,7 +562,9 @@ pub(crate) fn build(
                         }
                     }
                 }
-                docs.get_mut(&declaration_path.unwrap())
+                workspace
+                    .docs
+                    .get_mut(&declaration_path.unwrap())
                     .unwrap()
                     .1
                     .get_mut("custom_lists")
@@ -524,28 +576,11 @@ pub(crate) fn build(
             }
         }
     }
-    let after_mounts = profile_mounts(&docs)?;
-    let mut members = vec![];
-    for (path, (kind, value)) in docs {
-        let bytes = if original_docs
-            .get(&path)
-            .is_some_and(|(_, old)| old == &value)
-        {
-            original[&path].clone()
-        } else {
-            crate::config::toml_write::render_preserving(
-                std::str::from_utf8(original.get(&path).map_or(&[], Vec::as_slice))
-                    .map_err(Error::storage)?,
-                &value,
-            )
-            .map_err(Error::storage)?
-            .into_bytes()
-        };
-        members.push(Member::present(kind, path, bytes).map_err(Error::storage)?);
-    }
+    crate::policy_write::check_references(ops, &workspace)?;
+    let after_mounts = profile_mounts(&workspace.docs)?;
+    let mut members = workspace.render()?;
     let mut pack_bytes_after = 0;
     let mut rules_after = 0;
-    let mut warnings = vec![];
     let mut content_changed_lists = BTreeSet::new();
     for (id, pack) in packs {
         let body = pack.render();
@@ -567,12 +602,22 @@ pub(crate) fn build(
             warnings.push(format!("{id}: duplicate rule occurrences retained"));
         }
         let path = PathBuf::from(format!("packs/{id}.txt"));
-        if original.get(&path).map(Vec::as_slice) != Some(body.as_bytes()) {
+        if workspace.original(&path) != Some(body.as_bytes()) {
             content_changed_lists.insert(id.clone());
         }
-        members.push(Member::present(Kind::Pack, path, body.into_bytes()).map_err(Error::storage)?);
+        members.push(
+            Member::present(Kind::Pack, path, body.into_owned().into_bytes())
+                .map_err(Error::storage)?,
+        );
     }
-    let mut impacted = BTreeSet::new();
+    // A plan of custom list operations only keeps the impact, and so the
+    // plan hash, it always had.
+    let (mut impacted, mut recipients) =
+        if ops.iter().all(|op| matches!(op, PolicyOp::CustomList(_))) {
+            Default::default()
+        } else {
+            crate::policy_write::entity_impact(&workspace)
+        };
     for profile_id in before_mounts.keys().chain(after_mounts.keys()) {
         let before = before_mounts.get(profile_id);
         let after = after_mounts.get(profile_id);
@@ -585,24 +630,7 @@ pub(crate) fn build(
         }
     }
     let inventory = Inventory::new(members).map_err(Error::storage)?;
-    let mut touched = BTreeSet::new();
-    for member in inventory.members() {
-        if let PolicyMemberState::Present(bytes) = member.state() {
-            if original.get(member.path()) != Some(bytes) {
-                touched.insert(member.path().display().to_string());
-            }
-        }
-    }
-    for path in original.keys() {
-        if !inventory
-            .members()
-            .iter()
-            .any(|member| member.path() == path)
-        {
-            touched.insert(path.display().to_string());
-        }
-    }
-    let mut recipients = BTreeSet::new();
+    let touched = workspace.touched(&inventory);
     for device in &loaded.config.devices {
         if device
             .profile
@@ -868,4 +896,400 @@ fn append_rule(pack: &mut PackEdit, rule: &str) -> Result<bool, Error> {
     }
     pack.appended.push(format!("{rule}\n"));
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operator_rules::{OperatorRulesService, PageRequest};
+
+    const MASTER: &str = r#"# operator comment
+schema_version = 5
+includes = ["lists.d/*.toml"]
+
+[upstream]
+servers = ["192.0.2.1:53"]
+
+[server]
+default_profile = "household"
+
+# The household mounts one list.
+[profiles.household]
+display_name = "Whole household"
+custom_lists = ["kept"]
+
+[profiles.kids]
+display_name = "Kids"
+
+[[devices]]
+id = "tablet"
+display_name = "Tablet"
+ip = "192.0.2.10"
+profile = "kids"
+"#;
+    const LISTS: &str = r#"# Lists the batch edits.
+[[custom_lists]]
+id = "kept"
+display_name = "Kept"
+
+[[custom_lists]]
+id = "gone"
+display_name = "Gone"
+"#;
+    const QUIET: &str = r#"# A list the batch never touches.
+[[custom_lists]]
+id = "quiet"
+display_name = "Quiet"
+"#;
+
+    /// The hash covers every member's bytes, the touched members and the
+    /// impact, so a change in how the tree is edited or rendered moves it.
+    #[test]
+    fn plan_hash_is_unchanged_for_a_fixed_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("lists.d")).unwrap();
+        std::fs::create_dir_all(root.join("packs")).unwrap();
+        std::fs::write(root.join("config.toml"), MASTER).unwrap();
+        std::fs::write(root.join("lists.d/lists.toml"), LISTS).unwrap();
+        std::fs::write(root.join("lists.d/quiet.toml"), QUIET).unwrap();
+        std::fs::write(root.join("packs/kept.txt"), "||one.example^\n").unwrap();
+        std::fs::write(root.join("packs/gone.txt"), "||two.example^\n").unwrap();
+        std::fs::write(root.join("packs/quiet.txt"), "||three.example^\n").unwrap();
+        let service = OperatorRulesService::new(root.join("config.toml"));
+        let request = BatchRequest {
+            contract_version: 1,
+            request_id: "fixed".into(),
+            expected_config_revision: service
+                .read(PageRequest::default(), TransportLimits::IPC)
+                .unwrap()
+                .config_revision,
+            operations: vec![
+                Operation::CreateList {
+                    id: "fresh".into(),
+                    display_name: "Fresh".into(),
+                    description: "new".into(),
+                    into: Some("lists.d/lists.toml".into()),
+                },
+                Operation::AddDomainRule {
+                    id: "fresh".into(),
+                    domain: "ads.example".into(),
+                    action: RuleAction::Deny,
+                },
+                Operation::Mount {
+                    id: "fresh".into(),
+                    profile_id: "kids".into(),
+                },
+                Operation::SetMetadata {
+                    id: "kept".into(),
+                    display_name: None,
+                    description: Some("still here".into()),
+                },
+                Operation::AddRawRule {
+                    id: "kept".into(),
+                    rule: "@@||ok.example^".into(),
+                },
+                Operation::DeleteList {
+                    id: "gone".into(),
+                    cascade_unmount: false,
+                },
+            ],
+            expected_plan_hash: None,
+        };
+        let plan = service.plan(&request, TransportLimits::IPC).unwrap();
+        assert_eq!(
+            plan.touched_members,
+            [
+                "config.toml",
+                "lists.d/lists.toml",
+                "packs/fresh.txt",
+                "packs/gone.txt",
+                "packs/kept.txt"
+            ]
+        );
+        assert_eq!(
+            plan.plan_hash,
+            "c35f13241ba826ceb18d5f0d2baed138859a36def769f6e79570c552a67a2b1b"
+        );
+    }
+
+    #[test]
+    fn unchanged_packs_are_not_rerendered() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("packs")).unwrap();
+        std::fs::write(
+            root.join("config.toml"),
+            r#"schema_version = 5
+
+[upstream]
+servers = ["192.0.2.1:53"]
+
+[profiles.edited]
+display_name = "Edited"
+custom_lists = ["edited"]
+
+[profiles.quiet]
+display_name = "Quiet"
+custom_lists = ["quiet"]
+
+[[custom_lists]]
+id = "edited"
+display_name = "Edited"
+
+[[custom_lists]]
+id = "quiet"
+display_name = "Quiet"
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("packs/edited.txt"), "||one.example^\n").unwrap();
+        std::fs::write(root.join("packs/quiet.txt"), "# untouched\n||two.example^").unwrap();
+        let master = root.join("config.toml");
+        let now = time::OffsetDateTime::now_utc();
+        let guard = crate::config::write_lock::acquire_for_read(&master).unwrap();
+        let first =
+            crate::config::loader::load_config_v5_with_policy_overlays_under_service_read_guard(
+                &guard, &master, now, None, None,
+            )
+            .unwrap();
+        let (snapshot, loaded) =
+            crate::config::policy_revision::capture_coherent_loaded_v5_under_read_guard(
+                &guard, &first, now,
+            )
+            .unwrap();
+        let request = BatchRequest {
+            contract_version: 1,
+            request_id: "one-pack".into(),
+            expected_config_revision: snapshot.revision().to_string(),
+            operations: vec![Operation::AddDomainRule {
+                id: "edited".into(),
+                domain: "three.example".into(),
+                action: RuleAction::Deny,
+            }],
+            expected_plan_hash: None,
+        };
+        let candidate = build(&request, None, &snapshot, &loaded, TransportLimits::IPC).unwrap();
+        let state = |inventory: &Inventory, path: &str| {
+            inventory
+                .members()
+                .iter()
+                .find(|member| member.path() == Path::new(path))
+                .map(|member| member.state().clone())
+                .unwrap()
+        };
+        assert_eq!(
+            state(&candidate.inventory, "packs/quiet.txt"),
+            state(snapshot.inventory(), "packs/quiet.txt")
+        );
+        assert_ne!(
+            state(&candidate.inventory, "packs/edited.txt"),
+            state(snapshot.inventory(), "packs/edited.txt")
+        );
+        assert_eq!(candidate.plan.touched_members, ["packs/edited.txt"]);
+        // Only the edited pack changed content, so only its profile is impacted.
+        assert_eq!(candidate.plan.impacted_profiles, ["edited"]);
+        // Equal bytes do not show a new render; the same buffer does.
+        let edit = PackEdit::new("a\nb");
+        let text = edit.original.as_ptr();
+        let body = edit.render();
+        assert_eq!(body.as_ptr(), text);
+    }
+
+    /// A list's name or description that would act on the terminal of the
+    /// operator who lists it, or that is over its byte cap, is refused for
+    /// every actor before any write, and the refusal does not quote it.
+    /// Plain non-ASCII text up to the cap is kept.
+    #[test]
+    fn list_text_that_acts_on_a_terminal_is_refused_before_any_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("packs")).unwrap();
+        std::fs::write(
+            root.join("config.toml"),
+            "schema_version = 5\n[upstream]\nservers = [\"192.0.2.1:53\"]\n\
+             [profiles.household]\ndisplay_name = \"Household\"\n\
+             [[custom_lists]]\nid = \"kept\"\ndisplay_name = \"Kept\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("packs/kept.txt"), "||one.example^\n").unwrap();
+        let service = OperatorRulesService::new(root.join("config.toml"));
+        let request = |id: &str, operation: Operation| BatchRequest {
+            contract_version: 1,
+            request_id: id.into(),
+            expected_config_revision: service
+                .read(PageRequest::default(), TransportLimits::IPC)
+                .unwrap()
+                .config_revision,
+            operations: vec![operation],
+            expected_plan_hash: None,
+        };
+        let create = |id: &str, display_name: &str, description: &str| Operation::CreateList {
+            id: id.into(),
+            display_name: display_name.into(),
+            description: description.into(),
+            into: None,
+        };
+        let set = |display_name: Option<&str>, description: Option<&str>| Operation::SetMetadata {
+            id: "kept".into(),
+            display_name: display_name.map(Into::into),
+            description: description.map(Into::into),
+        };
+        let actors = [("uid:0", "test"), ("mcp:cred-1", "mcp")].map(|(identity, origin)| Actor {
+            identity: identity.into(),
+            origin: origin.into(),
+        });
+        let before = std::fs::read(root.join("config.toml")).unwrap();
+        for (field, max) in [("display_name", 128), ("description", 1024)] {
+            let unsafe_text = format!("{field} must not contain control or bidi characters");
+            let too_long = format!("{field} must be at most {max} bytes");
+            let mut cases: Vec<(String, &str)> = [
+                '\u{1b}', '\u{7}', '\u{85}', '\u{9b}', '\u{202e}', '\u{2066}',
+            ]
+            .map(|c| (format!("a{c}b"), unsafe_text.as_str()))
+            .into();
+            cases.extend([
+                ("a".repeat(max + 1), too_long.as_str()),
+                // Two bytes each: the cap counts bytes, not characters.
+                (format!("{}a", "é".repeat(max / 2)), too_long.as_str()),
+                // The length is checked first.
+                (format!("{}\u{1b}", "a".repeat(max)), too_long.as_str()),
+            ]);
+            for (text, message) in &cases {
+                let operations = if field == "display_name" {
+                    [create("fresh", text, ""), set(Some(text), None)]
+                } else {
+                    [create("fresh", "", text), set(None, Some(text))]
+                };
+                for operation in operations {
+                    let request = request("refused", operation);
+                    let mut errors =
+                        vec![service.plan(&request, TransportLimits::IPC).unwrap_err()];
+                    for actor in &actors {
+                        errors.push(
+                            service
+                                .apply_with_prepared(actor, &request, TransportLimits::IPC, |_| {
+                                    panic!("a refused request must not reach its intent")
+                                })
+                                .unwrap_err(),
+                        );
+                    }
+                    for error in errors {
+                        assert_eq!(error.code, ErrorCode::InvalidRequest, "{text:?}: {error:?}");
+                        assert_eq!(error.message, *message, "{text:?}");
+                    }
+                    assert_eq!(std::fs::read(root.join("config.toml")).unwrap(), before);
+                    assert!(!root.join("packs/fresh.txt").exists());
+                }
+            }
+        }
+        let plain = "Café 家";
+        let (name, about) = ("é".repeat(64), "é".repeat(512));
+        let (ascii_name, ascii_about) = ("a".repeat(128), "a".repeat(1024));
+        for (n, (id, operation, shown)) in [
+            ("fresh", create("fresh", plain, plain), (plain, plain)),
+            ("kept", set(Some(plain), Some(plain)), (plain, plain)),
+            (
+                "long",
+                create("long", &name, &ascii_about),
+                (name.as_str(), ascii_about.as_str()),
+            ),
+            (
+                "kept",
+                set(Some(&ascii_name), Some(&about)),
+                (ascii_name.as_str(), about.as_str()),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let receipt = service
+                .apply_with_prepared(
+                    &actors[0],
+                    &request(&format!("kept-{n}"), operation),
+                    TransportLimits::IPC,
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(receipt.persistence, PersistenceState::Committed);
+            let list = service.show(id).unwrap();
+            assert_eq!(
+                (list.display_name.as_str(), list.description.as_str()),
+                shown
+            );
+        }
+    }
+
+    /// Each rule a plan adds or puts in place with no registrable domain
+    /// gets a warning that names its suffix, and still counts as a rule.
+    /// A rule the plan leaves alone does not warn here.
+    #[test]
+    fn a_plan_warns_on_each_rule_it_adds_with_no_registrable_domain() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("packs")).unwrap();
+        std::fs::write(
+            root.join("config.toml"),
+            "schema_version = 5\n[upstream]\nservers = [\"192.0.2.1:53\"]\n\
+             [profiles.household]\ndisplay_name = \"Household\"\n\
+             [[custom_lists]]\nid = \"kept\"\ndisplay_name = \"Kept\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("packs/kept.txt"), "||net^\n").unwrap();
+        let service = OperatorRulesService::new(root.join("config.toml"));
+        let plan = |operation: Operation, rules: usize| {
+            let request = BatchRequest {
+                contract_version: 1,
+                request_id: "suffix".into(),
+                expected_config_revision: service
+                    .read(PageRequest::default(), TransportLimits::IPC)
+                    .unwrap()
+                    .config_revision,
+                operations: vec![operation],
+                expected_plan_hash: None,
+            };
+            let plan = service.plan(&request, TransportLimits::IPC).unwrap();
+            assert_eq!(plan.rules_after, rules, "{:?}", plan.request.operations);
+            plan.warnings
+        };
+        let warned = |rule: &str, suffix: &str| {
+            let warning = suffix_warning("kept", rule).unwrap();
+            assert!(warning.contains(&format!("names {suffix}, ")), "{warning}");
+            vec![warning]
+        };
+        for (rule, suffix) in crate::mcp::psl::SUFFIX_CASES {
+            let operation = Operation::AddRawRule {
+                id: "kept".into(),
+                rule: format!(" {rule} "),
+            };
+            let warnings = plan(operation, 2);
+            let want = suffix.map(|suffix| warned(rule, suffix));
+            assert_eq!(warnings, want.unwrap_or_default(), "{rule}");
+        }
+        for (domain, want) in [
+            ("co.uk", warned("||co.uk^", "co.uk")),
+            ("example.co.uk", vec![]),
+        ] {
+            let operation = Operation::AddDomainRule {
+                id: "kept".into(),
+                domain: domain.into(),
+                action: RuleAction::Deny,
+            };
+            let warnings = plan(operation, 2);
+            assert_eq!(warnings, want, "{domain}");
+        }
+        let row_ref = service
+            .rules("kept", PageRequest::default(), TransportLimits::IPC)
+            .unwrap()
+            .rows[0]
+            .row_ref
+            .clone();
+        let operation = Operation::ReplaceRule {
+            id: "kept".into(),
+            row_ref,
+            rule: "||co.za^".into(),
+        };
+        let warnings = plan(operation, 1);
+        assert_eq!(warnings, warned("||co.za^", "co.za"));
+    }
 }

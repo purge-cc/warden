@@ -1,4 +1,4 @@
-//! rev-2606 `rev2606-validator-entity-contracts`: cross-file byte-pins for
+//! an internal review `rev2606-validator-entity-contracts`: cross-file byte-pins for
 //! the operator-facing strings this fix sprint introduces. Same pattern as
 //! `tests/frozen_strings_lc2_engine.rs` — a silent rename that the inline
 //! tests miss surfaces here at code review (RR3 frozen-strings).
@@ -156,7 +156,7 @@ fn list_source_alias_conflict_template_byte_pinned() {
 ///    `extra_domains` is enforced ahead of the engine where nothing can.
 ///    An operator told "subscribe a list" would get a different
 ///    guarantee than the one they asked for.
-/// 3. It names no provider. CLAUDE.md §Neutrality binds frozen strings
+/// 3. It names no provider. the neutrality rule binds frozen strings
 ///    too — `neutrality-08` was a vendor name that hid inside one.
 #[test]
 fn n1_anti_bypass_enabled_no_domains_byte_pinned() {
@@ -215,7 +215,7 @@ fn n1_anti_bypass_warning_names_no_provider() {
     ] {
         assert!(
             !lower.contains(needle),
-            "frozen string names a provider ({needle}) — see CLAUDE.md §Neutrality"
+            "frozen string names a provider ({needle}) — see the neutrality rule"
         );
     }
 }
@@ -303,7 +303,7 @@ fn neutrality04_safe_search_warning_names_the_only_remaining_source() {
 }
 
 /// The retired table, named here and only here. A vendor name in a test
-/// asserting **absence** is the sanctioned use per CLAUDE.md §Neutrality;
+/// asserting **absence** is the sanctioned use per the neutrality rule;
 /// any of these appearing in the operator-facing string would mean the
 /// opinion came back through the diagnostic.
 #[test]

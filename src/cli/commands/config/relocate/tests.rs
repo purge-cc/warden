@@ -180,11 +180,16 @@ impl Fixture {
     }
 
     /// Every entry below the base except the PID directory and the lease
-    /// file, whose content a daemon start rewrites.
+    /// file, whose content a daemon start rewrites, and the audit log, which
+    /// a committed run appends to.
     fn tree(&self) -> BTreeMap<PathBuf, Entry> {
         let mut tree = manifest(&self.base, false);
+        let audit = self.layout.legacy.strip_prefix(&self.base).unwrap();
+        let audit = audit.join(crate::config::audit::AUDIT_DIR_NAME);
         tree.retain(|path, _| {
-            !path.starts_with("run") && path.file_name() != Some(OsStr::new(LEASE))
+            !path.starts_with("run")
+                && path.file_name() != Some(OsStr::new(LEASE))
+                && !path.starts_with(&audit)
         });
         tree
     }
@@ -439,6 +444,29 @@ fn forward_and_reverse_keep_bytes_inodes_and_owners() {
 }
 
 #[test]
+fn relocate_writes_record_with_post_move_master_path() {
+    let fixture = Fixture::new();
+    let log = crate::cli::commands::audit::audit_log_path_for(&fixture.etc_master());
+    crate::config::audit::AuditWriter::open(log).unwrap();
+    let hash = hex::encode(Sha256::digest(fs::read(fixture.legacy_master()).unwrap()));
+
+    for (options, from, to) in [
+        (FORWARD, fixture.legacy_master(), fixture.etc_master()),
+        (REVERSE, fixture.etc_master(), fixture.legacy_master()),
+    ] {
+        let outcome = fixture.run(options);
+        assert_eq!(outcome.code, 0, "{outcome:?}");
+        let record = crate::cli::commands::audit_emit::last_record(&to);
+        assert_eq!(record.action.as_deref(), Some("config.relocate"));
+        assert_eq!(record.files, vec![to.display().to_string()]);
+        assert_eq!(record.fields_before, Some(from.display().to_string()));
+        assert_eq!(record.fields_after, Some(to.display().to_string()));
+        assert_eq!(record.pre_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(record.post_hash.as_deref(), Some(hash.as_str()));
+    }
+}
+
+#[test]
 fn moved_tree_stays_usable_in_both_directions() {
     let fixture = Fixture::new();
     assert_eq!(fixture.run(FORWARD).code, 0);
@@ -688,6 +716,50 @@ fn refuses_an_unknown_warden_entry() {
     let fixture = Fixture::new();
     fs::write(fixture.layout.legacy.join(".warden-unknown"), "x").unwrap();
     assert_refused(&fixture, FORWARD, "unknown-entry");
+}
+
+#[test]
+fn a_legacy_root_holding_the_agent_names_is_not_refused_and_keeps_them() {
+    let fixture = Fixture::new();
+    let (legacy, etc) = (&fixture.layout.legacy, &fixture.layout.etc);
+    let pair = legacy.join(write_lock::AGENT_TLS_DIR);
+    fs::create_dir(&pair).unwrap();
+    fs::set_permissions(&pair, Permissions::from_mode(0o700)).unwrap();
+    fs::write(pair.join("agent.key"), "key stand-in\n").unwrap();
+    fs::write(pair.join("agent.crt"), "certificate stand-in\n").unwrap();
+    let env_file = legacy.join(".warden-agent-env-STAMP");
+    fs::write(&env_file, "env stand-in\n").unwrap();
+    let usage = legacy.join(crate::mcp::usage::STATE_FILE);
+    fs::create_dir_all(usage.parent().unwrap()).unwrap();
+    fs::write(&usage, "usage stand-in\n").unwrap();
+    let marker = legacy.join(crate::mcp::status::RESTORE_MARKER);
+    fs::write(&marker, "marker stand-in\n").unwrap();
+
+    let dry = fixture.run(DRY_FORWARD);
+    assert_eq!(dry.code, 0, "{dry:?}");
+    let forward = fixture.run(FORWARD);
+    assert_eq!(forward.code, 0, "{forward:?}");
+    assert!(!refused(&forward, "unknown-entry"), "{forward:?}");
+    // They are node state: the new root never holds them, so a
+    // `tls_cert` under the state directory stays valid.
+    assert_eq!(fs::read(pair.join("agent.key")).unwrap(), b"key stand-in\n");
+    assert_eq!(fs::read(&env_file).unwrap(), b"env stand-in\n");
+    assert_eq!(fs::read(&usage).unwrap(), b"usage stand-in\n");
+    assert_eq!(fs::read(&marker).unwrap(), b"marker stand-in\n");
+    assert!(!etc.join(write_lock::AGENT_TLS_DIR).exists());
+    assert!(!etc.join(".warden-agent-env-STAMP").exists());
+    assert!(!etc.join(".warden-agent-restore.json").exists());
+    assert!(!etc.join(".warden-agent-state").exists());
+}
+
+/// `enable` never creates a `.warden-agent-` name in the `/etc` root, so a
+/// reverse run refuses one it finds there instead of moving it.
+#[test]
+fn a_reverse_run_refuses_an_agent_name_in_the_etc_root() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.run(FORWARD).code, 0);
+    fs::write(fixture.layout.etc.join(".warden-agent-env-STAMP"), "x").unwrap();
+    assert_refused(&fixture, REVERSE, "unknown-entry");
 }
 
 #[test]

@@ -571,7 +571,16 @@ async fn restored_snapshot_lands_even_when_reload_fails_and_modal_is_closed() {
                 })
                 .await;
             assert!(
-                matches!(&outcome, SubmitOutcome::Ok(message) if reload_ok || message.contains("reload failed"))
+                matches!(&outcome, SubmitOutcome::Ok(message)
+                    if message.contains("previous config saved as")),
+                "the result line must name the copy: {outcome:?}"
+            );
+            assert!(
+                matches!(&outcome, SubmitOutcome::Ok(message) if reload_ok || (
+                    message.contains("reload not confirmed")
+                        && message.contains("isolated reload failure")
+                        && !message.contains("systemctl reload")
+                ))
             );
             assert!(config.is_some());
             assert_eq!(reload_error.is_none(), reload_ok);
@@ -902,4 +911,87 @@ async fn schema_four_restore_fails_with_the_archive_route_and_never_reloads() {
     assert!(config.is_none());
     assert!(reload_error.is_none());
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn an_unchanged_restore_sends_no_reload_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = master(&dir);
+    let output = tempfile::tempdir().unwrap();
+    let archive = output.path().join("same.tar.gz");
+    assert!(std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(dir.path())
+        .arg(".")
+        .status()
+        .unwrap()
+        .success());
+
+    let (outcome, _, reload_error) = execute_restore_with_reload(archive, path, async {
+        panic!("an unchanged restore must not reload")
+    })
+    .await;
+
+    assert!(
+        matches!(&outcome, backup_restore_modal::SubmitOutcome::Ok(message)
+            if message == "config already matches same.tar.gz; no reload requested"),
+        "{outcome:?}"
+    );
+    assert!(reload_error.is_none());
+}
+
+#[test]
+fn the_restore_result_names_the_copy_or_its_absence_and_the_restart() {
+    let copy = Path::new("/backups/config-x.tar.gz");
+    assert_eq!(
+        restore_result_tail(Some(copy), false, Some(&["node identity", "cache"]), &[]),
+        "; previous config saved as /backups/config-x.tar.gz; sections changed that need a \
+         restart: node identity, cache. Unless the daemon already runs these values, it refuses \
+         every reload until `systemctl restart purge-warden`."
+    );
+    assert_eq!(
+        restore_result_tail(None, true, None, &[]),
+        "; no copy taken"
+    );
+    assert_eq!(restore_result_tail(None, false, Some(&[]), &[]), "");
+}
+
+#[test]
+fn the_restore_result_names_a_warning() {
+    let warning = ["retention prune: ERR".to_string()];
+    assert_eq!(
+        restore_result_tail(None, false, None, &warning),
+        "; warning: retention prune: ERR"
+    );
+    let copy = Path::new("/backups/config-x.tar.gz");
+    let tail = restore_result_tail(Some(copy), false, Some(&["cache"]), &warning);
+    assert!(tail.starts_with("; previous config saved as "), "{tail}");
+    assert!(tail.ends_with("; warning: retention prune: ERR"), "{tail}");
+}
+
+/// The restart sentence ends with a full stop, which a `;` must not follow.
+#[test]
+fn a_warning_after_the_restart_sentence_follows_its_closing_backtick() {
+    let warnings = ["retention prune: ERR".to_string(), "second".to_string()];
+    let tail = restore_result_tail(None, false, Some(&["cache"]), &warnings);
+    assert!(
+        tail.ends_with(
+            "until `systemctl restart purge-warden`; warning: retention prune: ERR; \
+             warning: second"
+        ),
+        "{tail}"
+    );
+    assert!(!tail.contains(".;"), "{tail}");
+}
+
+/// A warning that ends with a full stop is not followed by `.;` either.
+#[test]
+fn a_full_stop_ending_a_warning_is_dropped_before_the_next_one() {
+    let warnings = ["first one.".to_string(), "second".to_string()];
+    assert_eq!(
+        restore_result_tail(None, false, None, &warnings),
+        "; warning: first one; warning: second"
+    );
 }

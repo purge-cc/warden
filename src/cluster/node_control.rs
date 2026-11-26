@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context};
@@ -24,7 +25,10 @@ use super::lifecycle::{LifecycleRequest, LifecycleStatus, NodeRole};
 use super::membership::SecretString;
 use super::store::PrivateStore;
 use crate::auth::token::{generate_token, hash_token, verify_token};
-use crate::config::write_lock::{acquire_for_migration, MigrationWriteLock};
+use crate::config::write_lock::{
+    acquire_for_migration, acquire_for_migration_within, MigrationWriteLock,
+};
+use crate::private_store::FileStamp;
 
 const STORE: &str = ".warden-node-control";
 const STATE: &str = "state.json";
@@ -61,10 +65,49 @@ const PRIMARY_TRANSACTION_STARTED: &str = "transaction already started";
 /// Concurrent requests on the Nodes port. Claims have their own few permits
 /// so slow claims cannot starve peers; nothing queues for a permit.
 const CLAIM_PERMITS: usize = 4;
-const REQUEST_PERMITS: usize = 32;
+pub(super) const REQUEST_PERMITS: usize = 32;
+/// How recent a Nodes operation or a heartbeat must be for a secondary to
+/// count as online before a primary endpoint change.
+const PEER_READY_SECS: u64 = 45;
+/// A claim in flight from one address. A claim refused for anything but a bad
+/// token does not count toward the lockout, so this is what stops one address
+/// from holding every claim permit.
+struct ClaimSlot {
+    controller: Arc<NodeController>,
+    address: std::net::IpAddr,
+}
+
+impl ClaimSlot {
+    fn take(controller: &Arc<NodeController>, address: std::net::IpAddr) -> Option<Self> {
+        let free = controller
+            .claims_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(address);
+        // Lazily: a slot built on a refusal would free the address on drop.
+        free.then(|| Self {
+            controller: Arc::clone(controller),
+            address,
+        })
+    }
+}
+
+impl Drop for ClaimSlot {
+    fn drop(&mut self) {
+        self.controller
+            .claims_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.address);
+    }
+}
+
 /// A claim body is a few hundred bytes sent with its headers.
 const CLAIM_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const CLAIM_BODY_LIMIT: usize = 64 * 1024;
+/// A claim's wait for the config lock ends well inside the source's 30 s
+/// request timeout.
+const CLAIM_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A Nodes request whose bearer or association token matches nothing.
 #[derive(Debug, Error)]
@@ -914,10 +957,30 @@ pub struct NodeController {
     active: Arc<dyn ActivePairProvider>,
     transition_gate: Arc<tokio::sync::Mutex<()>>,
     runtime_problems: std::sync::Mutex<Vec<String>>,
+    /// Whether `runtime_problems` has any, for readers that must not lock.
+    runtime_problem_present: AtomicBool,
+    /// Why the heartbeat offers no list corpus, apart from the problems the
+    /// Nodes supervisor replaces on each step, and the artifact hash whose
+    /// active pair ends it with no further heartbeat.
+    corpus_stall: std::sync::Mutex<Option<(String, Option<String>)>>,
+    /// When the heartbeat route last recorded an acknowledgement for each
+    /// Active member, by node id. Memory only: a heartbeat writes no store.
+    pub(super) heartbeats: std::sync::Mutex<BTreeMap<String, std::time::Instant>>,
+    /// The daemon's cluster view, set once at start: a node remove refreshes
+    /// its roster after the revoke. Unset in tests that need no roster.
+    observe: std::sync::OnceLock<Arc<super::ClusterObserve>>,
     /// Per-address lockout after refused credentials on the Nodes port.
     refused_credentials: crate::auth::middleware::AuthRateLimiter,
     claim_permits: Arc<tokio::sync::Semaphore>,
-    request_permits: Arc<tokio::sync::Semaphore>,
+    claims_in_flight: std::sync::Mutex<std::collections::HashSet<std::net::IpAddr>>,
+    pub(super) request_permits: Arc<tokio::sync::Semaphore>,
+    /// Refuses a bad bearer on this port with no lock.
+    peer_credentials: Arc<super::credential_set::CredentialSet>,
+    /// The claim token, apart from the peers: neither passes for the other.
+    claim_tokens: Arc<super::credential_set::CredentialSet>,
+    /// The roster set of the replication routes, so an Add that admits a
+    /// member refreshes the set those routes read.
+    pub(super) roster_credentials: Arc<super::credential_set::CredentialSet>,
 }
 
 impl NodeController {
@@ -929,6 +992,11 @@ impl NodeController {
         guard.verify_master(&self.master)?;
         let state = load_state(guard)?;
         Ok(state.peers.get(node_id).map(|peer| peer.view.name.clone()))
+    }
+
+    /// Give the controller the cluster view whose roster a revoke refreshes.
+    pub fn set_observe(&self, observe: Arc<super::ClusterObserve>) {
+        let _ = self.observe.set(observe);
     }
 
     #[must_use]
@@ -945,18 +1013,51 @@ impl NodeController {
             active,
             transition_gate: Arc::new(tokio::sync::Mutex::new(())),
             runtime_problems: std::sync::Mutex::new(Vec::new()),
+            runtime_problem_present: AtomicBool::new(false),
+            corpus_stall: std::sync::Mutex::new(None),
+            heartbeats: std::sync::Mutex::default(),
+            observe: std::sync::OnceLock::new(),
             refused_credentials: crate::auth::middleware::AuthRateLimiter::new(),
             claim_permits: Arc::new(tokio::sync::Semaphore::new(CLAIM_PERMITS)),
+            claims_in_flight: std::sync::Mutex::default(),
             request_permits: Arc::new(tokio::sync::Semaphore::new(REQUEST_PERMITS)),
+            peer_credentials: Arc::default(),
+            claim_tokens: Arc::default(),
+            roster_credentials: Arc::default(),
         })
     }
 
     /// Replace the runtime problems reported by `status`.
     pub fn set_runtime_problems(&self, problems: Vec<String>) {
+        self.runtime_problem_present
+            .store(!problems.is_empty(), Ordering::Relaxed);
         *self
             .runtime_problems
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = problems;
+    }
+
+    /// Record why the heartbeat offers no list corpus, and the policy whose
+    /// published pair ends it; `None` clears it.
+    pub(crate) fn set_corpus_stall(&self, stall: Option<(String, Option<String>)>) {
+        *self
+            .corpus_stall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = stall;
+    }
+
+    /// Record a heartbeat whose acknowledgement was recorded for an Active
+    /// member.
+    pub(crate) fn record_heartbeat(&self, node_id: &str, at: std::time::Instant) {
+        self.heartbeats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(node_id.to_owned(), at);
+    }
+
+    #[must_use]
+    pub fn has_runtime_problems(&self) -> bool {
+        self.runtime_problem_present.load(Ordering::Relaxed)
     }
 
     pub async fn handle(
@@ -1183,6 +1284,7 @@ impl NodeController {
             .context("secondary primary fingerprint absent")?;
         let material = self.ensure_management_material(primary_endpoint).await?;
         let master = self.master.clone();
+        let peers = Arc::clone(&self.peer_credentials);
         blocking(move || {
             let guard = acquire_for_migration(&master)?;
             let mut state = load_state(&guard)?;
@@ -1210,6 +1312,7 @@ impl NodeController {
                 .clone()
                 .context("durable management offer credential absent")?;
             save_state(&guard, &state)?;
+            peers.refresh(&guard, peer_hashes(&guard));
             Ok(Some(ManagementOffer {
                 endpoint: material.endpoint,
                 fingerprint: material.fingerprint,
@@ -1246,6 +1349,7 @@ impl NodeController {
         let master = self.master.clone();
         let peer_id = authenticated_node_id.to_owned();
         let peer_name = authenticated_name.to_owned();
+        let peers = Arc::clone(&self.peer_credentials);
         let grant = blocking(move || {
             let guard = acquire_for_migration(&master)?;
             require_active_management_member(&guard, &peer_id, &peer_name)?;
@@ -1281,6 +1385,7 @@ impl NodeController {
                 .context("durable management grant credential absent")?;
             state.legacy_upgrade_required.remove(&peer_id);
             save_state(&guard, &state)?;
+            peers.refresh(&guard, peer_hashes(&guard));
             Ok(ManagementGrant {
                 node_id: local_id,
                 name: status.node_name,
@@ -1719,6 +1824,7 @@ impl NodeController {
             scope: ListenerScope::Bootstrap,
         };
         let master = self.master.clone();
+        let claims = Arc::clone(&self.claim_tokens);
         blocking(move || {
             let guard = acquire_for_migration(&master)?;
             let mut state = load_state(&guard)?;
@@ -1736,7 +1842,9 @@ impl NodeController {
             state.private_key_pem = Some(authorization.private_key_pem.clone());
             state.certificate_fingerprint = Some(authorization.fingerprint.clone());
             state.bootstrap = Some(authorization);
-            save_state(&guard, &state)
+            save_state(&guard, &state)?;
+            claims.refresh(&guard, claim_hashes(&guard));
+            Ok(())
         })
         .await?;
         if let Err(error) = self.listeners.prepare(spec).await {
@@ -2092,6 +2200,7 @@ impl NodeController {
         };
         let master = self.master.clone();
         let owner = operation_id.clone();
+        let peers = Arc::clone(&self.peer_credentials);
         let recorded = blocking(move || {
             let guard = acquire_for_migration(&master)?;
             let mut state = load_state(&guard)?;
@@ -2121,7 +2230,10 @@ impl NodeController {
             );
             state.peers.insert(peer.view.node_id.clone(), peer);
             state.operations.insert(operation_id, record);
-            save_state(&guard, &state)
+            save_state(&guard, &state)?;
+            // The destination calls back with this credential while it stages.
+            peers.refresh(&guard, peer_hashes(&guard));
+            Ok(())
         })
         .await;
         if let Err(error) = recorded {
@@ -2203,7 +2315,16 @@ impl NodeController {
         let recover_until = now.checked_add(RECOVERY_TTL).context("clock overflow")?;
         let master = self.master.clone();
         let requested_node_id = node_id.clone();
-        let (peer, control_endpoint, fallback_endpoint, mut all_peers_ready, ready_peer_ids) =
+        let heard: BTreeSet<String> = self
+            .heartbeats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, at)| at.elapsed() <= std::time::Duration::from_secs(PEER_READY_SECS))
+            .map(|(node_id, _)| node_id.clone())
+            .collect();
+        // Node id to display name of each secondary that is not ready.
+        let (peer, control_endpoint, fallback_endpoint, mut not_ready, ready_peer_ids) =
             blocking(move || {
                 let guard = acquire_for_migration(&master)?;
                 let state = load_state(&guard)?;
@@ -2213,34 +2334,48 @@ impl NodeController {
                     .peers
                     .values()
                     .filter(|peer| {
-                        peer.view.state == NodePeerState::Active
-                            && peer.view.capabilities.endpoint_transition
-                            && peer
+                        let online = heard.contains(&peer.view.node_id)
+                            || peer
                                 .view
                                 .last_seen_at
-                                .is_some_and(|seen| now.saturating_sub(seen) <= 45)
+                                .is_some_and(|seen| now.saturating_sub(seen) <= PEER_READY_SECS);
+                        peer.view.state == NodePeerState::Active
+                            && peer.view.capabilities.endpoint_transition
+                            && online
                     })
                     .map(|peer| peer.view.node_id.clone())
                     .collect();
-                let all_ready = state
+                let not_ready: BTreeMap<_, _> = state
                     .peers
                     .values()
-                    .filter(|peer| peer.view.state != NodePeerState::Detached)
-                    .all(|peer| ready_peer_ids.contains(&peer.view.node_id));
+                    .filter(|peer| {
+                        peer.view.state != NodePeerState::Detached
+                            && !ready_peer_ids.contains(&peer.view.node_id)
+                    })
+                    .map(|peer| {
+                        (
+                            peer.view.node_id.clone(),
+                            display_name(&peer.view.name, &peer.view.node_id),
+                        )
+                    })
+                    .collect();
                 Ok((
                     peer,
                     state.control_endpoint,
                     fallback,
-                    all_ready,
+                    not_ready,
                     ready_peer_ids,
                 ))
             })
             .await?;
-        all_peers_ready &= local
-            .roster
-            .iter()
-            .filter(|member| member.state != super::membership::MemberState::Revoked)
-            .all(|member| ready_peer_ids.contains(&member.node_id));
+        for member in local.roster.iter().filter(|member| {
+            member.state != super::membership::MemberState::Revoked
+                && !ready_peer_ids.contains(&member.node_id)
+        }) {
+            not_ready
+                .entry(member.node_id.clone())
+                .or_insert_with(|| display_name(&member.name, &member.node_id));
+        }
         ensure!(
             local.saved_role == NodeRole::Primary
                 || (local.saved_role == NodeRole::Standalone && node_id == local_id),
@@ -2261,11 +2396,18 @@ impl NodeController {
             peer.as_ref().map(|peer| peer.view.endpoint)
         };
         let endpoint_changed = endpoint.is_some_and(|value| Some(value) != current_target_endpoint);
-        if node_id == local_id && local.saved_role == NodeRole::Primary && endpoint_changed {
-            ensure!(
-                all_peers_ready,
-                "all secondaries must be online and endpoint-transition capable before changing the primary endpoint"
-            );
+        if node_id == local_id
+            && local.saved_role == NodeRole::Primary
+            && endpoint_changed
+            && !not_ready.is_empty()
+        {
+            // The names go in the cause: `NodeControlError::internal` reads
+            // only the top message, and a node name must not change its code.
+            return Err(anyhow::anyhow!(
+                "not ready: {}",
+                not_ready.into_values().collect::<Vec<_>>().join(", ")
+            )
+            .context("all secondaries must be online and endpoint-transition capable before changing the primary endpoint"));
         }
         if node_id == local_id && endpoint_changed {
             self.restart.preflight().await?;
@@ -2773,6 +2915,7 @@ impl NodeController {
     async fn admit_prepared_target(&self, operation: &OperationRecord) -> anyhow::Result<()> {
         let operation = operation.clone();
         let master = self.master.clone();
+        let roster = Arc::clone(&self.roster_credentials);
         blocking(move || {
             let guard = acquire_for_migration(&master)?;
             let mut membership = super::membership::MembershipStore::open(&guard)?;
@@ -2787,6 +2930,7 @@ impl NodeController {
                     .context("prepared replication credential absent")?,
                 super::membership::now()?,
             )?;
+            roster.refresh(&guard, membership.credential_set());
             Ok(())
         })
         .await
@@ -2935,6 +3079,10 @@ impl NodeController {
         )
         .await?;
         super::lifecycle::apply(&self.master, &revoke.id).await?;
+        if let Some(observe) = self.observe.get() {
+            observe.clone().refresh_after_revoke().await;
+        }
+
         let master = self.master.clone();
         let node_id = operation.preview.target_node_id.clone();
         blocking(move || {
@@ -4472,8 +4620,13 @@ impl NodeController {
             "invalid source endpoint"
         );
         let master = self.master.clone();
+        let claims = Arc::clone(&self.claim_tokens);
+        let peers = Arc::clone(&self.peer_credentials);
         let response = blocking(move || {
-            let guard = acquire_for_migration(&master)?;
+            if !claims.admits(&master, &request.token.0, claim_hashes)? {
+                return Err(CredentialRefused.into());
+            }
+            let guard = acquire_for_migration_within(&master, CLAIM_LOCK_WAIT)?;
             let mut state = load_state(&guard)?;
             let now = super::membership::now()?;
             // The token first: a refused claim never loads the configuration.
@@ -4563,6 +4716,7 @@ impl NodeController {
                 },
             );
             save_state(&guard, &state)?;
+            peers.refresh(&guard, peer_hashes(&guard));
             Ok(BootstrapClaimResponse {
                 target_node_id: local_id.into(),
                 target_name: local.node.display_name().into(),
@@ -5151,18 +5305,14 @@ impl NodeController {
     }
 
     /// Refuse a bearer that matches no peer, before the request body is read
-    /// or the transition gate is taken. Saves nothing; the handler still
-    /// authenticates in full.
+    /// or the transition gate is taken. Saves nothing and waits for no lock;
+    /// the handler still authenticates in full.
     async fn check_peer_credential(&self, credential: String) -> anyhow::Result<()> {
         let master = self.master.clone();
+        let credentials = Arc::clone(&self.peer_credentials);
         blocking(move || {
-            let guard = acquire_for_migration(&master)?;
-            let state = load_state(&guard)?;
-            if state
-                .peers
-                .values()
-                .any(|peer| verify_token(&credential, &peer.incoming_credential_hash))
-            {
+            let admitted = credentials.admits(&master, &credential, peer_hashes)?;
+            if admitted {
                 Ok(())
             } else {
                 Err(CredentialRefused.into())
@@ -6106,8 +6256,13 @@ impl NodeController {
     }
 
     async fn status(&self) -> anyhow::Result<NodeControlStatus> {
-        let runtime_problems = self
+        let mut runtime_problems = self
             .runtime_problems
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let stall = self
+            .corpus_stall
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
@@ -6117,6 +6272,18 @@ impl NodeController {
             let started = std::time::Instant::now();
             let active = provider.active_identity();
             let pair_read = started.elapsed();
+            // A pair published for the stalled policy ends the line even when
+            // no secondary polls again.
+            let published = |hash: &String| {
+                active
+                    .as_ref()
+                    .is_some_and(|pair| pair.policy.artifact_hash == *hash)
+            };
+            runtime_problems.extend(
+                stall
+                    .filter(|(_, ended_by)| !ended_by.as_ref().is_some_and(published))
+                    .map(|(problem, _)| problem),
+            );
             let guard = acquire_for_migration(&master)?;
             tracing::debug!(
                 pair_read_ms = pair_read.as_millis(),
@@ -6319,25 +6486,7 @@ fn reviewed_pair_matches(
     let active_corpus = store.manifest_metadata(&active.corpus_generation)?;
     // A list refresh that revalidates unchanged bodies rewrites only
     // `fetched_at`, so the review still holds.
-    Ok(
-        reviewed_corpus.source_plan_hash == active_corpus.source_plan_hash
-            && reviewed_corpus
-                .sources
-                .iter()
-                .map(|item| (&item.source, &item.body))
-                .eq(active_corpus
-                    .sources
-                    .iter()
-                    .map(|item| (&item.source, &item.body)))
-            && reviewed_corpus
-                .auxiliary
-                .iter()
-                .map(|item| (&item.url, &item.body))
-                .eq(active_corpus
-                    .auxiliary
-                    .iter()
-                    .map(|item| (&item.url, &item.body))),
-    )
+    Ok(reviewed_corpus.same_bodies(&active_corpus))
 }
 
 /// Keep the reviewed corpus generation readable until `until`, through
@@ -6619,17 +6768,26 @@ fn load_state(guard: &MigrationWriteLock) -> anyhow::Result<ControlState> {
     Ok(state)
 }
 
-/// Refuse relocation while a node-control operation is not terminal or a
-/// primary transition is pending. Reads only.
-pub(crate) fn relocate_settled(guard: &MigrationWriteLock) -> anyhow::Result<()> {
+/// The saved state, if a store holds one. Creates and writes nothing.
+fn existing_state(guard: &MigrationWriteLock) -> anyhow::Result<Option<ControlState>> {
     let Some(files) = PrivateStore::open_existing(guard, STORE)? else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(bytes) = files.read(STATE, MAX_STATE_BYTES)? else {
-        return Ok(());
+        return Ok(None);
     };
     let state: ControlState = serde_json::from_slice(&bytes)?;
     validate_state(&state)?;
+    Ok(Some(state))
+}
+
+/// Refuse while a node-control operation is not terminal or a primary
+/// transition is pending. Relocation and a new API certificate both wait for
+/// it. Reads only.
+pub(crate) fn relocate_settled(guard: &MigrationWriteLock) -> anyhow::Result<()> {
+    let Some(state) = existing_state(guard)? else {
+        return Ok(());
+    };
     ensure!(
         state.pending_primary_transition.is_none(),
         "NodeOperationPending: a primary transition is pending"
@@ -6647,9 +6805,109 @@ pub(crate) fn relocate_settled(guard: &MigrationWriteLock) -> anyhow::Result<()>
     Ok(())
 }
 
+/// The endpoints the Nodes listeners serve now, an old one first during a
+/// move. Reads only. No store means no endpoints; a state that does not read
+/// is an error.
+pub(crate) fn served_endpoints(guard: &MigrationWriteLock) -> anyhow::Result<Vec<SocketAddr>> {
+    let Some(state) = existing_state(guard)? else {
+        return Ok(Vec::new());
+    };
+    Ok(listener_specs(&state)
+        .into_iter()
+        .map(|spec| spec.endpoint)
+        .collect())
+}
+
+/// True when a roster member that is not revoked is no Nodes peer, or a
+/// detached one. Edit needs every member to be a peer, so this member
+/// enrolled through the API and pins that certificate. Reads only. No roster
+/// means no members; a roster or a state that does not read is an error.
+pub(crate) fn unmanaged_member(guard: &MigrationWriteLock) -> anyhow::Result<bool> {
+    let peers = existing_state(guard)?.unwrap_or_default().peers;
+    let Some(members) = super::membership::MembershipStore::open_existing(guard)? else {
+        return Ok(false);
+    };
+    Ok(members
+        .views(super::membership::now()?)
+        .iter()
+        .filter(|member| member.state != super::membership::MemberState::Revoked)
+        .any(|member| {
+            peers
+                .get(&member.node_id)
+                .is_none_or(|peer| peer.view.state == NodePeerState::Detached)
+        }))
+}
+
 fn save_state(guard: &MigrationWriteLock, state: &ControlState) -> anyhow::Result<()> {
     validate_state(state)?;
     PrivateStore::open(guard, STORE)?.write(STATE, &serde_json::to_vec(state)?)
+}
+
+/// Test seed: Nodes listeners on `endpoint` and, as a move leaves it, on
+/// `previous`. A fresh detach receipt opens the gate in [`listener_specs`].
+#[cfg(test)]
+pub(crate) fn seed_served_endpoints(
+    guard: &MigrationWriteLock,
+    endpoint: SocketAddr,
+    previous: Option<SocketAddr>,
+) -> anyhow::Result<()> {
+    save_state(
+        guard,
+        &ControlState {
+            control_endpoint: Some(endpoint),
+            certificate_pem: Some("certificate".into()),
+            private_key_pem: Some(SecretString("key".into())),
+            previous_listener: previous.map(|endpoint| ListenerMaterial {
+                endpoint,
+                certificate_pem: "certificate".into(),
+                private_key_pem: SecretString("key".into()),
+                fingerprint: "ab".repeat(32),
+            }),
+            detach_receipts: BTreeMap::from([("seed".to_owned(), super::membership::now()?)]),
+            ..ControlState::default()
+        },
+    )
+}
+
+/// Add a peer in `peer_state` to the saved state of a test.
+#[cfg(test)]
+pub(crate) fn seed_peer(
+    guard: &MigrationWriteLock,
+    node_id: &str,
+    peer_state: NodePeerState,
+) -> anyhow::Result<()> {
+    let mut state = existing_state(guard)?.unwrap_or_default();
+    let mut peer = security_tests::test_peer(
+        node_id.into(),
+        "Office resolver",
+        "127.0.0.1:19002".parse()?,
+        NodeRole::Secondary,
+        SecretString("outgoing".into()),
+        &SecretString("incoming".into()),
+        "ab".repeat(32),
+    );
+    peer.view.state = peer_state;
+    state.peers.insert(node_id.into(), peer);
+    save_state(guard, &state)
+}
+
+/// Add a prepared Edit to the saved state of a test.
+#[cfg(test)]
+pub(crate) fn seed_prepared_operation(guard: &MigrationWriteLock) -> anyhow::Result<()> {
+    let mut state = existing_state(guard)?.unwrap_or_default();
+    let id = super::membership::random_id();
+    state.operations.insert(
+        id.clone(),
+        security_tests::test_operation(
+            id,
+            super::membership::random_id(),
+            super::membership::random_id(),
+            "127.0.0.1:19002".parse()?,
+            NodeOperationKind::Edit,
+            NodeOperationPhase::Prepared,
+        ),
+    );
+    save_state(guard, &state)
 }
 
 fn promote_listener(
@@ -6684,6 +6942,15 @@ fn promote_listener(
     state.private_key_pem = Some(private_key_pem);
     state.certificate_fingerprint = Some(fingerprint);
     Ok(())
+}
+
+/// A node's name for an operator message, or its id when it has none.
+fn display_name(name: &str, node_id: &str) -> String {
+    if name.trim().is_empty() {
+        node_id.to_owned()
+    } else {
+        name.to_owned()
+    }
 }
 
 fn current_listener_material(state: &ControlState) -> Option<ListenerMaterial> {
@@ -7068,24 +7335,61 @@ async fn node_admission(
     next: axum::middleware::Next,
 ) -> Response {
     let address = client.ip().to_canonical();
-    let limiter = &controller.refused_credentials;
-    if limiter.is_locked_out(&address) {
+    if let Some(left) = controller.refused_credentials.lockout_remaining(&address) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, "300")],
+            [(
+                header::RETRY_AFTER,
+                crate::auth::middleware::retry_after_seconds(left).to_string(),
+            )],
             "Too many refused credentials. Try again later.",
         )
             .into_response();
     }
     let claim = request.uri().path() == "/api/nodes/v2/bootstrap/claim";
+    let slot = if claim {
+        let Some(slot) = ClaimSlot::take(&controller, address) else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        Some(slot)
+    } else {
+        None
+    };
     let permits = if claim {
         &controller.claim_permits
     } else {
         &controller.request_permits
     };
-    let Ok(_permit) = Arc::clone(permits).try_acquire_owned() else {
+    let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let work = admitted_request(controller, address, claim, request, next);
+    if !claim {
+        return work.await;
+    }
+    // A claim keeps its slot, permit and count to the end of its work, even
+    // when its client goes: a dropped client frees nothing early.
+    match tokio::spawn(async move {
+        let _held = (slot, permit);
+        work.await
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => refusal(anyhow::Error::new(error)),
+    }
+}
+
+/// The request after its permit: the claim body or the early credential check,
+/// the handler, and the count.
+async fn admitted_request(
+    controller: Arc<NodeController>,
+    address: std::net::IpAddr,
+    claim: bool,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let limiter = &controller.refused_credentials;
     let response = if claim {
         // Only the body read is bounded: a claim that starts runs to the end,
         // so a 408 never follows a spent token.
@@ -7108,6 +7412,11 @@ async fn node_admission(
         match credential {
             Some(credential) => match controller.check_peer_credential(credential).await {
                 Ok(()) => next.run(request).await,
+                // A busy lock is routine here, so it stays out of the warnings.
+                Err(error) if lock_unavailable(&error) => {
+                    tracing::debug!(error = %format_args!("{error:#}"), "Nodes admission found no config lock");
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
                 Err(error) => refusal(error),
             },
             None => StatusCode::UNAUTHORIZED.into_response(),
@@ -7409,12 +7718,44 @@ async fn authorize_staging(
     Ok(reviewed)
 }
 
+/// The control state's stamp and the hashes its peers call in with.
+fn peer_hashes(guard: &MigrationWriteLock) -> anyhow::Result<(FileStamp, Vec<String>)> {
+    let stamp = PrivateStore::open(guard, STORE)?.stamp(STATE)?;
+    let hashes = load_state(guard)?
+        .peers
+        .into_values()
+        .map(|peer| peer.incoming_credential_hash)
+        .collect();
+    Ok((stamp, hashes))
+}
+
+/// The same file's claim token. Spent or expired, it stays in: the claim
+/// itself refuses those.
+fn claim_hashes(guard: &MigrationWriteLock) -> anyhow::Result<(FileStamp, Vec<String>)> {
+    let stamp = PrivateStore::open(guard, STORE)?.stamp(STATE)?;
+    let hashes = load_state(guard)?
+        .bootstrap
+        .map(|authorization| authorization.token_hash)
+        .into_iter()
+        .collect();
+    Ok((stamp, hashes))
+}
+
+/// A lock that could not be taken proves nothing about the request: it says
+/// to retry with a 503, and it counts toward no lockout.
+fn lock_unavailable(error: &anyhow::Error) -> bool {
+    crate::config::write_lock::client_text(error).is_some()
+}
+
 fn refusal(error: anyhow::Error) -> Response {
     if error.is::<CredentialRefused>() {
         tracing::debug!("Nodes credential refused");
         return StatusCode::UNAUTHORIZED.into_response();
     }
     tracing::warn!(error = ?error, "Nodes control request refused");
+    if lock_unavailable(&error) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     (StatusCode::BAD_REQUEST, "Nodes operation refused").into_response()
 }
 
@@ -7424,6 +7765,9 @@ fn staging_refusal(error: anyhow::Error) -> Response {
         return refusal(error);
     }
     tracing::debug!(error = %format_args!("{error:#}"), "staged Nodes read refused");
+    if lock_unavailable(&error) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     StatusCode::FORBIDDEN.into_response()
 }
 

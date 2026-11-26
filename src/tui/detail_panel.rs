@@ -138,6 +138,12 @@ pub fn focus(app: &App, leaf: Leaf) -> bool {
     app.mouse.focus_detail(leaf)
 }
 
+/// True when the leaf's detail card shows its last line: a ↓ there has
+/// nothing left to scroll.
+pub fn at_end(app: &App, leaf: Leaf) -> bool {
+    app.mouse.detail_at_end(leaf)
+}
+
 /// Route a wheel event to the detail body.  Unlike keyboard scrolling, a
 /// wheel directly over a detail card also focuses it.
 pub fn scroll(app: &App, leaf: Leaf, key: KeyCode) -> bool {

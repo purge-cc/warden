@@ -11,7 +11,8 @@
 //! document. `render_landing` is that view.
 //!
 //! ## Not here
-//! - Keys:  `mod.rs::handle_settings_key` (`t` opens Tracking, `b`/`R` open backup/restore)
+//! - Keys:  `mod.rs::handle_settings_key` (`t` opens Tracking, `b`/`R` open backup/restore,
+//!   `a`/`A` go to Configuration › Agents)
 //! - Form:  `tui::backup_restore_modal` for backup/restore; Tracking is an
 //!   inline form (`TrackingPanelState`), not a separate `*_modal.rs`
 //! - State: `app::SettingsState` (`tracking_panel`, `restore_modal`, `backup_modal`, `auto_backup`)
@@ -52,15 +53,49 @@ pub const AUTO_BACKUP_FAILED_PREFIX: &str = "auto-backup failed: ";
 pub const AUTO_BACKUP_DISABLED_PREFIX: &str = "auto-backup disabled after ";
 pub const AUTO_BACKUP_REENABLE_HINT: &str = "re-enable: warden config backup --reset-auto-failure";
 
-const ITEMS: [(&str, &str); 3] = [
-    ("Tracking", "Query Log, Sampling & Retention"),
-    ("Backup", "Archives & Automatic Backup Status"),
-    ("Restore", "Browse Available Restore Points"),
+/// One row of the Settings list: what it shows, the button that opens it and
+/// the key that button presses.
+pub(crate) struct Item {
+    title: &'static str,
+    subtitle: &'static str,
+    details: &'static str,
+    action: &'static str,
+    pub(crate) key: char,
+}
+
+pub(crate) const ITEMS: [Item; 3] = [
+    Item {
+        title: "Tracking",
+        subtitle: "Query Log, Sampling & Retention",
+        details: "Tracking Details",
+        action: "Edit",
+        key: 't',
+    },
+    Item {
+        title: "Backup",
+        subtitle: "Archives & Automatic Backup Status",
+        details: "Backup Details",
+        action: "Create Backup",
+        key: 'b',
+    },
+    Item {
+        title: "Restore",
+        subtitle: "Browse Available Restore Points",
+        details: "Restore Details",
+        action: "Choose Archive",
+        key: 'R',
+    },
 ];
+
+/// The selected row, kept inside the list.
+pub(crate) fn selected(app: &App) -> usize {
+    app.settings.selected.min(ITEMS.len() - 1)
+}
 
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let columns = crate::tui::detail_panel::columns(area);
-    if app.settings.tracking_panel.is_none() || columns.is_some() {
+    let panel_open = app.settings.tracking_panel.is_some();
+    if !panel_open || columns.is_some() {
         let body = theme::filled_card(
             f.buffer_mut(),
             columns.map_or(area, |c| c[0]),
@@ -68,18 +103,18 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             "Tracking, Backup & Restore",
             theme::CardRole::Analytics,
         );
-        for (index, (title, subtitle)) in ITEMS.iter().enumerate() {
+        for (index, item) in ITEMS.iter().enumerate() {
             let y = body.y + index as u16 * 3;
             if y >= body.bottom() {
                 break;
             }
             let rect = Rect::new(body.x, y, body.width, 2.min(body.bottom() - y));
             let lines = vec![
-                Line::styled(*title, Style::default().add_modifier(Modifier::BOLD)),
-                Line::styled(*subtitle, Style::default().fg(T.text_secondary)),
+                Line::styled(item.title, Style::default().add_modifier(Modifier::BOLD)),
+                Line::styled(item.subtitle, Style::default().fg(T.text_secondary)),
             ];
             f.render_widget(
-                Paragraph::new(lines).style(if index == app.settings.selected {
+                Paragraph::new(lines).style(if index == selected(app) {
                     theme::highlight_style()
                 } else {
                     Style::default()
@@ -109,17 +144,19 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             Rect::new(body.x, body.y, body.width, body.height.saturating_sub(2)),
             app,
             crate::tui::app::Leaf::Settings,
-            ITEMS[app.settings.selected.min(2)].0,
+            ITEMS[selected(app)].title,
             info.lines,
         );
         if body.height > 2 {
             use crate::tui::modal_form::{self, Action, ActionKind};
             let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
-            let label = ["Edit", "Create Backup", "Choose Archive"][app.settings.selected.min(2)];
-            let actions = [
-                Action::new(label, false, ActionKind::Primary, "Open setting")
-                    .on_key(KeyCode::Enter),
-            ];
+            let actions = [Action::new(
+                ITEMS[selected(app)].action,
+                false,
+                ActionKind::Primary,
+                "Open setting",
+            )
+            .on_key(KeyCode::Enter)];
             f.render_widget(
                 Paragraph::new(modal_form::action_row(&actions, row.width)),
                 row,
@@ -136,7 +173,7 @@ pub fn information(app: &App) -> crate::tui::detail_panel::Information {
 }
 
 fn information_with_width(app: &App, width: u16) -> crate::tui::detail_panel::Information {
-    let selected = app.settings.selected.min(2);
+    let selected = selected(app);
     let mut lines = Vec::new();
     if selected == 0 {
         if let Some(loaded) = app.loaded_config.as_ref() {
@@ -228,8 +265,11 @@ fn information_with_width(app: &App, width: u16) -> crate::tui::detail_panel::In
             ));
         }
     }
-    let title = ["Tracking Details", "Backup Details", "Restore Details"][selected];
-    crate::tui::detail_panel::Information::new(title, ITEMS[selected].1, lines)
+    crate::tui::detail_panel::Information::new(
+        ITEMS[selected].details,
+        ITEMS[selected].subtitle,
+        lines,
+    )
 }
 
 fn detail_value(label: &str, value: impl Into<String>) -> Line<'static> {

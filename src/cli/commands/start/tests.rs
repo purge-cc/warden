@@ -22,6 +22,17 @@ fn node_rename_is_live_but_identity_change_requires_restart() {
 }
 
 #[test]
+fn query_bound_change_requires_restart() {
+    let mut config = ConfigV1::test_scaffold();
+    let baseline = RestartOnlyRuntimeFingerprint::from_config(&config).unwrap();
+    config.server.max_in_flight_queries += 1;
+    assert_eq!(
+        baseline.changed_sections(&RestartOnlyRuntimeFingerprint::from_config(&config).unwrap()),
+        ["server startup fields"]
+    );
+}
+
+#[test]
 fn node_control_listener_change_requires_restart() {
     let mut config = ConfigV1::test_scaffold();
     let baseline = RestartOnlyRuntimeFingerprint::from_config(&config).unwrap();
@@ -126,7 +137,6 @@ fn local_dns_change_is_not_restart_only() {
     );
 }
 
-#[cfg(not(feature = "cluster"))]
 fn test_compile_admission() -> Arc<crate::operator_rules::PolicyCandidateRuntime> {
     Arc::new(crate::operator_rules::PolicyCandidateRuntime::new(
         crate::filter::operator_rules::CompileAdmission::new(
@@ -190,6 +200,28 @@ fn safe_mode_dns_ready_does_not_attest_the_authoritative_tree() {
     )
     .unwrap();
     drop((tcp, udp, lease));
+
+    let error = crate::config::runtime_lease::acquire_for_offline_operation(&master).unwrap_err();
+    assert!(error.to_string().contains("LeaseCapabilityMissing"));
+}
+
+#[test]
+fn a_boot_on_the_copy_does_not_attest_the_authoritative_tree() {
+    let root = tempfile::tempdir().unwrap();
+    let master = root.path().join("missing.toml");
+    let lease = crate::config::runtime_lease::acquire_for_daemon(&master).unwrap();
+    let boot = LastGoodBoot {
+        first_error: "broken".into(),
+        revision: "revision".into(),
+        refreshed_at: 0,
+    };
+    attest_runtime_capability_after_dns_ready(
+        &lease,
+        RuntimeCapabilityAttestation::LastKnownGoodCopy(&boot),
+        safe_mode_config().schema_version,
+    )
+    .unwrap();
+    drop(lease);
 
     let error = crate::config::runtime_lease::acquire_for_offline_operation(&master).unwrap_err();
     assert!(error.to_string().contains("LeaseCapabilityMissing"));
@@ -763,7 +795,7 @@ fn safe_mode_carries_no_toothless_anti_bypass() {
 /// the resolver REFUSEs at level 5 and the upstream is never reached —
 /// the entry exists only to satisfy the validator's non-empty check.
 /// A reserved documentation address (RFC 5737 TEST-NET-1) satisfies it
-/// while naming nobody and staying unroutable. See CLAUDE.md
+/// while naming nobody and staying unroutable. See the project rules
 /// §Neutrality.
 #[test]
 fn neutrality07_safe_mode_names_no_third_party_resolver() {
@@ -839,7 +871,7 @@ fn profiles_with_empty_lists_pinned_to_sprint_a_stub() {
     assert!(profiles_with_empty_lists(&config).is_empty());
 }
 
-/// Sprint 32 N1: the audit log path resolves next to the config
+/// an earlier release: the audit log path resolves next to the config
 /// master. On the pre-S34 monolithic CT layout that places it at
 /// `/var/lib/purge-warden/audit/audit.log`.
 #[test]
@@ -848,7 +880,7 @@ fn audit_log_path_is_sibling_audit_dir() {
     assert_eq!(p, Path::new("/var/lib/purge-warden/audit/audit.log"));
 }
 
-/// Sprint 34: when the master lives under `/etc/<pkg>/`, the audit log
+/// an earlier release: when the master lives under `/etc/<pkg>/`, the audit log
 /// is redirected to `/var/lib/<pkg>/audit/audit.log` because `/etc` is
 /// read-only under the daemon's `ProtectSystem=strict` hardening.
 #[test]
@@ -993,7 +1025,6 @@ fn blocklist_flag_refusal_names_the_flag_and_the_replacement() {
 // and an empty list set, so a reload either (a) aborts at the secrets gate
 // before the auth-hash store, or (b) reaches the relocated store via the
 // empty-sources success path. Both arms avoid any network fetch.
-#[cfg(not(feature = "cluster"))]
 fn write_reload_master(dir: &Path) -> PathBuf {
     let config_path = dir.join("config.toml");
     std::fs::write(
@@ -1043,7 +1074,7 @@ async fn reload_rejected_secrets_leaves_token_hash_unchanged() {
     let mut current_hash: Option<String> = None;
     let compile_admission = test_compile_admission();
 
-    handle_reload(
+    let verdict = handle_reload(
         &config_path,
         &reqwest::Client::new(),
         None,
@@ -1067,6 +1098,18 @@ async fn reload_rejected_secrets_leaves_token_hash_unchanged() {
     )
     .await
     .unwrap();
+
+    // The caller reads the same reason the audit record keeps.
+    let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(record["result"], "rejected");
+    let reason = record["errors"][0].as_str().unwrap();
+    assert!(
+        reason.contains("secrets file has permission mode"),
+        "{reason}"
+    );
+    assert_eq!(verdict, ReloadVerdict::Rejected(reason.to_owned()));
+    assert_eq!(verdict.has_schedules(), None);
 
     assert_eq!(
         api_token_hash.load_full().as_ref(),
@@ -1108,7 +1151,7 @@ async fn reload_accepted_rotates_token_hash() {
     let mut current_hash: Option<String> = None;
     let compile_admission = test_compile_admission();
 
-    handle_reload(
+    let verdict = handle_reload(
         &config_path,
         &reqwest::Client::new(),
         None,
@@ -1134,6 +1177,13 @@ async fn reload_accepted_rotates_token_hash() {
     .unwrap();
 
     assert_eq!(
+        verdict,
+        ReloadVerdict::Applied {
+            has_schedules: false,
+            refused: None
+        }
+    );
+    assert_eq!(
         api_token_hash.load_full().as_ref(),
         &Some("NEWHASH".to_string()),
         "a fully-accepted reload must still rotate the token hash"
@@ -1149,6 +1199,87 @@ async fn reload_accepted_rotates_token_hash() {
         1,
         "reloaded ACL must carry the single configured CIDR"
     );
+}
+
+#[tokio::test]
+async fn a_failed_copy_refresh_keeps_the_reload_and_a_later_success_clears_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = write_reload_master(dir.path());
+    let blocker = dir.path().join(last_good::DIR_NAME);
+
+    let api_token_hash = Arc::new(arc_swap::ArcSwap::from_pointee(None));
+    let acl_handle: Arc<arc_swap::ArcSwapOption<Vec<crate::config::cidr::Cidr>>> =
+        Arc::new(arc_swap::ArcSwapOption::empty());
+    let filter = Arc::new(FilterEngine::new());
+    let audit_writer = AuditWriter::open(dir.path().join("audit.log")).unwrap();
+    let (notification_tx, _rx) = tokio::sync::broadcast::channel(8);
+    let list_cmd_tx_swap = Arc::new(arc_swap::ArcSwap::from_pointee(
+        crate::ipc::socket_server::ListManagerEndpoint::EmptyStable,
+    ));
+    let mut refresh_handle: Option<crate::lists::manager::ListManagerTask> = None;
+    let mut current_files: Vec<PathBuf> = Vec::new();
+    let mut current_hash: Option<String> = None;
+    let compile_admission = test_compile_admission();
+    let registry = Arc::new(ListStatusRegistry::new(&[]));
+    #[cfg(feature = "cluster")]
+    let cluster: ClusterReloadHandle<'_> = None;
+    #[cfg(not(feature = "cluster"))]
+    let cluster: ClusterReloadHandle<'_> = std::marker::PhantomData;
+
+    for blocked in [true, false] {
+        if blocked {
+            std::fs::write(&blocker, "").unwrap();
+        } else {
+            std::fs::remove_file(&blocker).unwrap();
+        }
+        api_token_hash.store(Arc::new(None));
+
+        let verdict = handle_reload(
+            &config_path,
+            &reqwest::Client::new(),
+            None,
+            &filter,
+            None,
+            &compile_admission,
+            &mut refresh_handle,
+            &mut None,
+            &audit_writer,
+            &mut current_files,
+            &mut current_hash,
+            &api_token_hash,
+            &acl_handle,
+            None,
+            Some(&registry),
+            &notification_tx,
+            &list_cmd_tx_swap,
+            None,
+            cluster,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            verdict,
+            ReloadVerdict::Applied {
+                has_schedules: false,
+                refused: None
+            }
+        );
+        assert_eq!(
+            api_token_hash.load_full().as_ref(),
+            &Some("NEWHASH".to_string()),
+            "the activation stands whatever the copy does"
+        );
+        assert_eq!(
+            registry
+                .health()
+                .copy_refresh_failed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            blocked
+        );
+    }
+    assert!(last_good::read_copy(&config_path).unwrap().is_some());
 }
 
 #[cfg(not(feature = "cluster"))]
@@ -1200,7 +1331,10 @@ async fn reload_replacement_worker_panic_is_fatal_to_signal_loop_and_audited() {
     let (_shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let (_activation_tx, mut activation_rx) = mpsc::channel(1);
-    reload_tx.send(Some(1234)).await.unwrap();
+    reload_tx
+        .send(crate::ipc::ReloadBatch::unanswered(Some(1234)))
+        .await
+        .unwrap();
     let compile_admission = test_compile_admission();
     let result = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1230,7 +1364,6 @@ async fn reload_replacement_worker_panic_is_fatal_to_signal_loop_and_audited() {
                 &endpoint,
                 std::marker::PhantomData,
                 None,
-                &mut None,
                 &mut None,
                 &mut std::marker::PhantomData,
                 &mut signal(SignalKind::terminate()).unwrap(),
@@ -1286,6 +1419,295 @@ async fn reload_replacement_worker_panic_is_fatal_to_signal_loop_and_audited() {
         .unwrap()
         .iter()
         .any(|path| path == config_path.to_str().unwrap()));
+}
+
+/// Run the signal loop on a reload whose worker is held at `start`, then stop
+/// it: over IPC with `stop_uid`, or with SIGUSR2 when that is `None`. With
+/// `hang_download`, the worker runs on to its list download instead, and the
+/// stop comes once a proxy holds that request unanswered. Checks what every
+/// stop leaves and returns the exit and the one audit record.
+async fn stop_a_held_reload(
+    batch: Option<crate::ipc::ReloadBatch>,
+    activation: Option<ActivationRequest>,
+    stop_uid: Option<u32>,
+    hang_download: bool,
+    sigterm: &mut Signal,
+    sighup: &mut Signal,
+) -> (SignalLoopExit, serde_json::Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        runtime_gate_master("[\"https://lists.example.invalid/a.txt\"]", 100_000, false),
+    )
+    .unwrap();
+    // The local proxy rejects catalog traffic, so nothing reaches a network.
+    // The holding proxy also never answers the list, and the long client
+    // timeout leaves the stop as the only way out of that request.
+    let (addr, list_held, timeout) = if hang_download {
+        let (addr, held) = spawn_list_holding_proxy();
+        (addr, Some(held), 600)
+    } else {
+        (spawn_connection_counter().0, None, 2)
+    };
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{addr}")).unwrap())
+        .timeout(Duration::from_secs(timeout))
+        .build()
+        .unwrap();
+    let filter = Arc::new(FilterEngine::new());
+    filter.swap_blocklist(
+        std::iter::once(compact_str::CompactString::from("blocked.example")).collect(),
+    );
+    let mut old_manager = ListManager::new(
+        client.clone(),
+        filter.clone(),
+        vec![],
+        Catalog::fallback(),
+        Duration::from_secs(3600),
+        SourceBitMap::default(),
+        1024,
+        1000,
+        None,
+    );
+    let (old_tx, old_rx) = mpsc::channel(8);
+    old_manager.set_command_channel(old_rx);
+    let mut refresh_handle = Some(old_manager.spawn_refresh_loop_after_refresh());
+    let endpoint = Arc::new(arc_swap::ArcSwap::from_pointee(
+        ListManagerEndpoint::running(old_tx),
+    ));
+    let audit_path = dir.path().join("audit.log");
+    let audit_writer = AuditWriter::open(audit_path.clone()).unwrap();
+    let mut files = vec![config_path.clone()];
+    let mut hash = Some("last-complete-config".to_string());
+    let token_hash = Arc::new(arc_swap::ArcSwap::from_pointee(None));
+    let acl = Arc::new(arc_swap::ArcSwapOption::empty());
+    let registry = Arc::new(ListStatusRegistry::new(&[]));
+    let (notifications, _) = tokio::sync::broadcast::channel(8);
+    let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+    let (reload_tx, mut reload_rx) = mpsc::channel(1);
+    let (activation_tx, mut activation_rx) = mpsc::channel(1);
+    if let Some(batch) = batch {
+        reload_tx.send(batch).await.unwrap();
+    }
+    if let Some(request) = activation {
+        activation_tx.send(request).await.unwrap();
+    }
+    let compile_admission = test_compile_admission();
+    let mut fingerprint = None;
+    let mut operator_jobs = None;
+    #[cfg(feature = "cluster")]
+    let (_restart_handle, mut restart_rx, cluster) = {
+        let (handle, receiver) = crate::cluster::managed_restart::channel(1);
+        (handle, receiver, None)
+    };
+    #[cfg(not(feature = "cluster"))]
+    let (_restart_handle, mut restart_rx, cluster) =
+        ((), std::marker::PhantomData, std::marker::PhantomData);
+
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    // Dropping the sender lets the worker go, so a failed test cannot hang.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let mut hold = Some((reached_tx, release_rx));
+    let points = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = points.clone();
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+    let hook: Box<dyn FnMut(&str) + Send> = Box::new(move |at| {
+        // The hook ends with the worker, and takes this sender with it.
+        let _ = &finished_tx;
+        seen.lock().unwrap().push(at.to_owned());
+        if hang_download && at != "http_send" {
+            return;
+        }
+        if let Some((reached, release)) = hold.take() {
+            let _ = reached.send(());
+            if !hang_download {
+                let _ = release.recv();
+            }
+        }
+    });
+    let stop = async {
+        reached_rx.await.expect("the reload must reach its worker");
+        if let Some(held) = &list_held {
+            held.notified().await;
+        }
+        match stop_uid {
+            Some(uid) => shutdown_tx.send(Some(uid)).await.unwrap(),
+            None => assert_eq!(unsafe { libc::raise(libc::SIGUSR2) }, 0),
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            RELOAD_WORKER_HOOK.scope(
+                std::cell::RefCell::new(Some(hook)),
+                signal_loop(
+                    &config_path,
+                    &client,
+                    None,
+                    &filter,
+                    None,
+                    &compile_admission,
+                    &mut refresh_handle,
+                    &mut fingerprint,
+                    false,
+                    &mut shutdown_rx,
+                    &mut reload_rx,
+                    &mut activation_rx,
+                    &audit_writer,
+                    &mut files,
+                    &mut hash,
+                    &token_hash,
+                    &acl,
+                    None,
+                    Some(&registry),
+                    &notifications,
+                    &endpoint,
+                    cluster,
+                    None,
+                    &mut operator_jobs,
+                    &mut restart_rx,
+                    sigterm,
+                    sighup,
+                    false,
+                ),
+            ),
+            stop,
+        )
+    })
+    .await
+    .expect("a stop must end the signal loop while the reload worker is held");
+    drop(release_tx);
+    let exit = result.expect("a stop is not a fatal reload");
+
+    // The stop cancelled the worker: it reaches no point past the held one.
+    let _ = tokio::time::timeout(Duration::from_secs(10), finished_rx)
+        .await
+        .expect("a cancelled worker must end");
+    let points = points.lock().unwrap().clone();
+    if hang_download {
+        assert!(points.iter().any(|at| at == "http_send"), "{points:?}");
+        assert!(!points.iter().any(|at| at == "http_headers"), "{points:?}");
+    } else {
+        assert_eq!(points, ["start"]);
+    }
+
+    // Nothing the reload had not finished may look live, and the map stays.
+    assert_eq!(hash.as_deref(), Some("last-complete-config"));
+    assert_eq!(files, [config_path]);
+    assert!(filter.is_blocked("blocked.example"));
+    // A cluster build prepares the corpus beside the live manager, so the
+    // shutdown still retires that one; a plain build retired it first.
+    assert_eq!(refresh_handle.is_some(), cfg!(feature = "cluster"));
+    assert_eq!(
+        matches!(endpoint.load().as_ref(), ListManagerEndpoint::Transitioning),
+        !cfg!(feature = "cluster")
+    );
+    if let Some(manager) = refresh_handle.take() {
+        manager.retire().await.unwrap();
+    }
+    let audit = std::fs::read_to_string(audit_path).unwrap();
+    let records: Vec<serde_json::Value> = audit
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1, "one record per reload: {records:?}");
+    let record = records.into_iter().next().unwrap();
+    assert_eq!(record["event"], "reload");
+    assert_eq!(record["result"], "rejected");
+    assert_eq!(record["pre_hash"], "last-complete-config");
+    assert_eq!(record["post_hash"], "last-complete-config");
+    assert!(record["errors"][0].as_str().unwrap().contains("cancelled"));
+    (exit, record)
+}
+
+/// `warden stop` during an IPC reload. The reload's caller hears the reason
+/// in the audit record, and the record keeps the reload's uid, not the stop's.
+#[tokio::test]
+async fn stop_during_reload_ends_the_signal_loop_within_ten_seconds() {
+    let (batch, reply) = crate::ipc::ReloadBatch::single(Some(1234));
+    let (exit, record) = stop_a_held_reload(
+        Some(batch),
+        None,
+        Some(4321),
+        false,
+        &mut signal(SignalKind::terminate()).unwrap(),
+        &mut signal(SignalKind::hangup()).unwrap(),
+    )
+    .await;
+    assert!(matches!(exit, SignalLoopExit::Stopped(Some(4321))));
+    assert_eq!(record["uid"], 1234);
+    assert_eq!(
+        reply.await.unwrap(),
+        crate::ipc::ReloadReply::Rejected(record["errors"][0].as_str().unwrap().to_owned())
+    );
+}
+
+/// The activation arm: its reload may have applied in part, so the operation
+/// ends as unknown, as a request the stop never reached does.
+#[tokio::test]
+async fn stop_during_activation_reload_answers_outcome_unknown() {
+    let (completion, outcome) = tokio::sync::oneshot::channel();
+    let request = ActivationRequest {
+        operation_id: "operation".into(),
+        request_id: "request".into(),
+        actor: "test".into(),
+        correlation_id: "correlation".into(),
+        expected_config_revision: "revision".into(),
+        expected_policy_hash: "policy".into(),
+        completion,
+    };
+    let (exit, record) = stop_a_held_reload(
+        None,
+        Some(request),
+        Some(4321),
+        false,
+        &mut signal(SignalKind::terminate()).unwrap(),
+        &mut signal(SignalKind::hangup()).unwrap(),
+    )
+    .await;
+    assert!(matches!(exit, SignalLoopExit::Stopped(Some(4321))));
+    assert!(record["uid"].is_null());
+    let ActivationResult::Unknown { reason, .. } = outcome.await.unwrap() else {
+        panic!("a cancelled activation is an unknown outcome");
+    };
+    assert_eq!(record["errors"][0], reason);
+}
+
+/// Every test that registers or raises SIGUSR1 or SIGUSR2 takes this first:
+/// a raised signal reaches every listener in the process.
+static SIGNAL_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The SIGHUP arm and the SIGTERM stop. The loop takes its signals as
+/// arguments: SIGUSR1 and SIGUSR2 stand in, because a real SIGTERM would also
+/// reach the loop of every test running beside this one.
+#[tokio::test]
+async fn sigterm_during_sighup_reload_ends_the_signal_loop() {
+    let _signals = SIGNAL_TESTS.lock().await;
+    let mut sigterm = signal(SignalKind::user_defined2()).unwrap();
+    let mut sighup = signal(SignalKind::user_defined1()).unwrap();
+    assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
+    let (exit, record) =
+        stop_a_held_reload(None, None, None, false, &mut sigterm, &mut sighup).await;
+    assert!(matches!(exit, SignalLoopExit::Stopped(None)));
+    assert!(record["uid"].is_null());
+}
+
+/// The IPC arm and the SIGTERM stop, while the worker waits on a list
+/// download that never answers. The caller hears the cancel text.
+#[tokio::test]
+async fn sigterm_during_a_hung_list_download_ends_the_signal_loop() {
+    let _signals = SIGNAL_TESTS.lock().await;
+    let mut sigterm = signal(SignalKind::user_defined2()).unwrap();
+    let mut sighup = signal(SignalKind::user_defined1()).unwrap();
+    let (batch, reply) = crate::ipc::ReloadBatch::single(Some(1234));
+    let (exit, record) =
+        stop_a_held_reload(Some(batch), None, None, true, &mut sigterm, &mut sighup).await;
+    assert!(matches!(exit, SignalLoopExit::Stopped(None)));
+    assert_eq!(record["uid"], 1234);
+    assert_eq!(
+        reply.await.unwrap(),
+        crate::ipc::ReloadReply::Rejected(crate::ipc::errors::RELOAD_CANCELLED.to_owned())
+    );
 }
 
 // ── reload-gate (incident 2026-07-27 F2) ────────────────────────
@@ -2000,7 +2422,7 @@ struct GateOutcome {
     /// handler would then be talking to a dead channel.
     cmd_tx_preserved: bool,
     cmd_tx_open: bool,
-    /// Sprint 32 N1: exactly one audit record per call, and the
+    /// an earlier release: exactly one audit record per call, and the
     /// post-hash must be written back or the *next* reload's
     /// `pre_hash` lies.
     audit_ok_records: usize,
@@ -2052,15 +2474,23 @@ async fn drive_gate_reload(dir: &Path, seed_body: &str, reload_body: &str) -> Ga
     let mut current_hash: Option<String> = None;
     let compile_admission = test_compile_admission();
 
-    // A gate that fails to fire falls through to
-    // `fetch_catalog_or_fallback` (lists.purge.cc) and a full
-    // refresh. The timeout turns that regression into a named
-    // failure instead of a hang; the skip path returns in ~1 ms.
+    // Every reload with sources fetches the catalog before the skip gate.
+    // This client's proxy is a bound socket that never listens, so the fetch
+    // is refused at once, the reload falls back, and the bound below measures
+    // the skip path. A gate that fails to fire falls through to a full
+    // refresh; the timeout turns that regression into a named failure instead
+    // of a hang, and the skip path returns in ~1 ms.
+    let refuser = tokio::net::TcpSocket::new_v4().unwrap();
+    refuser.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let refusing_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{}", refuser.local_addr().unwrap())).unwrap())
+        .build()
+        .unwrap();
     let returned = tokio::time::timeout(
         Duration::from_secs(20),
         handle_reload(
             &config_path,
-            &reqwest::Client::new(),
+            &refusing_client,
             None,
             &filter,
             None,
@@ -2083,7 +2513,8 @@ async fn drive_gate_reload(dir: &Path, seed_body: &str, reload_body: &str) -> Ga
     )
     .await
     .expect("skip path must not reach the network: handle_reload did not return promptly")
-    .expect("reload must not fail fatally");
+    .expect("reload must not fail fatally")
+    .has_schedules();
 
     let audit_ok_records = std::fs::read_to_string(&audit_path)
         .unwrap_or_default()
@@ -2140,7 +2571,7 @@ async fn reload_with_identical_config_reuses_the_live_manager() {
     );
     assert_eq!(
         out.audit_ok_records, 1,
-        "Sprint 32 N1: exactly one audit record per reload, skip included"
+        "an earlier release: exactly one audit record per reload, skip included"
     );
     assert!(
         out.hash_written,
@@ -2187,7 +2618,7 @@ async fn reload_after_a_profile_policy_change_reuses_the_live_manager() {
 
 /// A source URL that cannot resolve to anything: port 1 on loopback,
 /// refused instantly and with no DNS lookup. Neutral — RFC-reserved
-/// loopback, no third-party host (CLAUDE.md §Neutrality).
+/// loopback, no third-party host (the neutrality rule).
 const DEAD_SOURCE: &str = "https://127.0.0.1:1/blocklist.txt";
 
 fn boot_test_manager(cache_dir: &Path, source: &str) -> ListManager {
@@ -2573,6 +3004,46 @@ fn spawn_connection_counter() -> (std::net::SocketAddr, Arc<std::sync::atomic::A
     (addr, count)
 }
 
+/// Bind a loopback proxy that holds every request for `lists.example.invalid`
+/// unanswered until the client closes, and answers anything else with a 502.
+/// The `Notify` fires once such a request head has arrived.
+fn spawn_list_holding_proxy() -> (std::net::SocketAddr, Arc<tokio::sync::Notify>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let held = Arc::new(tokio::sync::Notify::new());
+    let notify = held.clone();
+    tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        while let Ok((stream, _)) = listener.accept().await {
+            let notify = notify.clone();
+            tokio::spawn(async move {
+                let mut stream = tokio::io::BufReader::new(stream);
+                let mut head = String::new();
+                let mut line = String::from("start");
+                while line != "\r\n" {
+                    line.clear();
+                    match stream.read_line(&mut line).await {
+                        Ok(n) if n > 0 => head.push_str(&line),
+                        _ => return,
+                    }
+                }
+                if head.contains("lists.example.invalid") {
+                    notify.notify_one();
+                    let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+    (addr, held)
+}
+
 /// A catalog carrying an id that is deliberately **not** in
 /// `FALLBACK_ENTRIES`, so "this came from disk" is distinguishable
 /// from "this is `Catalog::fallback()`". Without the distinctive id an
@@ -2790,60 +3261,6 @@ async fn network_preference_persists_a_fetched_catalog() {
     );
 }
 
-// ── the supervisor keeps watching the REST API after it binds ────
-
-/// The API is optional, so its arm must park when no task was spawned.
-/// A future that resolved on `None` would make the supervisor `select!`
-/// spin at full speed instead of waiting on signals.
-#[tokio::test]
-async fn api_task_exit_parks_forever_when_no_api_task_was_spawned() {
-    let mut handle: Option<JoinHandle<()>> = None;
-    let parked = tokio::time::timeout(Duration::from_millis(50), api_task_exit(&mut handle)).await;
-    assert!(parked.is_err(), "the disabled arm must never complete");
-}
-
-/// A resolved `JoinHandle` panics when polled again, so the helper
-/// retires it as it reports and the arm's guard reads that same
-/// `Option`. Without the retirement the supervisor is one loop
-/// iteration away from panicking on its own supervision.
-#[tokio::test]
-async fn api_task_exit_retires_the_handle_it_reports_on() {
-    let mut handle = Some(tokio::spawn(async {}));
-    assert!(api_task_exit(&mut handle).await.is_ok());
-    assert!(handle.is_none(), "a reported handle must be retired");
-
-    let parked = tokio::time::timeout(Duration::from_millis(50), api_task_exit(&mut handle)).await;
-    assert!(parked.is_err(), "a retired handle must park, not panic");
-}
-
-/// Every signal the daemon handles drops this future mid-await, because
-/// another arm won the race. A still-running API task has to survive
-/// that, or the first SIGHUP silently un-supervises the API.
-#[tokio::test]
-async fn api_task_exit_keeps_a_running_handle_when_another_arm_wins() {
-    let mut handle = Some(tokio::spawn(async {
-        tokio::time::sleep(Duration::from_secs(30)).await;
-    }));
-    let lost = tokio::time::timeout(Duration::from_millis(50), api_task_exit(&mut handle)).await;
-    assert!(lost.is_err(), "a 30 s task cannot finish inside 50 ms");
-    let survivor = handle.expect("a running API task must survive a lost race");
-    survivor.abort();
-}
-
-/// A panic inside the API task reaches the supervisor as a `JoinError`
-/// it can report, rather than as a silent disappearance.
-#[tokio::test]
-async fn api_task_exit_surfaces_a_panic_in_the_api_task() {
-    let mut handle = Some(tokio::spawn(async {
-        panic!("api task blew up");
-    }));
-    let err = api_task_exit(&mut handle).await.unwrap_err();
-    assert!(
-        err.is_panic(),
-        "a panicking API task must report as a panic"
-    );
-}
-
 /// Shutdown publication must close list-manager admission atomically.
 #[test]
 fn shutdown_publication_closes_list_manager_admission() {
@@ -2877,6 +3294,85 @@ fn shutdown_unpublishes_list_manager_immediately_after_signal_loop() {
     assert!(signal_loop < unpublish && unpublish < shutdown_audit);
 }
 
+/// Credentials apply once the candidate passed the build and fingerprint
+/// checks. The restart-only check is the next one that can reject a reload,
+/// then the secrets gate. Credentials applied after either would leave a
+/// revoked token working, agent access turned off still on, and the range a
+/// narrower `allow_from` drops still admitted, whenever that check or any
+/// later one rejects the reload. The list pipeline comes long after.
+#[test]
+fn a_reload_applies_agent_credentials_before_the_checks_that_can_reject_it() {
+    let source = include_str!("../start.rs");
+    let find = |anchor: &str| {
+        source
+            .find(anchor)
+            .unwrap_or_else(|| panic!("{anchor} must remain present"))
+    };
+    let fingerprint = find("\"reload aborted: runtime fingerprint rejected\"");
+    let credentials = find("context.hub.reload(&config.api);");
+    let narrow = find("context.api_listener.narrow_allow_from(&config.api);");
+    let access_off = find("context.api_listener.turn_agent_access_off();");
+    let restart_only = find("\"config reload rejected\"");
+    let secrets = find("\"reload aborted: secrets file rejected\"");
+    let catalog_fetch = find("CatalogPreference::Network).await");
+    assert!(fingerprint < credentials && credentials < access_off);
+    assert!(credentials < narrow && narrow < restart_only);
+    assert!(access_off < restart_only && restart_only < secrets);
+    assert!(secrets < catalog_fetch);
+}
+
+/// Each reason suffix names what the credential block applied. The marker
+/// the CLI advice reads comes first, and the wire cut of a long reason keeps
+/// the whole tail.
+#[test]
+fn a_reload_rejected_after_the_credential_block_names_what_applied() {
+    use crate::ipc::errors::{reload_wire_reason, RELOAD_CREDENTIALS_APPLIED};
+    for narrowed in [false, true] {
+        assert_eq!(credentials_applied_suffix(false, true, narrowed), "");
+        assert_eq!(
+            credentials_applied_suffix(true, false, narrowed),
+            format!("{RELOAD_CREDENTIALS_APPLIED} and agent access is off")
+        );
+    }
+    assert_eq!(
+        credentials_applied_suffix(true, true, false),
+        RELOAD_CREDENTIALS_APPLIED
+    );
+    let narrower = credentials_applied_suffix(true, true, true);
+    assert_eq!(
+        narrower,
+        "; the agent credentials were applied and the narrower [api] allow_from is live"
+    );
+    assert!(narrower.starts_with(RELOAD_CREDENTIALS_APPLIED));
+
+    let wire = reload_wire_reason(&format!("{}{narrower}", "x".repeat(1000)));
+    assert!(wire.starts_with('x') && wire.ends_with(&narrower), "{wire}");
+    assert_eq!(wire.chars().count(), 512, "cut to the wire limit");
+}
+
+/// A `Rejected` record reads as "nothing changed". After the credential
+/// block that is false, so every record written there says what applied,
+/// through the one helper; the records of the checks before it do not.
+#[test]
+fn every_reload_rejected_after_the_credential_block_says_what_applied() {
+    let source = include_str!("../start.rs");
+    let body = source
+        .split_once("\nasync fn handle_reload(")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .expect("handle_reload must remain present")
+        .0;
+    let (before, after) = body
+        .split_once("context.hub.reload(&config.api);")
+        .expect("the credential block must remain in handle_reload");
+    let helper = "credentials_applied(";
+    assert!(before.contains("AuditResult::Rejected"));
+    assert!(!before.contains(helper), "{before}");
+    let rejected = after.matches("AuditResult::Rejected").count()
+        + after.matches("reject_node_reload(").count();
+    assert!(rejected > 0);
+    assert_eq!(after.matches(helper).count(), rejected);
+}
+
 #[cfg(feature = "cluster")]
 #[test]
 fn node_rebind_gate_requires_disabled_ip_and_unchanged_live_sources() {
@@ -2885,55 +3381,52 @@ fn node_rebind_gate_requires_disabled_ip_and_unchanged_live_sources() {
     config.ip_blocklists.enabled = false;
     let secrets = crate::config::secrets::Secrets::default();
     let live = ListsFingerprint::from_config(&config, &secrets, Path::new("."));
-    assert!(should_rebind_node_policy(
-        &config,
-        true,
-        true,
-        Some(&live),
-        &live
-    ));
-    assert!(!should_rebind_node_policy(
-        &config,
-        false,
-        true,
-        Some(&live),
-        &live
-    ));
-    assert!(!should_rebind_node_policy(
-        &config,
-        true,
-        false,
-        Some(&live),
-        &live
-    ));
+    // Each input alone closes the gate, and the log line names it. Columns:
+    // runtime, live manager, live fingerprint, artifact, running.
+    let (l, n) = (Some(&live), None);
+    for (runtime, manager, live_fingerprint, artifact, running, closed_by) in [
+        (true, true, l, true, true, None),
+        (false, true, l, true, true, Some("runtime")),
+        (true, false, l, true, true, Some("live_manager")),
+        (true, true, n, true, true, Some("live_fingerprint")),
+        (true, true, l, false, true, Some("enrollment_artifact")),
+        (true, true, l, true, false, Some("manager_running")),
+    ] {
+        let gate = node_rebind_gate(
+            &config,
+            runtime,
+            manager,
+            live_fingerprint,
+            &live,
+            artifact,
+            running,
+        );
+        assert_eq!(gate.closed_by(), closed_by, "{gate:?}");
+    }
+    let closed_by = |config: &ConfigV1, next: &ListsFingerprint| {
+        node_rebind_gate(config, true, true, Some(&live), next, true, true).closed_by()
+    };
     // A legacy cluster config without membership rebinds too.
     config.cluster.enabled = true;
     config.cluster.membership_version = None;
-    assert!(should_rebind_node_policy(
-        &config,
-        true,
-        true,
-        Some(&live),
-        &live
-    ));
+    assert_eq!(closed_by(&config, &live), None);
     config.ip_blocklists.enabled = true;
-    assert!(!should_rebind_node_policy(
-        &config,
-        true,
-        true,
-        Some(&live),
-        &live
-    ));
+    let gate = node_rebind_gate(&config, true, true, Some(&live), &live, true, true);
+    assert_eq!(gate.closed_by(), Some("ip_lists_off"));
+    // The line prints every input with its value.
+    assert_eq!(
+        format!("{gate:?}"),
+        "NodeRebindGate { runtime: true, ip_lists_off: false, \
+         live_manager: true, live_fingerprint: true, fingerprint_unchanged: true, \
+         enrollment_artifact: true, manager_running: true }"
+    );
     config.ip_blocklists.enabled = false;
     config.lists.max_entries += 1;
     let changed = ListsFingerprint::from_config(&config, &secrets, Path::new("."));
-    assert!(!should_rebind_node_policy(
-        &config,
-        true,
-        true,
-        Some(&live),
-        &changed
-    ));
+    assert_eq!(closed_by(&config, &changed), Some("fingerprint_unchanged"));
+    // A fingerprint change names the fields that moved.
+    assert_eq!(live.changed_fields(&changed), ["max_entries"]);
+    assert!(live.changed_fields(&live).is_empty());
 }
 
 #[cfg(feature = "cluster")]
@@ -2954,13 +3447,11 @@ fn node_rebind_rejects_enabled_to_disabled_ip_transition() {
     config.ip_blocklists.enabled = false;
     let next = ListsFingerprint::from_config(&config, &secrets, Path::new("."));
     assert!(!should_reuse_live_lists(true, Some(&live), &next));
-    assert!(!should_rebind_node_policy(
-        &config,
-        true,
-        true,
-        Some(&live),
-        &next,
-    ));
+    assert_eq!(
+        node_rebind_gate(&config, true, true, Some(&live), &next, true, true).closed_by(),
+        Some("fingerprint_unchanged")
+    );
+    assert_eq!(live.changed_fields(&next), ["ip_blocklists_enabled"]);
 }
 
 #[cfg(feature = "cluster")]
@@ -2988,9 +3479,14 @@ fn post_swap_commit_error_never_classifies_activation_as_applied() {
     ));
 }
 
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn schema4_node_bootstrap_refusal_reads_as_plain_text() {
+/// The full text of the refusal of a boot whose tree does not load.
+fn boot_load_refusal(path: &Path) -> String {
+    let refused = load_boot_config(path, time::OffsetDateTime::now_utc());
+    format!("{:#}", refused.unwrap_err())
+}
+
+#[test]
+fn schema4_node_bootstrap_refusal_reads_as_plain_text() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(
@@ -2998,7 +3494,7 @@ async fn schema4_node_bootstrap_refusal_reads_as_plain_text() {
         "schema_version = 4\n[server]\ndefault_profile = \"default\"\n[profiles.default]\ndisplay_name = \"Default\"\n[upstream]\nservers = [\"192.0.2.1:53\"]\n",
     )
     .unwrap();
-    let message = format!("{:#}", prepare_nodes_before_load(&path).await.unwrap_err());
+    let message = boot_load_refusal(&path);
     assert!(message.contains("this candidate requires 5"), "{message}");
     assert!(message.contains("suggestion: "), "{message}");
     assert!(!message.contains("VersionMismatch"), "{message}");
@@ -3020,11 +3516,11 @@ fn missing_pack_master(dir: &Path) -> PathBuf {
 }
 
 #[cfg(feature = "cluster")]
-#[tokio::test]
-async fn boot_refusal_for_a_missing_mounted_pack_names_lint_and_restart() {
+#[test]
+fn boot_refusal_for_a_missing_mounted_pack_names_lint_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = missing_pack_master(dir.path());
-    let message = format!("{:#}", prepare_nodes_before_load(&path).await.unwrap_err());
+    let message = boot_load_refusal(&path);
     assert!(message.contains("minecraft.txt"), "{message}");
     assert!(
         message.contains("the daemon does not start until the config loads"),
@@ -3044,14 +3540,14 @@ async fn boot_refusal_for_a_missing_mounted_pack_names_lint_and_restart() {
 }
 
 #[cfg(feature = "cluster")]
-#[tokio::test]
-async fn boot_refusal_names_restore_when_an_archive_exists() {
+#[test]
+fn boot_refusal_names_restore_when_an_archive_exists() {
     let dir = tempfile::tempdir().unwrap();
     let path = missing_pack_master(dir.path());
     let backups = dir.path().join("backups");
     std::fs::create_dir(&backups).unwrap();
     std::fs::write(backups.join("config-20261001T000000Z.tar.gz"), b"").unwrap();
-    let message = format!("{:#}", prepare_nodes_before_load(&path).await.unwrap_err());
+    let message = boot_load_refusal(&path);
     assert!(
         message.contains("`warden config restore --list`"),
         "{message}"
@@ -3070,8 +3566,8 @@ async fn boot_refusal_names_restore_when_an_archive_exists() {
 /// The archives sit in the `[backup] dir` of the master that does not
 /// load, not in the default `backups` next to it.
 #[cfg(feature = "cluster")]
-#[tokio::test]
-async fn boot_refusal_names_restore_from_the_configured_backup_dir() {
+#[test]
+fn boot_refusal_names_restore_from_the_configured_backup_dir() {
     let dir = tempfile::tempdir().unwrap();
     let path = missing_pack_master(dir.path());
     let configured = dir.path().join("configured");
@@ -3080,7 +3576,7 @@ async fn boot_refusal_names_restore_from_the_configured_backup_dir() {
     let mut master = std::fs::read_to_string(&path).unwrap();
     master.push_str(&format!("[backup]\ndir = {configured:?}\n"));
     std::fs::write(&path, master).unwrap();
-    let message = format!("{:#}", prepare_nodes_before_load(&path).await.unwrap_err());
+    let message = boot_load_refusal(&path);
     assert!(message.contains("minecraft.txt"), "{message}");
     assert!(
         message.contains("`warden config restore --list`"),
@@ -3251,4 +3747,699 @@ async fn complete_publication_restores_a_hidden_pair_proof() {
         .await;
     assert_eq!(provider.enrollment_pair().await.unwrap().policy, artifact);
     assert_eq!(active_policy(), Some(artifact));
+}
+
+/// Boot and refresh a node whose one IP source never downloaded and has no
+/// retained body, as `primary` (a cluster primary) or as a standalone with
+/// `None`. Returns the store's manifest for the new policy, whether the pair
+/// proof is available, the active policy, and the configured IP sources.
+#[cfg(feature = "cluster")]
+async fn publish_without_an_ip_body(
+    primary: Option<&Arc<crate::cluster::ClusterState>>,
+) -> (
+    anyhow::Result<crate::cluster::corpus::CorpusManifest>,
+    bool,
+    Option<crate::cluster::dto::ArtifactIdentity>,
+    Vec<String>,
+) {
+    use crate::cluster::node_control::ActivePairProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    std::fs::create_dir(dir.path().join("lists")).unwrap();
+    std::fs::write(
+        dir.path().join("lists/fixture.txt"),
+        "blocked.example.com\n",
+    )
+    .unwrap();
+    let mut config = ConfigV1::test_scaffold();
+    config.schema_version = 4;
+    let mut row = wiring_blocklist("fixture", "https://imported.local/fixture.txt", true);
+    row.trust = crate::config::schema::BlocklistTrust::Local;
+    config.blocklists = vec![row];
+    // A literal private address: the fetch is refused before any connection.
+    config.ip_blocklists.enabled = true;
+    config.ip_blocklists.sources = vec!["https://192.168.0.1/ips".into()];
+    let plan = crate::lists::source_key::ResolvedSourcePlan::build_for_schema(
+        &crate::lists::catalog::Catalog::fallback(),
+        &config.lists.sources,
+        &config.blocklists,
+        &config.profiles,
+        crate::lists::source_key::RowControlDefaults {
+            max_entries: config.lists.max_entries,
+            update_interval_secs: config.lists.update_interval_secs,
+        },
+        config.schema_version,
+    )
+    .unwrap();
+    let bits = crate::lists::source_key::SourceBitMap::from_plan(&plan).unwrap();
+    let masks = bits.project_policy(&config.blocklists, &config.profiles);
+    let mut mgr = ListManager::with_plan_and_tokens(
+        reqwest::Client::new(),
+        Arc::new(FilterEngine::new()),
+        plan.clone(),
+        Duration::from_secs(3600),
+        bits,
+        crate::lists::source_key::SourceTokenMap::default(),
+        config.lists.max_body_bytes,
+        config.lists.max_entries,
+        Some(dir.path().join("cache")),
+    );
+    ManagerWiring::from_config(
+        &config,
+        &config_path,
+        &plan,
+        dir.path().to_path_buf(),
+        masks,
+        ListStateWriteback::ReadOnly,
+    )
+    .apply(&mut mgr);
+    let context = nodes_runtime::NodeCorpusRuntime::load(&config_path, &config, true)
+        .unwrap()
+        .unwrap();
+    let provider = context.active_pair_provider(true);
+    provider.set_proof_available(false);
+    let observe = Arc::new(crate::cluster::ClusterObserve::new_secondary(
+        None,
+        "https://192.0.2.10:8053".into(),
+        45,
+    ));
+    nodes_runtime::wire_live_manager(
+        &mut mgr,
+        &config,
+        None,
+        Some(&observe),
+        primary,
+        Some(&provider),
+    );
+    let artifact = crate::cluster::dto::ArtifactIdentity {
+        primary_lineage: "a".repeat(64),
+        policy_epoch: 1,
+        artifact_hash: "b".repeat(64),
+        config_revision: "c".repeat(64),
+        operator_policy_hash: "d".repeat(64),
+    };
+    // The previous policy's pair is still active in the store.
+    let previous = crate::cluster::dto::ArtifactIdentity {
+        artifact_hash: "e".repeat(64),
+        ..artifact.clone()
+    };
+    context
+        .publish_primary(None, &previous, Vec::new())
+        .unwrap();
+    // The lenient boot found no body for the IP source: no auxiliary.
+    context
+        .finish_activation(
+            Some(&mut mgr),
+            Some(&observe),
+            primary,
+            Some(&artifact),
+            Vec::new(),
+        )
+        .unwrap();
+    mgr.refresh_with_mode(crate::lists::manager::RefreshMode::Force)
+        .await;
+    let mut status = crate::cluster::lifecycle::LifecycleStatus::default();
+    observe.enrich_nodes_status(&mut status);
+    (
+        context.store.manifest_for_artifact(&artifact.artifact_hash),
+        provider.enrollment_pair().await.is_ok(),
+        status.active_policy,
+        config.ip_blocklists.sources,
+    )
+}
+
+/// Every secondary would refuse a corpus without the configured IP list, so
+/// a primary publishes none and keeps its pair proof hidden.
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn an_ip_source_without_a_body_publishes_no_corpus() {
+    let primary = Arc::new(crate::cluster::ClusterState::new(
+        crate::config::schema::ClusterRole::Primary,
+        1,
+        "a".repeat(64),
+        Vec::new(),
+    ));
+    let (published, pair, active, sources) = publish_without_an_ip_body(Some(&primary)).await;
+    assert!(
+        published
+            .as_ref()
+            .is_err_and(crate::cluster::corpus::is_not_found),
+        "a secondary refuses this corpus: {:?}",
+        published.map(|manifest| manifest.verify_auxiliary(&sources))
+    );
+    assert!(!pair, "the pair proof is available");
+    assert_eq!(active, None);
+}
+
+/// Nothing reads a standalone node's corpus, so the IP list it lacks does not
+/// hold back its publication.
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn a_standalone_publishes_its_corpus_without_an_ip_body() {
+    let (published, pair, _, _) = publish_without_an_ip_body(None).await;
+    assert!(published.unwrap().auxiliary.is_empty());
+    assert!(pair, "the pair proof is hidden");
+}
+
+#[test]
+fn audit_log_path_through_an_alias_is_the_canonical_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let etc = root.join("etc-purge-warden");
+    let state = root.join("var-lib-purge-warden");
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::write(etc.join("config.toml"), "").unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&etc, &alias).unwrap();
+    let _mapping = crate::config::state_dir::map_for_test(&etc, &state);
+    assert_eq!(
+        audit_log_path(&alias.join("config.toml")),
+        audit_log_path(&etc.join("config.toml"))
+    );
+    assert_eq!(
+        audit_log_path(&alias.join("config.toml")),
+        state.join("audit/audit.log")
+    );
+}
+
+/// A Nodes listener that came after prepare refuses the listener commit,
+/// when the rest of the reload is already live. The refusal names what did
+/// apply, the gate values did, and the old listener keeps serving.
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn a_refused_listener_commit_says_what_the_reload_applied() {
+    use crate::cluster::node_control::NodeListenerControl;
+    use crate::config::settings::ApiConfig;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (transport, listener) = listener_with_nodes();
+    let dir = tempfile::tempdir().unwrap();
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (cert, key) = (dir.path().join("api.crt"), dir.path().join("api.key"));
+    std::fs::write(&cert, certified.cert.pem()).unwrap();
+    std::fs::write(&key, certified.key_pair.serialize_pem()).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let api = |listen, mcp_enabled| ApiConfig {
+        enabled: true,
+        listen,
+        mcp_enabled,
+        tls_cert: Some(cert.clone()),
+        tls_key: Some(key.clone()),
+        ..ApiConfig::default()
+    };
+    // Both bound at once, so the two ports differ.
+    let probes = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let [old, moved] = probes.map(|probe| probe.local_addr().unwrap());
+    let (old, new) = (api(old, false), api(moved, true));
+    listener.start(&old).await.unwrap();
+    listener.remember_accepted(&old);
+    let prepared = listener
+        .prepare(&ApiConfig {
+            allow_from: vec!["192.0.2.0/24".into()],
+            ..new
+        })
+        .await
+        .unwrap();
+    // A Nodes listener shares the old socket, with the pair it lends.
+    let lent = transport.existing_material(old.listen).await.unwrap();
+    transport.prepare(lent.unwrap()).await.unwrap();
+
+    let failed = std::sync::atomic::AtomicBool::new(true);
+    let change = Some(ListenerChange::Prepared(prepared));
+    let refusal = commit_and_record_api_listener(change, &listener, &failed, &api(moved, true))
+        .await
+        .unwrap();
+    assert!(
+        refusal.starts_with("API listener change not applied: "),
+        "{refusal}"
+    );
+    assert!(
+        !failed.load(std::sync::atomic::Ordering::Relaxed),
+        "the old listener serves"
+    );
+    assert!(matches!(
+        ReloadVerdict::Applied {
+            has_schedules: false,
+            refused: Some(refusal.clone()),
+        }
+        .reply(),
+        crate::ipc::ReloadReply::Rejected(_)
+    ));
+    assert!(refusal.contains("also serve the Nodes peers"), "{refusal}");
+    assert!(
+        refusal.contains("Nodes tab, Edit this node, new port"),
+        "{refusal}"
+    );
+    assert!(
+        refusal.ends_with(
+            "The rest of the reload applied, [api] mcp_enabled, allow_from and the agent credentials included"
+        ),
+        "{refusal}"
+    );
+    let client = reqwest::Client::builder()
+        .resolve("localhost", old.listen)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(certified.cert.pem().as_bytes()).unwrap(),
+        )
+        .build()
+        .unwrap();
+    let url = format!("https://localhost:{}", old.listen.port());
+    client.get(format!("{url}/healthz")).send().await.unwrap();
+    // On, and this client is outside the new allow_from.
+    let agent = client.post(format!("{url}/mcp")).send().await.unwrap();
+    assert_eq!(agent.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(
+        std::net::TcpStream::connect(moved).is_err(),
+        "{moved} serves"
+    );
+    let status = listener.status();
+    assert_eq!(status.endpoint, Some(old.listen));
+    assert!(status.mcp, "the gate values apply");
+    assert_eq!(commit_api_listener(None).await, None);
+    // The refused config stays out of the retry: the old one still runs.
+    listener.retry_start().await.unwrap();
+    assert_eq!(listener.status().endpoint, Some(old.listen));
+    listener.shutdown().await;
+    transport.shutdown().await;
+}
+
+/// The old socket could not come back after the refusal, so the listener
+/// serves nothing and the retry has to bring it up.
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn a_refused_commit_with_nothing_served_sets_the_flag() {
+    use crate::cluster::node_control::NodeListenerControl;
+    use crate::config::settings::ApiConfig;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (transport, listener) = listener_with_nodes();
+    let dir = tempfile::tempdir().unwrap();
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (cert, key) = (dir.path().join("api.crt"), dir.path().join("api.key"));
+    std::fs::write(&cert, certified.cert.pem()).unwrap();
+    std::fs::write(&key, certified.key_pair.serialize_pem()).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let api = |listen| ApiConfig {
+        enabled: true,
+        listen,
+        tls_cert: Some(cert.clone()),
+        tls_key: Some(key.clone()),
+        ..ApiConfig::default()
+    };
+    let probe = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let wildcard = probe.local_addr().unwrap();
+    drop(probe);
+    let specific = std::net::SocketAddr::from(([127, 0, 0, 1], wildcard.port()));
+
+    listener.start(&api(wildcard)).await.unwrap();
+    // A move between a wildcard and a specific address stops the old socket.
+    let prepared = listener.prepare(&api(specific)).await.unwrap();
+    let lent = transport.existing_material(wildcard).await.unwrap();
+    transport.prepare(lent.unwrap()).await.unwrap();
+    // Another address on the port keeps the wildcard from binding again.
+    let _foreign = std::net::TcpListener::bind(("127.0.0.2", wildcard.port())).unwrap();
+
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let change = Some(ListenerChange::Prepared(prepared));
+    let refusal = commit_and_record_api_listener(change, &listener, &failed, &api(specific))
+        .await
+        .unwrap();
+    assert!(refusal.contains("is down too"), "{refusal}");
+    assert!(failed.load(std::sync::atomic::Ordering::Relaxed));
+    listener.shutdown().await;
+    transport.shutdown().await;
+}
+
+/// A listener that shares its pair with the Nodes transport.
+#[cfg(feature = "cluster")]
+fn listener_with_nodes() -> (
+    Arc<crate::api::node_transport::NodeTransport>,
+    Arc<crate::api::listener::ApiListener>,
+) {
+    let transport = crate::api::node_transport::NodeTransport::new();
+    transport.install_node_router(axum::Router::new()).unwrap();
+    let listener = crate::api::listener::ApiListener::new(crate::api::listener::ApiListenerParts {
+        api_state: crate::api::handlers::tests::test_state_with_stats(),
+        rest_enabled: true,
+        metrics_enabled: false,
+        runtime_enabled: true,
+        mcp: Some(Arc::new(|_listen, _names| {
+            Ok(axum::Router::new().route("/mcp", axum::routing::post(|| async {})))
+        })),
+        transport: Arc::clone(&transport),
+    });
+    (transport, listener)
+}
+
+fn plain_api_listener() -> Arc<crate::api::listener::ApiListener> {
+    plain_api_listener_with(true)
+}
+
+fn plain_api_listener_with(rest_enabled: bool) -> Arc<crate::api::listener::ApiListener> {
+    crate::api::listener::ApiListener::new(crate::api::listener::ApiListenerParts {
+        api_state: crate::api::handlers::tests::test_state_with_stats(),
+        rest_enabled,
+        metrics_enabled: false,
+        runtime_enabled: false,
+        mcp: None,
+        #[cfg(feature = "cluster")]
+        transport: crate::api::node_transport::NodeTransport::new(),
+    })
+}
+
+fn plain_api(listen: std::net::SocketAddr) -> crate::config::settings::ApiConfig {
+    crate::config::settings::ApiConfig {
+        enabled: true,
+        listen,
+        ..crate::config::settings::ApiConfig::default()
+    }
+}
+
+/// After a failed start at boot nothing is served, and rejecting a reload
+/// would protect nothing. A prepare that fails the same way lets the rest
+/// of the reload apply, and the reload's record carries the error.
+#[tokio::test]
+async fn a_failed_prepare_with_nothing_served_lets_the_reload_apply() {
+    let listener = plain_api_listener();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = plain_api(held.local_addr().unwrap());
+    assert!(listener.start(&api).await.is_err(), "the port is held");
+    assert_eq!(listener.status().endpoint, None);
+
+    let change = prepare_api_listener(&listener, &api).await.unwrap();
+    let error = commit_api_listener(Some(change)).await.unwrap();
+    assert!(error.starts_with("API listener not started: "), "{error}");
+    assert!(error.contains("Address already in use"), "{error}");
+    assert!(
+        error.ends_with("The rest of the reload applied, the agent credentials included"),
+        "{error}"
+    );
+    assert_eq!(listener.status().endpoint, None);
+}
+
+/// A reload that finds nothing served applied, so it answers success with
+/// its reason, and the health model reports the API.
+#[tokio::test]
+async fn a_failed_prepare_with_nothing_served_sets_the_flag_and_answers_success() {
+    let listener = plain_api_listener();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = plain_api(held.local_addr().unwrap());
+    let failed = std::sync::atomic::AtomicBool::new(false);
+
+    let change = prepare_api_listener(&listener, &api).await.unwrap();
+    let reason = commit_and_record_api_listener(Some(change), &listener, &failed, &api)
+        .await
+        .unwrap();
+    assert!(failed.load(std::sync::atomic::Ordering::Relaxed));
+    let reply = ReloadVerdict::Applied {
+        has_schedules: false,
+        refused: Some(reason.clone()),
+    }
+    .reply();
+    assert_eq!(reply, crate::ipc::ReloadReply::AppliedWithoutApi(reason));
+
+    // Nothing runs, so the reload's config is the one to retry.
+    drop(held);
+    listener.retry_start().await.unwrap();
+    assert_eq!(listener.status().endpoint, Some(api.listen));
+    listener.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_committed_listener_clears_the_flag() {
+    let listener = plain_api_listener();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let free = probe.local_addr().unwrap();
+    drop(probe);
+    let failed = std::sync::atomic::AtomicBool::new(true);
+
+    let change = prepare_api_listener(&listener, &plain_api(free))
+        .await
+        .unwrap();
+    let refused =
+        commit_and_record_api_listener(Some(change), &listener, &failed, &plain_api(free)).await;
+    assert_eq!(refused, None);
+    assert!(!failed.load(std::sync::atomic::Ordering::Relaxed));
+    listener.retry_start().await.unwrap();
+    listener.shutdown().await;
+
+    // A config with the API off serves nothing, and nothing failed.
+    let off = plain_api_listener_with(false);
+    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+    let change = prepare_api_listener(&off, &plain_api(free)).await.unwrap();
+    let refused =
+        commit_and_record_api_listener(Some(change), &off, &failed, &plain_api(free)).await;
+    assert_eq!(refused, None);
+    assert_eq!(off.status().endpoint, None);
+    assert!(!failed.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn the_retry_starts_the_listener_once_its_port_is_free_and_clears_the_flag() {
+    let listener = plain_api_listener();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = plain_api(held.local_addr().unwrap());
+    listener.remember_accepted(&api);
+    let failed = std::sync::atomic::AtomicBool::new(true);
+    let mut last_error = None;
+
+    retry_api_listener(&listener, &failed, &mut last_error).await;
+    assert!(failed.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(listener.status().endpoint, None);
+
+    drop(held);
+    retry_api_listener(&listener, &failed, &mut last_error).await;
+    assert!(!failed.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(listener.status().endpoint, Some(api.listen));
+    listener.shutdown().await;
+}
+
+/// Each new reason shows once, as when Nodes takes the port, and a repeat
+/// does not. A success forgets the reason, so the same one shows again.
+#[tokio::test]
+async fn a_failed_retry_logs_at_error_only_when_its_reason_changes() {
+    let listener = plain_api_listener();
+    // All bound at once, so the ports differ.
+    let [first, second, free] =
+        [(); 3].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let endpoint = |held: &std::net::TcpListener| plain_api(held.local_addr().unwrap());
+    let failed = std::sync::atomic::AtomicBool::new(true);
+    let mut last_error = None;
+
+    crate::common::log_capture::arm_log_capture();
+    listener.remember_accepted(&endpoint(&first));
+    retry_api_listener(&listener, &failed, &mut last_error).await;
+    retry_api_listener(&listener, &failed, &mut last_error).await;
+    listener.remember_accepted(&endpoint(&second));
+    retry_api_listener(&listener, &failed, &mut last_error).await;
+    retry_api_listener(&listener, &failed, &mut last_error).await;
+
+    listener.remember_accepted(&endpoint(&free));
+    drop(free);
+    retry_api_listener(&listener, &failed, &mut last_error).await;
+    assert!(!failed.load(std::sync::atomic::Ordering::Relaxed));
+    listener.remember_accepted(&endpoint(&second));
+    retry_api_listener(&listener, &failed, &mut last_error).await;
+
+    let errors = crate::common::log_capture::take_log_capture()
+        .into_iter()
+        .filter(|(level, message)| {
+            *level == tracing::Level::ERROR && message.contains("API listener retry failed")
+        })
+        .count();
+    assert_eq!(errors, 3);
+    listener.shutdown().await;
+}
+
+/// A config with the API off serves nothing too, so the retry goes by the
+/// flag and not by the listener status.
+#[test]
+fn the_api_retry_arm_runs_only_on_the_health_flag() {
+    assert!(include_str!("../start.rs")
+        .contains("api_retry_tick.tick(), if runtime_reload.is_some_and(api_listener_down) =>"));
+}
+
+/// A boot on the copy has no node corpus, so without this arm it fetches every
+/// list before the DNS bind, which fails on a host that resolves through itself.
+#[test]
+fn a_boot_on_the_copy_takes_the_ip_filter_from_the_retained_bodies() {
+    assert!(include_str!("../start.rs").contains(
+        "else if on_copy && config.ip_blocklists.enabled {\n        \
+         Some(copy_boot_ip_filter(config_path, config, &list_client).await)"
+    ));
+}
+
+/// A boot on the copy never reaches `remember_accepted`, so even a tick that
+/// fires has nothing to start the API from.
+#[tokio::test]
+async fn the_retry_starts_nothing_before_a_config_was_accepted() {
+    let listener = plain_api_listener();
+    let failed = std::sync::atomic::AtomicBool::new(true);
+    let mut last_error = None;
+    retry_api_listener(&listener, &failed, &mut last_error).await;
+    assert!(failed.load(std::sync::atomic::Ordering::Relaxed));
+    let error = last_error.unwrap();
+    assert!(error.contains("no accepted [api] config"), "{error}");
+}
+
+/// A serving listener keeps its last config, so its refused prepare still
+/// rejects the reload.
+#[tokio::test]
+async fn a_refused_prepare_on_a_serving_listener_rejects_the_reload() {
+    let listener = plain_api_listener();
+    // Both bound at once, so the two ports differ.
+    let [probe, held] = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let served = probe.local_addr().unwrap();
+    drop(probe);
+    listener.start(&plain_api(served)).await.unwrap();
+
+    let refused = prepare_api_listener(&listener, &plain_api(held.local_addr().unwrap())).await;
+    assert!(refused.is_err());
+    assert_eq!(listener.status().endpoint, Some(served));
+    listener.shutdown().await;
+}
+
+/// A regression guard: agent credentials were never in the restart-only
+/// fingerprint, and a credential write, even one with a bad entry, must
+/// not put them there. Agent access turned on and a new `allow_from` must
+/// not make a reload restart-only either.
+#[test]
+fn a_reload_after_a_credential_write_with_a_bad_entry_is_not_refused_as_restart_only() {
+    let mut config = ConfigV1::test_scaffold();
+    let baseline = RestartOnlyRuntimeFingerprint::from_config(&config).unwrap();
+    let mut bad = toml::Table::new();
+    bad.insert("name".into(), "no hash".into());
+    bad.insert("unknown".into(), toml::Value::Table(toml::Table::new()));
+    config.api.credentials.push(bad);
+    config.api.mcp_enabled = true;
+    config.api.allow_from.push("192.0.2.0/24".into());
+    let candidate = RestartOnlyRuntimeFingerprint::from_config(&config).unwrap();
+    assert!(
+        baseline.changed_sections(&candidate).is_empty(),
+        "{:?}",
+        baseline.changed_sections(&candidate)
+    );
+}
+
+/// The first `warden agent cert regenerate` sets `[api] tls_cert` and
+/// `tls_key`, and the API listener applies a new pair or a new `listen` on
+/// reload.
+#[test]
+fn a_reload_after_agent_cert_regenerate_is_accepted() {
+    let mut config = ConfigV1::test_scaffold();
+    let baseline = RestartOnlyRuntimeFingerprint::from_config(&config).unwrap();
+    config.api.tls_cert = Some("/var/lib/purge-warden/.warden-agent-tls/agent.crt".into());
+    config.api.tls_key = Some("/var/lib/purge-warden/.warden-agent-tls/agent.key".into());
+    config.api.listen = "192.0.2.7:8053".parse().unwrap();
+    let candidate = RestartOnlyRuntimeFingerprint::from_config(&config).unwrap();
+    assert!(
+        baseline.changed_sections(&candidate).is_empty(),
+        "{:?}",
+        baseline.changed_sections(&candidate)
+    );
+}
+
+/// Batches still queued when the daemon stops read `Undelivered` at once,
+/// and the closed channel refuses the next send.
+#[tokio::test]
+async fn queued_reloads_are_answered_when_the_daemon_stops() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let (batch, reply) = crate::ipc::ReloadBatch::single(None);
+    tx.send(batch).await.unwrap();
+
+    retire_reload_queue(&mut rx);
+
+    assert_eq!(reply.await, Ok(crate::ipc::ReloadReply::Undelivered));
+    assert!(tx
+        .send(crate::ipc::ReloadBatch::unanswered(None))
+        .await
+        .is_err());
+}
+
+/// A listener change that did not apply answers the callers as a
+/// rejection with its reason, though the rest of the reload is live.
+#[test]
+fn a_listener_refusal_answers_rejected() {
+    let refused = ReloadVerdict::Applied {
+        has_schedules: true,
+        refused: Some("x".into()),
+    };
+    assert_eq!(
+        refused.reply(),
+        crate::ipc::ReloadReply::Rejected("x".into())
+    );
+    let applied = ReloadVerdict::Applied {
+        has_schedules: true,
+        refused: None,
+    };
+    assert_eq!(applied.reply(), crate::ipc::ReloadReply::Applied);
+}
+
+#[tokio::test]
+async fn a_failed_dns_server_gives_its_reason_and_a_stop() {
+    let (stop, mut stops) = mpsc::channel(1);
+    let (handle, mut failed) =
+        spawn_dns_server(async { Err(anyhow::anyhow!("socket gone")) }, stop);
+    assert!(handle.await.unwrap().is_err());
+    assert_eq!(failed.try_recv().unwrap(), "socket gone");
+    assert_eq!(stops.try_recv().unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_queued_stop_does_not_hold_up_a_failed_dns_server() {
+    let (stop, mut stops) = mpsc::channel(1);
+    stop.try_send(Some(7)).unwrap();
+    let (handle, mut failed) =
+        spawn_dns_server(async { Err(anyhow::anyhow!("socket gone")) }, stop);
+    let ended = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    assert!(ended
+        .expect("a full channel hung the task")
+        .unwrap()
+        .is_err());
+    assert_eq!(failed.try_recv().unwrap(), "socket gone");
+    assert_eq!(stops.try_recv().unwrap(), Some(7));
+}
+
+#[tokio::test]
+async fn a_clean_end_of_the_dns_server_gives_neither() {
+    let (stop, mut stops) = mpsc::channel(1);
+    let (handle, mut failed) = spawn_dns_server(async { Ok(()) }, stop);
+    assert!(handle.await.unwrap().is_ok());
+    assert!(failed.try_recv().is_err());
+    assert!(stops.try_recv().is_err());
+}
+
+#[test]
+fn a_failed_dns_server_turns_a_stop_into_an_error() {
+    let failure = || Some("socket gone".to_string());
+    assert_eq!(
+        start_outcome(Ok(SignalLoopExit::Stopped(None)), None).unwrap(),
+        StartOutcome::Stopped
+    );
+    assert_eq!(
+        start_outcome(Ok(SignalLoopExit::Stopped(Some(0))), failure())
+            .unwrap_err()
+            .to_string(),
+        "DNS server stopped: socket gone"
+    );
+    assert_eq!(
+        start_outcome(Err(anyhow::anyhow!("signal loop failed")), failure())
+            .unwrap_err()
+            .to_string(),
+        "signal loop failed",
+        "a signal loop error must not be lost"
+    );
+}
+
+#[cfg(feature = "cluster")]
+#[test]
+fn a_managed_restart_stands_over_a_failed_dns_server() {
+    let exit = SignalLoopExit::ManagedRestart(ManagedRestartSignal {
+        operation_id: "operation".into(),
+        step_id: "step".into(),
+    });
+    assert!(matches!(
+        start_outcome(Ok(exit), Some("socket gone".into())),
+        Ok(StartOutcome::ManagedRestart(_))
+    ));
 }

@@ -2,7 +2,7 @@
 //! schema 3 history and R7, the ordering that keeps the bump from
 //! being an outage.
 //!
-//! `_docs/features/profile_list_policy.md` §2.1 P6 and §6.1.
+//! the design notes §2.1 P6 and §6.1.
 //!
 //! **What R7 is about.** `check_schema_version` demands equality, not `>=`.
 //! A config saying `2` under a binary saying `3` is refused, so the daemon

@@ -20,7 +20,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 UNIT_SRC="$REPO_ROOT/systemd/purge-warden.service"
 UNIT_DEST="/etc/systemd/system/purge-warden.service"
-# Sprint 4 — auto-backup oneshot + timer (v0.20.0-auto-backup-cli).
+# an earlier release — auto-backup oneshot + timer (v0.20.0-auto-backup-cli).
 BACKUP_UNIT_SRC="$REPO_ROOT/systemd/purge-warden-backup.service"
 BACKUP_UNIT_DEST="/etc/systemd/system/purge-warden-backup.service"
 BACKUP_TIMER_SRC="$REPO_ROOT/systemd/purge-warden-backup.timer"
@@ -40,6 +40,8 @@ BACKUP_TIMER_DEST="/etc/systemd/system/purge-warden-backup.timer"
 # logic they exist to set up.
 LIBEXEC_DIR="/usr/local/libexec/purge-warden"
 BINARY_DEST="$LIBEXEC_DIR/warden"
+# The daemon looks for the OUI vendor table beside its binary.
+OUI_DEST_DIR="$LIBEXEC_DIR/assets/oui"
 WRAPPER_DEST="/usr/local/bin/warden"
 # The shell FUNCTION this wrapper replaces. Removed on fresh install and on
 # upgrade: left behind it is sourced into every login shell and shadows the
@@ -49,6 +51,10 @@ LEGACY_PROFILED_WRAPPER="/etc/profile.d/purge-warden-wrapper.sh"
 CONFIG_PATH="/etc/purge-warden/config.toml"
 LEGACY_CONFIG_PATH="/var/lib/purge-warden/config.toml"
 RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/purge-warden-no-stub.conf"
+# Appended to the drop-in when repoint_resolv_conf_off_stub relinks
+# /etc/resolv.conf. uninstall.sh --restore-resolved relinks the stub only
+# when it finds this line: the same absolute link can be the operator's.
+RESOLVED_RELINK_MARKER="# install.sh relinked /etc/resolv.conf to the uplink file"
 # systemd-resolved publishes two resolv.conf files. `stub-resolv.conf`
 # names only the 127.0.0.53 stub; `resolv.conf` names the real uplink
 # servers. Silencing the stub makes the first one a dead end — see
@@ -126,8 +132,12 @@ die() {
 # The EXIT trap once the log tee runs. Closing fd 1/2 sends the tee EOF, and
 # the wait lets it write the last lines before the installer is gone. Every
 # exit needs it, not only the end of main: a refusal's message is its last
-# lines.
+# lines. It also removes the agent step's capture, which a signal or an error
+# may leave.
 drain_log_tee() {
+	# A capture of `warden agent enable` stdout that a signal or an error left.
+	[[ -z ${AGENT_OUT_DIR:-} ]] || rm -rf -- "$AGENT_OUT_DIR" || :
+	AGENT_OUT_DIR=""
 	[[ -n $LOG_TEE_PID ]] || return 0
 	exec 1>&- 2>&-
 	wait "$LOG_TEE_PID" 2>/dev/null || true
@@ -184,10 +194,37 @@ UPSTREAM=""
 LISTS="$DEFAULT_LISTS"
 MODE=""
 BINARY_PATH=""
+# dns_listen's answer, kept by verify so the summary does not ask (and warn) twice.
+DNS_TARGET=""
 UPGRADE="false"
 DRY_RUN="false"
 PREFLIGHT_ONLY="false"
 YES="false"
+# Agent access (agent_access_step). Empty means not given: the defaults
+# apply where the step uses them.
+AGENT_ACCESS="false"
+AGENT_LISTEN=""
+AGENT_ALLOW_FROM=""
+AGENT_LEVEL=""
+AGENT_LOGS=""
+AGENT_EXPIRES=""
+AGENT_PORT_DEFAULT=8053
+# Where the unattended step has the binary write the agent's .env block.
+# The daemon user can create files here, and `warden config backup` skips
+# names that start with .warden-agent-, so no backup holds the token.
+AGENT_ENV_DIR="/var/lib/purge-warden"
+# The unattended step shows part of the binary's stdout: from the line
+# CLIENT_HEAD (src/cli/commands/agent/setup.rs) to the line DATA_LEAVES
+# (src/cli/commands/credential.rs), without the firewall block between
+# them: this step opens the port itself. check_install_agent_access.sh pins
+# both texts to the Rust source.
+AGENT_CLIENT_HEAD='Add Warden to Claude Code on the client machine (Node.js 22 or later):'
+AGENT_DATA_LEAVES="Data leaves this host: the agent's tool results go to its model provider, and the client machine may keep them."
+# Where that stdout waits for its one read: a root-only directory on /run,
+# used only when /run is a tmpfs (agent_run_dir_tmpfs), so a broken binary's
+# token never reaches a disk. Otherwise the stdout is dropped.
+AGENT_RUN_DIR="/run"
+AGENT_OUT_DIR=""
 # Decided in preflight, acted on after every refusal (see decide_port_53).
 DISABLE_STUB="false"
 # A fresh install over a config uninstall.sh kept (see check_existing_install).
@@ -273,7 +310,8 @@ OPTIONS:
 
   --build-from-source     Install build toolchain + rustup and run
                           'cargo build --release' on this machine.
-                          Requires ~2 GB disk and internet.
+                          Requires a source checkout (a release bundle
+                          refuses it), ~2 GB disk and internet.
 
   --binary <path>         Use a pre-built binary from this path.
                           If neither flag is given, ./target/release/warden
@@ -288,27 +326,94 @@ OPTIONS:
 
   --dry-run               Show all actions without making changes.
 
+  --agent-access          Fresh install: at the end, turn on agent access
+                          (an AI agent manages this Warden over MCP) with
+                          no prompt, through warden agent enable. Its .env
+                          block goes to a new mode-0600 file in
+                          /var/lib/purge-warden, whose path is printed.
+                          The agent's allow list defaults to the LAN range
+                          (--lan-cidr or the detected subnet) when every
+                          entry is private; else pass --agent-allow-from
+                          (exit 2 without it, before any change). An
+                          explicit --lan-cidr that is not all private is
+                          exit 2 even on a host that keeps its config.
+                          Firewalld gets a rule for that list only.
+                          Not available with --upgrade (exit 2). On a kept
+                          config it prints the command and exits 7.
+  --agent-listen <addr:port>
+                          With --agent-access: the agent's IPv4 address
+                          and port (1024-65535). Default: this host's LAN
+                          address, port $AGENT_PORT_DEFAULT.
+  --agent-allow-from <cidr[,cidr...]>
+                          With --agent-access: the addresses the agent may
+                          connect from, kept apart from the DNS clients of
+                          --lan-cidr. No /0 entry, no leading zero in an
+                          octet and no host bits (192.168.1.0/24, not
+                          192.168.1.5/24). Default: the LAN range, when
+                          every entry is private (RFC 1918 or link-local).
+  --agent-level <read-only|ask-for-approval>
+                          With --agent-access. Default: read-only.
+  --agent-logs <yes|no>   With --agent-access: may the agent read the
+                          query log. Default: no.
+  --agent-expires <YYYY-MM-DD|never>
+                          With --agent-access. Default: 90 days for
+                          --agent-level ask-for-approval or --agent-logs
+                          yes, else never.
+
   --yes, -y               Non-interactive: answer yes to every prompt. That
                           accepts the terms and, when systemd-resolved holds
                           port 53, disables its stub listener. Without a
                           terminal, a host where systemd-resolved holds
-                          port 53 needs --yes.
+                          port 53 needs --yes. It never turns on agent
+                          access: that needs --agent-access.
 
   --help, -h              Show this help and exit.
 
 EXIT STATUS:
   0   Success.
-  2   Invalid arguments.
+  1   Refused or failed; the message says which. Answering anything
+      that does not start with y at a prompt (the terms, or the
+      systemd-resolved stub) exits 1 and installs nothing.
+  2   Invalid arguments, such as an --agent-allow-from entry with /0,
+      a leading zero in an octet or host bits.
+      --agent-access without --agent-allow-from: the LAN range
+      (--lan-cidr or the detected subnet) is not all private, or has
+      a leading zero or host bits; nothing was changed.
       --upgrade: a prerequisite of the upgrade check is missing or
       wrong, such as the dig tool or a setting; nothing was changed,
       the message says which.
   3   Fresh install: installed, but the service was still loading its
       blocklists when the wait ended, so DNS was not verified. Nothing
-      failed: watch it with journalctl -u purge-warden -f.
+      failed: watch it with journalctl -u purge-warden -f. With
+      --agent-access, agent access was left off: the message gives
+      the command to run once DNS works.
       --upgrade: the upgrade check refused the new version before
       anything was changed; the message says why.
-  5   Installed, but DNS resolution or filtering failed verification.
-  Any other non-zero status: refused or failed; the message says which.
+  4   --upgrade: the upgrade finished, then a signal stopped the
+      installer before the post-upgrade steps. Run the same command
+      again to finish them.
+  5   Installed, but the service stopped while starting, or a DNS
+      check failed: a name that must resolve did not, or a name that
+      must be blocked was not. With --agent-access, agent access was
+      left off: the message gives the command to run once DNS works.
+  6   Fresh install: a config already on this host does not load with
+      the new binary. Nothing was installed. With --build-from-source,
+      the packages and build tools were installed and the build ran
+      first.
+  7   Fresh install: agent access was asked for (--agent-access, or a
+      yes at the prompt) and is not done. Everything else is installed
+      and DNS was verified. One of four cases: agent access is off,
+      and the firewall was not changed; the config was written, but
+      the reload failed; the config write is uncertain, and warden
+      credential list tells; agent access is set up, but the firewall
+      rule was not added. The message says which and what to run.
+      A LAN range that is not all private is exit 2, before any change.
+  75  --upgrade: RECOVERY REQUIRED. The upgrade could neither finish
+      nor roll back. Follow the message and "End states after exit 75"
+      in docs/UPGRADE_RECOVERY.md before you run the installer again.
+  130 A signal stopped the installer. Read the message above the
+      status, then run the same command again.
+  Any other non-zero status: a command failed; the message names it.
 
 EXAMPLES:
   # Simplest: auto-detect LAN + use pre-built binary at target/release/warden
@@ -411,6 +516,7 @@ detect_distro_family() {
 	echo unknown
 }
 
+# awk may exit early in the ip pipelines: their few lines fit in the pipe buffer.
 detect_lan_iface() {
 	ip -4 route show default 2>/dev/null | awk '{print $5; exit}'
 }
@@ -436,14 +542,15 @@ detect_lan_ip() {
 
 port_53_holder() {
 	# Returns the ss line for whatever is listening on :53, or empty.
-	ss -tulnp 2>/dev/null | awk '$5 ~ /:53$/ {print; exit}'
+	# Read all of ss and keep the first match: an early exit closes the pipe on ss.
+	ss -tulnp 2>/dev/null | awk '$5 ~ /:53$/ && !n++'
 }
 
 # The ss line for a :53 listener that is not a systemd-resolved stub
 # address, or empty. Turning the stub off frees only 127.0.0.53 and .54, in
 # the scoped and unscoped forms resolved_stub_active matches.
 port_53_other_holder() {
-	ss -tulnp 2>/dev/null | awk '$5 ~ /:53$/ && $5 !~ /^127\.0\.0\.5[34](%[^:]+)?:53$/ {print; exit}'
+	ss -tulnp 2>/dev/null | awk '$5 ~ /:53$/ && $5 !~ /^127\.0\.0\.5[34](%[^:]+)?:53$/ && !n++'
 }
 
 # The needle must tolerate the INTERFACE SCOPE. `ss` renders a loopback
@@ -518,6 +625,9 @@ repoint_resolv_conf_off_stub() {
 			"$C_Y" "$C_R" "$SYSTEM_RESOLV_CONF" "$RESOLVED_UPLINK_RESOLV" "$RESOLVED_STUB_RESOLV"
 		return 0
 	fi
+	# The record first: a stop between the two lines leaves the stub link,
+	# which uninstall.sh leaves alone, never an unrecorded uplink link.
+	printf '%s\n' "$RESOLVED_RELINK_MARKER" >>"$RESOLVED_DROPIN"
 	ln -sf "$RESOLVED_UPLINK_RESOLV" "$SYSTEM_RESOLV_CONF"
 	ok "repointed $SYSTEM_RESOLV_CONF at the uplink servers (was the silenced stub)"
 }
@@ -588,6 +698,532 @@ open_dns_in_firewall() {
 	run firewall-cmd --permanent --add-service=dns
 	run firewall-cmd --reload
 	ok_after_run "firewalld: opened 53/tcp + 53/udp in the default zone"
+}
+
+# ── Agent access ──────────────────────────────────────────────────────
+#
+# The binary does the work (`warden agent enable`); the installer asks,
+# calls it as the daemon user and opens the firewall. It never writes the
+# config, never restarts the daemon, and never lets the .env block into
+# the install log, which the tee in main() copies every byte of stdout and
+# stderr into.
+
+# An IPv4 octet, as the agent checks below read one: no leading zero.
+AGENT_OCTET='(0|[1-9][0-9]{0,2})'
+
+# An agent listen the installer offers: IPv4 address and port, not a
+# wildcard, not loopback (a same-host agent runs warden agent enable with
+# --loopback itself), not multicast or reserved (224.0.0.0 and up). The
+# port is 1024-65535 because the binary's bind check runs as purge-warden,
+# which cannot bind below 1024.
+agent_listen_ok() {
+	local o=$AGENT_OCTET
+	[[ $1 =~ ^$o\.$o\.$o\.$o:([1-9][0-9]{0,4})$ ]] || return 1
+	((BASH_REMATCH[1] < 224 && BASH_REMATCH[2] <= 255 && BASH_REMATCH[3] <= 255 && BASH_REMATCH[4] <= 255)) &&
+		((BASH_REMATCH[1] != 0 && BASH_REMATCH[1] != 127)) &&
+		((BASH_REMATCH[5] >= 1024 && BASH_REMATCH[5] <= 65535))
+}
+
+# The agent's allow list, as the binary's validator takes it: IPv4
+# a.b.c.d/prefix entries, comma-separated, octets without a leading zero, a
+# prefix from 1 to 32 (no /0, which would admit every address), and no
+# host bits below the prefix. The prefix may have a leading zero (/08):
+# the binary reads it as a number too, so the two agree.
+agent_cidr_list_ok() {
+	local o=$AGENT_OCTET list="$1," part ip mask
+	while [[ -n $list ]]; do
+		part=${list%%,*} list=${list#*,}
+		[[ $part =~ ^$o\.$o\.$o\.$o/([0-9]{1,2})$ ]] || return 1
+		((BASH_REMATCH[1] <= 255 && BASH_REMATCH[2] <= 255 && BASH_REMATCH[3] <= 255 && BASH_REMATCH[4] <= 255)) || return 1
+		((10#${BASH_REMATCH[5]} >= 1 && 10#${BASH_REMATCH[5]} <= 32)) || return 1
+		ip=$(((BASH_REMATCH[1] << 24) | (BASH_REMATCH[2] << 16) | (BASH_REMATCH[3] << 8) | BASH_REMATCH[4]))
+		mask=$(((0xFFFFFFFF << (32 - 10#${BASH_REMATCH[5]})) & 0xFFFFFFFF))
+		(((ip & ~mask) == 0)) || return 1
+	done
+}
+
+# Is the list a valid agent allow list with every entry inside RFC 1918 or
+# link-local space? A subnet read off the default route can be a
+# provider's public range, shared with other tenants: it is no trust
+# boundary to write unasked.
+private_cidr_list() {
+	local list="$1," part a b c d p
+	agent_cidr_list_ok "$1" || return 1
+	while [[ -n $list ]]; do
+		part=${list%%,*} list=${list#*,}
+		IFS=./ read -r a b c d p <<<"$part"
+		a=$((10#$a)) b=$((10#$b)) c=$((10#$c)) d=$((10#$d)) p=$((10#$p))
+		((a == 10 && p >= 8)) || ((a == 172 && b >= 16 && b <= 31 && p >= 12)) ||
+			((a == 192 && b == 168 && p >= 16)) || ((a == 169 && b == 254 && p >= 16)) || return 1
+	done
+}
+
+# The command that turns agent access on, for an operator to run later.
+# $1: IP:PORT (empty: this host's LAN address, default port); $2: the
+# allow list, or empty to leave it out: the binary then keeps a list the
+# config already has, so the advice never widens it.
+agent_command() {
+	local listen=${1:-} ip
+	if [[ -z $listen ]]; then
+		ip=$(detect_lan_ip || true)
+		listen="${ip:-ADDR}:$AGENT_PORT_DEFAULT"
+	fi
+	printf 'warden agent enable --listen %s' "$listen"
+	[[ -z ${2:-} ]] || printf ' --allow-from %s' "$2"
+	[[ ${AGENT_LEVEL:-read-only} == read-only ]] || printf ' --level %s' "$AGENT_LEVEL"
+	[[ ${AGENT_LOGS:-no} == no ]] || printf ' --logs yes'
+	[[ -z $AGENT_EXPIRES ]] || printf ' --expires %s' "$AGENT_EXPIRES"
+	printf '\n'
+}
+
+# Is the config one this run did not write: kept, upgraded, or the legacy
+# layout, whose directory is also where the .env block would go?
+agent_config_kept() {
+	[[ $UPGRADE == "true" || $ADOPT_CONFIG == "true" ]] ||
+		[[ $(resolve_installed_config || true) == "$LEGACY_CONFIG_PATH" ]]
+}
+
+# The agent's allow list, only on a config this run wrote: --agent-allow-from
+# as given, else the DNS clients' list (--lan-cidr or the detected subnet)
+# when every entry is private. That list may be wide, as a VPN's
+# 100.64.0.0/10, or a provider's public range: no admin allow list to write
+# unasked. Empty otherwise.
+agent_advice_cidr() {
+	! agent_config_kept || return 0
+	if [[ -n $AGENT_ALLOW_FROM ]]; then
+		printf '%s' "$AGENT_ALLOW_FROM"
+	elif private_cidr_list "$LAN_CIDR"; then
+		printf '%s' "$LAN_CIDR"
+	fi
+}
+
+# --agent-access takes the DNS clients' list as the agent's allow list only
+# when every entry is private: exit 2, before any host change, otherwise.
+# $1: where the list came from.
+agent_lan_refuse() {
+	[[ $AGENT_ACCESS == "true" && -z $AGENT_ALLOW_FROM ]] || return 0
+	! private_cidr_list "$LAN_CIDR" || return 0
+	err "--agent-access: the LAN range $LAN_CIDR ($1) is not a private allow list (each entry RFC 1918 or link-local, no /0, no leading zero in an octet, no host bits), so it is not written as the agent's allow list unasked; pass --agent-allow-from"
+	exit 2
+}
+
+# With --agent-access, an exit before the agent step (3 or 5) leaves agent
+# access off: the command for later.
+agent_left_off() {
+	[[ $AGENT_ACCESS == "true" ]] || return 0
+	printf '  Agent access was left off. Once DNS works, run: %s%s%s\n\n' "$C_B" "$(agent_command "$AGENT_LISTEN" "$(agent_advice_cidr)")" "$C_R"
+}
+
+# One line, read from no terminal. An installed config with agent access on
+# gets the off command: the on command would move a listener set elsewhere.
+# Only the [api] table counts, up to the first other header such as
+# [[api.credentials]]. The dump stays in this function; only the address
+# leaves it.
+agent_hint_line() {
+	local cfg out line on=no n=0 at="" re='^listen = "((\[[0-9A-Fa-f:.]+\]|[0-9.]+):[0-9]{1,5})"$'
+	if cfg=$(resolve_installed_config); then
+		out=$(timeout 15 "$BINARY_DEST" --config "$cfg" config show --section api 2>/dev/null) || out=""
+		while IFS= read -r line; do
+			if [[ $line == "["* && $line != "[api]" ]]; then
+				break
+			elif [[ $line == "mcp_enabled = true" ]]; then
+				on=yes
+			elif [[ $line == "listen = "* ]]; then
+				n=$((n + 1))
+				if [[ $line =~ $re ]]; then at=${BASH_REMATCH[1]}; fi
+			fi
+		done <<<"$out"
+	fi
+	if [[ $on == yes && $n == 1 && -n $at ]]; then
+		printf 'Agent access is on at %s; `warden agent disable` turns it off.\n' "$at"
+		return 0
+	fi
+	printf 'Agent access: `%s` turns it on, `warden agent disable` turns it off.\n' \
+		"$(agent_command "$AGENT_LISTEN" "$(agent_advice_cidr)")"
+}
+
+# The step was asked for and cannot be done: the reason, the command, exit 7.
+# A preview reports the same and goes on. $1: reason; $2: listen; $3: list.
+agent_refuse() {
+	warn "$1"
+	printf '  Agent access is off. To turn it on, run: %s%s%s\n' "$C_B" "$(agent_command "${2:-}" "${3:-}")" "$C_R"
+	[[ $DRY_RUN == "true" ]] || exit 7
+}
+
+# $1: where the .env block was to be. The binary creates it with O_EXCL,
+# so anything else there was put there by someone else.
+agent_env_swapped() {
+	warn "$1 is not a regular file; do not copy it. Rotate the agent credential: warden credential replace agent"
+}
+
+# $1: the .env block the binary wrote.
+agent_env_copy() {
+	printf "  Copy it to the agent's host, then delete it: %ssudo rm %s%s\n" "$C_D" "$1" "$C_R"
+}
+
+# Whether the capture directory's file system is memory-backed.
+agent_run_dir_tmpfs() {
+	[[ $(stat -f -c %T -- "$AGENT_RUN_DIR" 2>/dev/null) == tmpfs ]]
+}
+
+# The client lines of `warden agent enable` stdout, read on stdin, as the
+# step shows them: from AGENT_CLIENT_HEAD up to the first line of the
+# firewall block, then AGENT_DATA_LEAVES, each non-empty line indented two
+# spaces and stripped of control characters (the binary's text is data here). Nothing
+# unless both lines are there. Every firewall block starts with "Firewall: "
+# (firewall.rs) and ends right before DATA_LEAVES (render in setup.rs).
+# shortcut: awk -v reads backslash escapes; the check keeps both texts free of them.
+agent_client_lines() {
+	awk -v head="$AGENT_CLIENT_HEAD" -v leaves="$AGENT_DATA_LEAVES" '
+		$0 == head { on = 1 }
+		!on { next }
+		$0 == leaves { found = 1; exit }
+		/^Firewall: / { fw = 1 }
+		!fw { line = $0; gsub(/[[:cntrl:]]/, "", line); buf = buf (line == "" ? "" : "  " line) "\n" }
+		END { if (found) { sub(/\n+$/, "\n", buf); printf "%s\n  %s\n", buf, leaves } }'
+}
+
+# ask VAR PROMPT DEFAULT: one answer from /dev/tty into VAR; an empty
+# answer takes DEFAULT. Returns 1 at end of input. Callers check have_tty
+# first, as for confirm.
+ask() {
+	local ans
+	if [[ -n $3 ]]; then printf '%s [%s] ' "$2" "$3"; else printf '%s: ' "$2"; fi
+	read -r ans </dev/tty || return 1
+	printf -v "$1" '%s' "${ans:-$3}"
+}
+
+# The firewalld zone that holds an address: the zone of the interface that
+# has it, else the default zone. Empty when firewalld names neither.
+firewalld_zone_of() {
+	local iface zone=""
+	iface=$(ip -o -4 addr show to "$1" 2>/dev/null | awk 'NR == 1 {sub(/@.*/, "", $2); print $2}') || iface=""
+	[[ -z $iface ]] || zone=$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null) || zone=""
+	[[ $zone =~ ^[[:alnum:]_.+-]+$ ]] || zone=$(firewall-cmd --get-default-zone 2>/dev/null) || zone=""
+	[[ $zone =~ ^[[:alnum:]_.+-]+$ ]] || zone=""
+	printf '%s' "$zone"
+}
+
+# Open the agent port in firewalld for the allow list only. Each source's
+# rule goes to the zone that binds that source, since firewalld sends its
+# packets there, else to the zone of the listen address. $1: IP:PORT; $2:
+# the comma-separated list. The runtime and the permanent set are each
+# asked and added to on their own, with no reload, which would drop the
+# operator's runtime-only rules. Returns 1 when a rule was not added, once
+# it printed the commands.
+# On ufw or an nftables input chain it opens nothing and prints the
+# command: a rule in a table of our own cannot accept what another table
+# drops, and the operator's ruleset is theirs to edit.
+open_agent_port_in_firewall() {
+	local port=${1##*:} cidrs=$2 c rule perm ifzone zone zones="" nozone=false out chain
+	local -a list added=() missing=()
+	IFS=, read -ra list <<<"$cidrs"
+	if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+		ifzone=$(firewalld_zone_of "${1%:*}")
+		for c in "${list[@]}"; do
+			rule="rule family=\"ipv4\" source address=\"$c\" port port=\"$port\" protocol=\"tcp\" accept"
+			# shortcut: --get-zone-of-source finds an exact binding only, so a
+			# source inside a wider binding of another zone gets its rule in
+			# the interface zone, where it does not apply (fails closed);
+			# upgrade if operators report it.
+			zone=$(firewall-cmd --get-zone-of-source="$c" 2>/dev/null) || zone=""
+			[[ $zone =~ ^[[:alnum:]_.+-]+$ ]] || zone=$ifzone
+			[[ -n $zone ]] || nozone=true
+			[[ -z $zone || ", $zones, " == *", $zone, "* ]] || zones+=${zones:+, }$zone
+			for perm in "" --permanent; do
+				[[ -n $zone ]] && firewall-cmd ${perm:+"$perm"} --zone="$zone" --quiet --query-rich-rule="$rule" 2>/dev/null && continue
+				if [[ -n $zone ]] && run firewall-cmd ${perm:+"$perm"} --zone="$zone" --add-rich-rule="$rule"; then
+					added+=("firewall-cmd ${perm:+$perm }--zone=$zone --remove-rich-rule='$rule'")
+				else
+					missing+=("firewall-cmd ${perm:+$perm }--zone=${zone:-ZONE} --add-rich-rule='$rule'")
+				fi
+			done
+		done
+		if ((${#missing[@]})); then
+			[[ $nozone == "false" ]] || warn "firewalld names no zone for ${1%:*}; put the zone of its interface for ZONE"
+			warn "agent access is set up, but the firewalld rule was not added. To add it, run:"
+			for c in "${missing[@]}"; do printf '    %s%s%s\n' "$C_B" "$c" "$C_R"; done
+		elif ((${#added[@]})); then
+			ok_after_run "firewalld: opened TCP $port to $cidrs only (zone $zones)"
+		else
+			ok "firewalld already allows TCP $port from $cidrs (zone $zones)"
+		fi
+		if [[ $DRY_RUN != "true" ]]; then
+			for c in "${added[@]}"; do printf '  To close it: %s%s%s\n' "$C_D" "$c" "$C_R"; done
+		fi
+		return $((${#missing[@]} > 0))
+	fi
+	out=$(ufw status 2>/dev/null || true)
+	if [[ $out == "Status: active"* ]]; then
+		warn "ufw is active; the installer opened nothing for TCP $port. To allow the agent:"
+		for c in "${list[@]}"; do
+			printf '    %sufw allow proto tcp from %s to any port %s%s\n' "$C_B" "$c" "$port" "$C_R"
+		done
+		return 0
+	fi
+	# The first filter chain on the input hook of an ip or inet table; "-"
+	# when only another family hooks input.
+	out=$(nft list chains 2>/dev/null || true)
+	chain=$(awk '$1 == "table" {t = $2 " " $3} $1 == "chain" {c = $2}
+		/type filter hook input/ {if (t ~ /^(ip|inet) /) {print t " " c; found = 1; exit} other = 1}
+		END {if (!found && other) print "-"}' <<<"$out")
+	if [[ $chain == "-" ]]; then
+		warn "nftables hooks input; the installer opened nothing for TCP $port. Allow TCP $port from $cidrs in your input chain."
+		return 0
+	fi
+	if [[ -n $chain ]]; then
+		warn "nftables has an input chain ($chain); the installer opened nothing for TCP $port. If it drops the agent's traffic, allow it:"
+		for c in "${list[@]}"; do
+			printf '    %snft insert rule %s ip saddr %s tcp dport %s accept%s\n' "$C_B" "$chain" "$c" "$port" "$C_R"
+		done
+		return 0
+	fi
+	log "no firewalld, ufw or nftables input chain on this host: nothing to open"
+}
+
+# The prompt's questions, for agent_access_step: they set its listen and
+# cidr, and AGENT_LEVEL and AGENT_LOGS. cidr comes in as the default allow
+# list; empty means it offers none, and then no default address either. An
+# invalid answer asks again; end of input returns 1, which counts as No.
+agent_questions() {
+	local def="" addr port allow level
+	[[ -z $cidr ]] || def=$(detect_lan_ip || true)
+	while :; do
+		ask addr "Address" "$def" || return 1
+		agent_listen_ok "$addr:$AGENT_PORT_DEFAULT" && break
+		warn "not an IPv4 address the agent can use (not 0.0.0.0, 127.x, or 224.0.0.0 and up): $addr"
+	done
+	while :; do
+		ask port "Port" "$AGENT_PORT_DEFAULT" || return 1
+		agent_listen_ok "$addr:$port" && break
+		warn "the port must be from 1024 to 65535: $port"
+	done
+	listen="$addr:$port"
+	while :; do
+		ask allow "Allow from" "$cidr" || return 1
+		agent_cidr_list_ok "$allow" && break
+		warn "expected a.b.c.d/prefix, or several comma-separated: no /0 entry, no leading zero in an octet, no host bits below the prefix (192.168.1.0/24, not 192.168.1.5/24): $allow"
+	done
+	cidr=$allow
+	while :; do
+		ask level "Level, read-only or ask-for-approval" "read-only" || return 1
+		[[ $level == read-only || $level == ask-for-approval ]] && break
+		warn "expected read-only or ask-for-approval: $level"
+	done
+	AGENT_LEVEL=$level
+	if confirm "May the agent read the query log?"; then AGENT_LOGS=yes; else AGENT_LOGS=no; fi
+}
+
+# The last step of a fresh install, after the DNS check. It asks only with
+# a terminal, without --yes and without --agent-access; the default is No.
+agent_access_step() {
+	step "Agent access"
+	local cidr listen=$AGENT_LISTEN addr interactive=false cfg envf="" cmd out outf=/dev/null slice="" rc=0 reload_failed=false uncertain=false withheld=false mode
+	local -a args
+	# A kept config is the operator's: its [api] may hold an allow list or a
+	# REST listen that this step would override.
+	if agent_config_kept; then
+		[[ $AGENT_ACCESS == "true" ]] || {
+			agent_hint_line
+			return 0
+		}
+		agent_refuse "--agent-access: this install kept the config it found, and the installer turns agent access on only in a config it wrote. The config was not changed."
+		return 0
+	fi
+	cidr=$(agent_advice_cidr)
+	if [[ $AGENT_ACCESS != "true" ]]; then
+		if [[ $DRY_RUN == "true" ]]; then
+			printf '  %s[dry]%s with a terminal and without --yes, would ask: Allow an AI agent to manage this Warden? [y/N] (default No)\n' "$C_Y" "$C_R"
+			return 0
+		fi
+		if [[ $YES == "true" ]] || ! have_tty || ! confirm "Allow an AI agent to manage this Warden?" || ! agent_questions; then
+			log "agent access: off"
+			agent_hint_line
+			return 0
+		fi
+		interactive=true
+	else
+		# cidr is not empty here: agent_lan_refuse, in validate_agent_flags
+		# and in preflight, exits 2 on a LAN range that is not all private.
+		if [[ -z $listen ]]; then
+			addr=$(detect_lan_ip || true)
+			listen=${addr:+$addr:$AGENT_PORT_DEFAULT}
+		fi
+		if ! agent_listen_ok "$listen"; then
+			agent_refuse "--agent-access: no usable LAN address for the agent (${listen:-none found}); pass --agent-listen" "" "$cidr"
+			return 0
+		fi
+	fi
+
+	if ! cfg=$(resolve_installed_config); then
+		if [[ $DRY_RUN != "true" ]]; then
+			agent_refuse "no config found for agent access" "$listen" "$cidr"
+			return 0
+		fi
+		cfg="$CONFIG_PATH"
+	fi
+	local level=${AGENT_LEVEL:-read-only} logs=${AGENT_LOGS:-no}
+	args=(agent enable --listen "$listen" --allow-from "$cidr" --level "$level" --logs "$logs")
+	[[ -z $AGENT_EXPIRES ]] || args+=(--expires "$AGENT_EXPIRES")
+	if [[ $interactive == "false" ]]; then
+		# Defense in depth behind agent_config_kept, which already skips the
+		# legacy layout: a config root is archived by `warden config backup`,
+		# so the token file must never sit in one.
+		if [[ $(dirname "$cfg") -ef $AGENT_ENV_DIR ]]; then
+			agent_refuse "--agent-access: the config $cfg is in $AGENT_ENV_DIR, where the agent's .env block would be written" "$listen" "$cidr"
+			return 0
+		fi
+		envf="$AGENT_ENV_DIR/.warden-agent-env-$(date +%Y%m%d-%H%M%S)"
+		args+=(--env-file "$envf")
+	fi
+	cmd="$BINARY_DEST --config $(printf '%q' "$cfg")$(printf ' %q' "${args[@]}")"
+
+	if [[ $DRY_RUN == "true" ]]; then
+		printf '  %s[dry]%s su -s /bin/bash purge-warden -c "%s" < /dev/null (the .env block to that new mode-0600 file, never to this log)\n' \
+			"$C_Y" "$C_R" "$cmd"
+		open_agent_port_in_firewall "$listen" "$cidr" || true
+		return 0
+	fi
+
+	log "running warden agent enable as purge-warden"
+	# stdout carries the .env block and stderr never does. The redirects
+	# run left to right: stderr joins the capture, then stdout goes to the
+	# terminal or a root-only file on tmpfs, so the block never reaches the
+	# install log.
+	if [[ $interactive == "true" ]]; then
+		out=$(su -s /bin/bash purge-warden -c "$cmd" < /dev/null 2>&1 >/dev/tty) || rc=$?
+	else
+		if agent_run_dir_tmpfs && AGENT_OUT_DIR=$(mktemp -d "$AGENT_RUN_DIR/purge-warden-install.XXXXXXXX" 2>/dev/null); then
+			outf=$AGENT_OUT_DIR/stdout
+		else
+			AGENT_OUT_DIR=""
+		fi
+		out=$(su -s /bin/bash purge-warden -c "$cmd" < /dev/null 2>&1 >"$outf") || rc=$?
+		if [[ -n $AGENT_OUT_DIR ]]; then
+			slice=$(agent_client_lines < "$outf") || slice=""
+			rm -rf -- "$AGENT_OUT_DIR" || :
+			AGENT_OUT_DIR=""
+		fi
+	fi
+	# The contract's sign that the write committed and the reload failed:
+	# exit 1 with `warden reload` in the message (exit 2 wrote nothing).
+	# The sign that the commit may or may not have landed: exit 1 with
+	# "config state is uncertain". Both read before the guard below can
+	# replace the message.
+	if ((rc == 1)) && [[ $out == *"warden reload"* ]]; then reload_failed=true; fi
+	if ((rc == 1)) && [[ $out == *"config state is uncertain"* ]]; then uncertain=true; fi
+	# Should a token ever reach stderr, it still stays out of the log.
+	if [[ $out == *wmc1_* || $out =~ [0-9a-fA-F]{64} ]]; then
+		out='(output withheld: it held a credential)'
+		withheld=true
+	fi
+	[[ -z $out ]] || printf '  %s\n' "${out//$'\n'/$'\n'  }"
+	# The client lines get the same guard, on their own.
+	if [[ $slice == *wmc1_* || $slice =~ [0-9a-fA-F]{64} ]]; then
+		slice='  (the client lines are withheld: they held a credential)'
+	fi
+
+	# The binary's stdout reached the terminal (interactive) or a file read
+	# once (unattended): only the unattended lines say what it said there.
+	if ((rc == 0)); then
+		if [[ $interactive == "true" ]]; then
+			ok "agent access set up; the lines above say how an agent connects"
+		else
+			ok "agent access set up at $listen, allow_from $cidr, level $level, query log $logs"
+			printf '  To confirm agent access is live: warden status, and the daemon log.\n'
+		fi
+		if [[ -n $envf && -f $envf && ! -L $envf ]]; then
+			mode=$(stat -c '0%a, owner %U' -- "$envf" 2>/dev/null) || mode="unknown"
+			printf '  The .env block for the agent is in %s%s%s (mode %s).\n' "$C_B" "$envf" "$C_R" "$mode"
+			[[ $mode == "0600, owner purge-warden" ]] ||
+				warn "$envf should be mode 0600 and owned by purge-warden; check who can read it before you copy it"
+			agent_env_copy "$envf"
+		elif [[ -n $envf && (-e $envf || -L $envf) ]]; then
+			agent_env_swapped "$envf"
+		elif [[ -n $envf ]]; then
+			printf '  No new secret was issued (the binary wrote no .env block): the credential agent exists. To give it a new one: warden credential replace agent\n'
+		fi
+		[[ -z $slice ]] || printf '\n%s\n' "$slice"
+		# Last, so a firewall failure leaves the lines above in place.
+		open_agent_port_in_firewall "$listen" "$cidr" || exit 7
+		return 0
+	fi
+	# No restart: it would stop answering DNS until the blocklists load.
+	if [[ $uncertain == "true" ]]; then
+		if [[ -n $envf && -f $envf && ! -L $envf ]]; then
+			warn "the config write is uncertain: run warden credential list; if credential agent is listed, the .env block in $envf is its secret, else delete $envf"
+		else
+			warn "the config write is uncertain: run warden credential list; if credential agent is listed, warden credential replace agent gives it a new secret"
+			[[ -z $envf || ! (-e $envf || -L $envf) ]] || agent_env_swapped "$envf"
+		fi
+		printf '  The firewall was not changed.\n'
+		exit 7
+	fi
+	if [[ $reload_failed == "true" ]] || [[ -n $envf && -f $envf && ! -L $envf ]]; then
+		# A kept file with no reason to read (withheld, or another exit):
+		# the commit landed, or its state is uncertain.
+		if [[ $reload_failed == "true" && ! ($withheld == "true" && -f $envf && ! -L $envf) ]]; then
+			warn "agent access is written to the config, but the reload failed (warden exit $rc)"
+		else
+			warn "the config was written, or its state is uncertain (warden exit $rc): run warden credential list; if credential agent is listed, the .env block in $envf is its secret, else delete $envf"
+		fi
+		if [[ $interactive == "true" ]]; then
+			printf '  If a token is shown above, keep it: it is not shown again.\n'
+		elif [[ -f $envf && ! -L $envf ]]; then
+			# Only after the reload-failed line: the other one names the file.
+			if [[ $reload_failed == "true" && $withheld == "false" ]]; then
+				printf '  The .env block is in %s.\n' "$envf"
+				agent_env_copy "$envf"
+			fi
+		elif [[ -e $envf || -L $envf ]]; then
+			agent_env_swapped "$envf"
+		else
+			printf '  No new secret was issued (the binary wrote no .env block).\n'
+		fi
+		# A failed reload's own lines name the reason and `warden reload`.
+		[[ $out == *"warden reload"* ]] || printf '  Once the cause is fixed, run: %swarden reload%s\n' "$C_B" "$C_R"
+		printf '  The firewall was not changed.\n'
+		exit 7
+	fi
+	agent_refuse "agent access is not on (warden exit $rc); the message above says why. The firewall was not changed." "$listen" "$cidr"
+}
+
+# The agent flags, refused before any host change: get.sh's --preflight-only
+# runs this too. Exit 2, as for every bad argument.
+validate_agent_flags() {
+	if [[ $AGENT_ACCESS != "true" ]]; then
+		[[ -n $AGENT_LISTEN$AGENT_ALLOW_FROM$AGENT_LEVEL$AGENT_LOGS$AGENT_EXPIRES ]] || return 0
+		err "--agent-listen, --agent-allow-from, --agent-level, --agent-logs and --agent-expires need --agent-access"
+		exit 2
+	fi
+	if [[ $UPGRADE == "true" ]]; then
+		err "--agent-access is for a fresh install; --upgrade keeps the config as it is"
+		printf '  %s\n' "$(agent_hint_line)"
+		exit 2
+	fi
+	if [[ -n $AGENT_LISTEN ]] && ! agent_listen_ok "$AGENT_LISTEN"; then
+		err "--agent-listen $AGENT_LISTEN: expected IPV4:PORT with a port from 1024 to 65535, not 0.0.0.0, not 127.x, not 224.0.0.0 and up (an agent on this host: warden agent enable --loopback)"
+		exit 2
+	fi
+	# A public range is allowed: it is given, not derived, and the binary
+	# warns about it.
+	if [[ -n $AGENT_ALLOW_FROM ]] && ! agent_cidr_list_ok "$AGENT_ALLOW_FROM"; then
+		err "--agent-allow-from $AGENT_ALLOW_FROM: expected a.b.c.d/prefix, or several comma-separated: no /0 entry, no leading zero in an octet, no host bits below the prefix (192.168.1.0/24, not 192.168.1.5/24)"
+		exit 2
+	fi
+	[[ -z $LAN_CIDR ]] || agent_lan_refuse "from --lan-cidr"
+	if [[ ! ${AGENT_LEVEL:-read-only} =~ ^(read-only|ask-for-approval)$ ]]; then
+		err "--agent-level $AGENT_LEVEL: expected read-only or ask-for-approval"
+		exit 2
+	fi
+	if [[ ! ${AGENT_LOGS:-no} =~ ^(yes|no)$ ]]; then
+		err "--agent-logs $AGENT_LOGS: expected yes or no"
+		exit 2
+	fi
+	if [[ -n $AGENT_EXPIRES && ! $AGENT_EXPIRES =~ ^(never|[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01]))$ ]]; then
+		err "--agent-expires $AGENT_EXPIRES: expected YYYY-MM-DD or never"
+		exit 2
+	fi
 }
 
 # First line of a dig answer that is an ADDRESS rather than dig's prose.
@@ -661,11 +1297,13 @@ avail_mb() {
 }
 
 check_disk_space() {
-	# Minimums are conservative: a release binary is ~10 MB, the initial
-	# on-disk list cache settles around 200 MB for the three default lists,
-	# and cargo's target/ for a clean release build hits ~1.8 GB.
-	local need_install_mb=50 need_state_mb=300 need_build_mb=2000
-	local avail
+	# Minimums are conservative: a release binary is ~10 MB, and cargo's
+	# target/ for a clean release build hits ~1.8 GB. The three default lists
+	# measured 567,550,866 bytes of bodies. A full refresh holds old bodies,
+	# new bodies and the shard spill at once: about 3 x bodies, 1.6 GiB. A
+	# host with small custom lists needs much less, so the state dir only warns.
+	local need_install_mb=50 need_state_mb=2000 need_build_mb=2000
+	local avail state_warned=false
 
 	avail=$(avail_mb "$BINARY_DEST")
 	[[ -z $avail ]] && avail=0
@@ -676,7 +1314,8 @@ check_disk_space() {
 	avail=$(avail_mb /var/lib/purge-warden)
 	[[ -z $avail ]] && avail=0
 	if ((avail < need_state_mb)); then
-		warn "only ${avail}M free in /var/lib — recommend ${need_state_mb}M+ for list cache"
+		warn "only ${avail}M free for /var/lib/purge-warden; the default lists need about ${need_state_mb}M during a full refresh"
+		state_warned=true
 	fi
 
 	if [[ $MODE == "build" ]]; then
@@ -687,10 +1326,20 @@ check_disk_space() {
 		fi
 	fi
 
-	ok "disk space sufficient"
+	[[ $state_warned == "true" ]] || ok "disk space sufficient"
 }
 
 # ── Phase 1: Preflight ────────────────────────────────────────────────
+
+# A release bundle has no source tree to build: name the binary it ships.
+bundle_binary_hint() {
+	local args=" ${ORIG_ARGS:-} "
+	while [[ $args == *" --build-from-source "* ]]; do args=${args// --build-from-source / }; done
+	args=${args# }
+	args=${args% }
+	printf '\n  Pass the binary with --binary PATH. In this release bundle:\n'
+	printf '    %ssudo %s %s--binary %s/warden%s\n\n' "$C_B" "$0" "${args:+$args }" "$REPO_ROOT" "$C_R"
+}
 
 preflight() {
 	step "Phase 1: Preflight"
@@ -797,9 +1446,7 @@ preflight() {
 				printf '\n  Either pass --build-from-source to build here,\n'
 				printf '  or build first with: %scd %s && cargo build --release%s\n\n' "$C_D" "$REPO_ROOT" "$C_R"
 			else
-				# A release bundle has no source tree to build.
-				printf '\n  Pass the binary with --binary PATH. In this release bundle:\n'
-				printf '    %ssudo %s %s--binary %s/warden%s\n\n' "$C_B" "$0" "${ORIG_ARGS:+$ORIG_ARGS }" "$REPO_ROOT" "$C_R"
+				bundle_binary_hint
 			fi
 			exit 1
 		fi
@@ -807,6 +1454,17 @@ preflight() {
 		[[ -x $BINARY_PATH ]] || die "binary not found or not executable: $BINARY_PATH"
 		ok "binary: $BINARY_PATH"
 	elif [[ $MODE == "build" ]]; then
+		# Refuse here, before get.sh swaps the bundle and before any package.
+		if [[ ! -f $REPO_ROOT/Cargo.toml ]]; then
+			err "--build-from-source needs a source checkout, and this release bundle has none"
+			# Under get.sh, $0 and its bundle are a staging copy that is gone when get.sh exits.
+			if [[ -n ${PURGE_BUNDLE_DIR:-} ]]; then
+				printf '\n  The one-liner brings its own binary. Run it again without --build-from-source.\n\n'
+			else
+				bundle_binary_hint
+			fi
+			exit 1
+		fi
 		ok "will build from source"
 	fi
 	if [[ $UPGRADE == "true" && $DRY_RUN == "true" && $MODE == "build" ]]; then
@@ -838,6 +1496,7 @@ preflight() {
 			if [[ -n $detected ]]; then
 				LAN_CIDR="$detected"
 				ok "LAN CIDR auto-detected from default route: $LAN_CIDR"
+				agent_lan_refuse detected
 			else
 				err "could not auto-detect LAN CIDR"
 				printf '\n  Pass --lan-cidr <cidr>, e.g. --lan-cidr 10.0.0.0/24\n'
@@ -888,10 +1547,16 @@ decide_port_53() {
 				printf '\n  purge-warden needs port 53, and systemd-resolved holds it with its stub\n'
 				printf '  listener (127.0.0.53:53). Re-run with %s--yes%s to let the installer disable it:\n' "$C_B" "$C_R"
 				printf '    quick start:  %scurl -fsSL https://get.purge.cc | sudo sh -s -- --yes%s\n' "$C_B" "$C_R"
-				printf '    this script:  %ssudo %s %s--yes%s\n' "$C_B" "$0" "${ORIG_ARGS:+$ORIG_ARGS }" "$C_R"
+				# Under get.sh, $0 is a staging copy that is gone when get.sh exits.
+				[[ -n ${PURGE_BUNDLE_DIR:-} ]] ||
+					printf '    this script:  %ssudo %s %s--yes%s\n' "$C_B" "$0" "${ORIG_ARGS:+$ORIG_ARGS }" "$C_R"
 				printf '  To undo it later, uninstall purge-warden with\n'
-				printf '    %ssudo %s/scripts/uninstall.sh --restore-resolved%s\n\n' "$C_B" "$REPO_ROOT" "$C_R"
+				printf '    %ssudo %s/scripts/uninstall.sh --restore-resolved%s\n\n' "$C_B" "${PURGE_BUNDLE_DIR:-$REPO_ROOT}" "$C_R"
 				exit 1
+			elif [[ $PREFLIGHT_ONLY == "true" ]]; then
+				# get.sh captures the preflight output, so a question would be
+				# invisible. The real run asks.
+				return 0
 			elif confirm "Disable the stub listener so purge-warden can bind port 53?"; then
 				DISABLE_STUB=true
 			else
@@ -1192,6 +1857,7 @@ show_plan() {
 	printf '  Mode:        %s\n' "$([[ $UPGRADE == "true" ]] && echo upgrade || echo fresh-install)"
 	printf '  Binary src:  %s\n' "$([[ $MODE == "build" ]] && echo "build here via cargo --release" || echo "$BINARY_PATH")"
 	printf '  Binary dst:  %s\n' "$BINARY_DEST"
+	printf '  OUI table:   %s\n' "$OUI_DEST_DIR"
 	printf '  Unit file:   %s → %s\n' "$UNIT_SRC" "$UNIT_DEST"
 	# Resolve, do not assume. This line used to print $CONFIG_PATH
 	# unconditionally, on the argument that show_plan runs BEFORE
@@ -1356,6 +2022,35 @@ install_binary() {
 	fi
 }
 
+# The device vendor names come from this table. Without it the daemon runs
+# and shows no vendor names, so a missing source or a failed copy only warns.
+# install(1) unlinks before it writes: a running daemon keeps the table it
+# has mapped.
+install_oui_table() {
+	local f
+	for f in "$REPO_ROOT/assets/oui/oui.bin" "$REPO_ROOT/assets/oui/oui.strings"; do
+		[[ -f $f ]] || {
+			warn "$f not found: the OUI vendor table is not installed, so devices show no vendor names"
+			return 0
+		}
+	done
+	run install -d -o root -g root -m 0755 "$LIBEXEC_DIR/assets" "$OUI_DEST_DIR" &&
+		run install -o root -g root -m 0644 "$REPO_ROOT/assets/oui/oui.bin" "$OUI_DEST_DIR/oui.bin" &&
+		run install -o root -g root -m 0644 "$REPO_ROOT/assets/oui/oui.strings" "$OUI_DEST_DIR/oui.strings" || {
+		# One file alone pairs a new table with old names: drop both.
+		rm -f -- "$OUI_DEST_DIR/oui.bin" "$OUI_DEST_DIR/oui.strings" || :
+		warn "copy to $OUI_DEST_DIR failed: the OUI vendor table is not installed, so devices show no vendor names"
+		return 0
+	}
+	# One path per call: a call in an || list hides all but its last failure.
+	local relabeled=true
+	for f in "$LIBEXEC_DIR/assets" "$OUI_DEST_DIR" "$OUI_DEST_DIR/oui.bin" "$OUI_DEST_DIR/oui.strings"; do
+		restore_selinux_context "$f" || relabeled=false
+	done
+	[[ $relabeled == true ]] || warn "restorecon failed under $OUI_DEST_DIR: SELinux may keep the daemon from reading the OUI vendor table"
+	ok_after_run "OUI vendor table installed to $OUI_DEST_DIR"
+}
+
 # ── Phase 3.5: Validate a pre-existing fresh-install config ───────────
 
 # S6 migration is only for a complete running warden install.  Fresh setup
@@ -1410,7 +2105,7 @@ lint_existing_config() {
 				fi
 			fi
 			printf '  To start from scratch instead, run\n'
-			printf '    %s%s/scripts/uninstall.sh --purge%s\n' "$C_B" "$REPO_ROOT" "$C_R"
+			printf '    %s%s/scripts/uninstall.sh --purge%s\n' "$C_B" "${PURGE_BUNDLE_DIR:-$REPO_ROOT}" "$C_R"
 			printf '  and install again. It deletes /etc/purge-warden and /var/lib/purge-warden:\n'
 			printf '  the config with its device inventory, the admin token, the list cache,\n'
 			printf '  the statistics and any backups kept in those trees. It also removes the\n'
@@ -1486,7 +2181,7 @@ run_warden_init() {
 	done
 	# Fresh install: init runs fully specified — the installer already
 	# collected every answer (flags or defaults), so init never prompts
-	# regardless of TTY (rev-2606 install-01/install-02). allow_from =
+	# regardless of TTY (an internal review install-01/install-02). allow_from =
 	# detected/passed LAN CIDR + loopback.
 	# neutrality-09: --upstream is passed ONLY when the operator gave
 	# one. With it omitted, `init --yes` adopts the resolver this
@@ -1787,9 +2482,10 @@ config_may_be_hidden() {
 # token, where every `warden` command on this host finds it automatically.
 #
 # No restart. If the daemon is already up (upgrade path) the new hash needs
-# a config reload, and `ExecReload=/bin/kill -HUP $MAINPID` reaches
-# `api_token_hash.store(...)` in signal_loop. A restart would stop answering
-# DNS until the blocklists finish loading — minutes on a large corpus.
+# a config reload, and `ExecReload=` (`warden reload` as the daemon user,
+# which needs no token) reaches `api_token_hash.store(...)` in handle_reload.
+# A restart would stop answering DNS until the blocklists finish loading —
+# minutes on a large corpus.
 ensure_admin_token() {
 	step "Phase 5.7: Admin token"
 
@@ -1840,16 +2536,24 @@ ensure_admin_token() {
 	fi
 
 	# Only reached when a token was just created. A daemon that is already
-	# running holds no hash in memory yet; SIGHUP loads it without downtime.
+	# running holds no hash in memory yet; a reload loads it without downtime.
+	# The reload reports the daemon's answer, which can be a refusal the
+	# install has no part in, so it warns and the install goes on. Its 0 can
+	# also mean still running, so the text does not call the token active.
 	if systemctl is-active --quiet purge-warden.service 2>/dev/null; then
-		run systemctl reload purge-warden.service
-		ok "daemon reloaded (SIGHUP) — token active, DNS never stopped answering"
+		if run systemctl reload purge-warden.service; then
+			ok "daemon took the reload — the token applies when it ends, DNS never stopped answering"
+		else
+			warn "the daemon did not reload, so the new token is not active yet"
+			printf '  Check %sjournalctl -u purge-warden%s, then run %ssystemctl reload purge-warden%s\n' \
+				"$C_D" "$C_R" "$C_D" "$C_R"
+		fi
 	fi
 }
 
 # ── Phase 6: Prepare backup directory ─────────────────────────────────
 
-# rev-2606 install-03/install-05: the config-patching half of the old
+# an internal review install-03/install-05: the config-patching half of the old
 # Phase 6 is gone. warden init now writes a complete config (allow_from
 # included) on fresh installs, and pre-existing configs are lint-gated
 # in Phase 3.5 instead of sed-patched — no more silent no-op anchors,
@@ -1916,7 +2620,7 @@ prepare_backup_dir() {
 install_unit() {
 	step "Phase 7: Install systemd unit and start service"
 
-	# Sprint 27 lesson: a unit-file edit (ProcSubset=pid hiding
+	# an earlier release lesson: a unit-file edit (ProcSubset=pid hiding
 	# /proc/net/) silently broke ARP for a whole session because a
 	# manual deploy replaced the binary but not the unit. Surface
 	# every unit mutation explicitly in upgrade mode so the operator
@@ -1957,7 +2661,7 @@ install_unit() {
 	fi
 	ok_after_run "purge-warden.service enabled and started"
 
-	# ── Auto-backup oneshot + timer (Sprint 4, v0.20.0) ─────────────
+	# ── Auto-backup oneshot + timer (an earlier release, v0.20.0) ─────────────
 	# The .timer fires every hour; the .service runs `warden config
 	# backup --auto`, which honours `[backup] auto_interval` and exits
 	# 0 cleanly when not due / disabled / unset. Editing the TOML
@@ -2117,7 +2821,7 @@ install_operator_wrapper() {
 #
 # `exec` IS correct here, and that inverts the old note. As a sourced FUNCTION
 # `exec` would have replaced the operator's login shell with the warden process
-# and killed the session when the command exited (rev-2606 wrapper-01). This is
+# and killed the session when the command exited (an internal review wrapper-01). This is
 # a separate PROCESS, so `exec` replaces only the wrapper: one less process in
 # the chain, signals and exit status pass straight through, and nothing is left
 # waiting to mangle them.
@@ -2239,12 +2943,47 @@ WRAPEOF
 
 # ── Phase 8: Verify ───────────────────────────────────────────────────
 
+# The address and port of [server].listen as the installed binary reads it,
+# printed as `ADDR PORT SCOPE`. A wildcard (0.0.0.0 or [::]) is asked at
+# 127.0.0.1, since ::1 is not in the default allow_from, and its SCOPE is
+# `wild`; any other address is `exact`. A value it cannot read warns and gives
+# 127.0.0.1 port 53 as the default wildcard, so nothing from the value reaches
+# dig unchecked. A preview with no config reads the --listen it would seed.
+# Twin of listen_target in upgrade_config_gate.sh; change both together.
+dns_listen() {
+	local out lines addr port scope=exact re='^listen = "(\[[0-9A-Fa-f:.]+\]|[0-9.]+):([0-9]{1,5})"$'
+	if [[ $DRY_RUN == "true" ]] && ! resolve_installed_config >/dev/null; then
+		out="listen = \"$LISTEN\""
+	else
+		out=$(timeout 15 "$BINARY_DEST" --config "$(resolve_installed_config)" config show --section server 2>/dev/null) || out=""
+	fi
+	lines=$(grep '^listen = ' <<<"$out") || lines=""
+	if [[ $lines != *$'\n'* && $lines =~ $re ]]; then
+		addr=${BASH_REMATCH[1]#\[} port=${BASH_REMATCH[2]}
+		addr=${addr%\]}
+		if [[ $addr == 0.0.0.0 || $addr == :: ]]; then
+			addr=127.0.0.1 scope=wild
+		fi
+		printf '%s %s %s' "$addr" "$port" "$scope"
+	else
+		warn "cannot read [server].listen from the installed config; the DNS checks ask 127.0.0.1 port 53"
+		printf '127.0.0.1 53 wild'
+	fi
+}
+
 verify() {
 	step "Phase 8: Verify DNS resolution and filtering"
 
+	local addr port at
+	DNS_TARGET=$(dns_listen)
+	read -r addr port _ <<<"$DNS_TARGET"
+	# The form the hints print: dig's default port needs no -p.
+	at="@$addr"
+	[[ $port == 53 ]] || at="$at -p $port"
+
 	if [[ $DRY_RUN == "true" ]]; then
-		printf '  %s[dry]%s dig @127.0.0.1 google.com (expect A record)\n' "$C_Y" "$C_R"
-		printf '  %s[dry]%s dig @127.0.0.1 doubleclick.net (expect 0.0.0.0)\n' "$C_Y" "$C_R"
+		printf '  %s[dry]%s dig %s google.com (expect A record)\n' "$C_Y" "$C_R" "$at"
+		printf '  %s[dry]%s dig %s doubleclick.net (expect 0.0.0.0)\n' "$C_Y" "$C_R" "$at"
 		return
 	fi
 
@@ -2268,11 +3007,11 @@ verify() {
 	# Real seconds, not loop passes: a pass is a dig of up to 1s plus the
 	# sleep, so counting passes waited up to twice the ceiling.
 	local ceiling=${PURGE_LISTENER_TIMEOUT:-600}
-	log "waiting for DNS listener to accept queries (up to ${ceiling}s; a first run"
-	log "downloads and builds the blocklists before it binds)"
+	log "waiting for the DNS listener on $addr port $port to accept queries (up to ${ceiling}s;"
+	log "a first run downloads and builds the blocklists before it binds)"
 	local start=$SECONDS elapsed=0 listening=false died=false
 	while ((elapsed < ceiling)); do
-		if dig @127.0.0.1 +time=1 +tries=1 +norec localhost >/dev/null 2>&1; then
+		if dig "@$addr" -p "$port" +time=1 +tries=1 +norec localhost >/dev/null 2>&1; then
 			listening=true
 			break
 		fi
@@ -2293,24 +3032,27 @@ verify() {
 	if [[ $listening == "true" ]]; then
 		ok "DNS listener ready (after ${elapsed}s)"
 	elif [[ $died == "true" ]]; then
-		err "purge-warden stopped while starting up — it is not listening"
+		err "purge-warden stopped while starting up — it is not listening on $addr port $port"
 		printf '\n  Find out why: %sjournalctl -u purge-warden -n 50%s\n\n' "$C_D" "$C_R"
+		agent_left_off
 		exit 5
 	else
 		# Still running, so still loading. A status of its own (3, see
 		# --help): nothing failed, and the operator can watch it finish.
-		warn "DNS listener not ready after ${elapsed}s, and purge-warden is still running"
+		warn "DNS listener on $addr port $port not ready after ${elapsed}s, and purge-warden is still running"
 		printf '\n  The first start downloads and builds the blocklists before it answers\n'
 		printf '  DNS; on a slow link that takes longer than this wait. This is not an\n'
 		printf '  upstream failure.\n'
 		printf '    Watch it finish:          %sjournalctl -u purge-warden -f%s\n' "$C_D" "$C_R"
-		printf '    Ready when this answers:  %sdig @127.0.0.1 example.com%s\n' "$C_D" "$C_R"
-		printf '    Then check filtering:     %sdig @127.0.0.1 doubleclick.net%s (expect 0.0.0.0)\n' "$C_D" "$C_R"
+		printf '    Ready when this answers:  %sdig %s example.com%s\n' "$C_D" "$at" "$C_R"
+		printf '    Then check filtering:     %sdig %s doubleclick.net%s (expect 0.0.0.0)\n' "$C_D" "$at" "$C_R"
 		printf '    Wait longer next time:    %sPURGE_LISTENER_TIMEOUT=<seconds>%s (this run waited %ss)\n' "$C_D" "$C_R" "$elapsed"
 		if [[ -n ${LOG_FILE:-} ]]; then
 			printf '    Full install log:         %s\n' "$LOG_FILE"
 		fi
-		printf '\n  Everything is installed; the DNS checks and the final summary were\n'
+		printf '\n'
+		agent_left_off
+		printf '  Everything is installed; the DNS checks and the final summary were\n'
 		printf '  skipped. Exit status 3.\n\n'
 		exit 3
 	fi
@@ -2324,19 +3066,20 @@ verify() {
 	# CONDITION or an `|| true`, never a bare assignment, as the getent probe
 	# in classify_existing_install also records.
 	local allow_raw="" allow_ip=""
-	allow_raw=$(dig @127.0.0.1 google.com +short +time=3 2>&1) || true
+	allow_raw=$(dig "@$addr" -p "$port" google.com +short +time=3 2>&1) || true
 	allow_ip=$(first_ipv4 "$allow_raw") || true
 	if [[ -z $allow_ip || $allow_ip == "0.0.0.0" ]]; then
-		err "google.com did NOT resolve to a real IP (got: '${allow_raw:-<empty>}')"
+		err "google.com did NOT resolve to a real IP on $addr port $port (got: '${allow_raw:-<empty>}')"
 		printf '\n  Upstream resolution is broken. Check:\n'
 		printf '    - Upstream reachability: %sdig @<the address in upstream.servers> example.com%s\n' "$C_D" "$C_R"
 		printf '    - See it with:           %swarden config show%s\n' "$C_D" "$C_R"
 		printf '    - Recent errors:         %sjournalctl -u purge-warden -n 30%s\n\n' "$C_D" "$C_R"
+		agent_left_off
 		exit 5
 	fi
 	ok "google.com → $allow_ip (resolved via upstream)"
 
-	# rev-2606: the blocked-domain check must POLL, not one-shot. On a
+	# an internal review: the blocked-domain check must POLL, not one-shot. On a
 	# fresh install the first blocklist download (~hundreds of MB for the
 	# default trio) takes minutes; an immediate dig forwards the real IP
 	# and a one-shot check false-fails a perfectly correct install. The
@@ -2346,7 +3089,7 @@ verify() {
 	log "waiting for first blocklist download + ingest (up to ${BLOCK_VERIFY_TIMEOUT_SECS}s)"
 	local block_raw="" block_ip="" block_start=$SECONDS block_waited=0 blocked=false
 	while ((block_waited < BLOCK_VERIFY_TIMEOUT_SECS)); do
-		block_raw=$(dig @127.0.0.1 doubleclick.net +short +time=3 2>&1) || true
+		block_raw=$(dig "@$addr" -p "$port" doubleclick.net +short +time=3 2>&1) || true
 		block_ip=$(first_ipv4 "$block_raw") || true
 		if [[ $block_ip == "0.0.0.0" ]]; then
 			blocked=true
@@ -2361,11 +3104,11 @@ verify() {
 	done
 	if [[ $IS_TTY == "true" ]]; then printf '\r\033[K'; fi
 	if [[ $blocked != "true" ]]; then
-		err "doubleclick.net was NOT blocked after ${BLOCK_VERIFY_TIMEOUT_SECS}s (got: '${block_raw:-<no answer>}')"
+		err "doubleclick.net was NOT blocked on $addr port $port after ${BLOCK_VERIFY_TIMEOUT_SECS}s (got: '${block_raw:-<no answer>}')"
 		printf '\n  The daemon is up but filtering nothing — this install is NOT protecting you.\n'
 		printf '  Diagnose:\n'
 		printf '    - List download progress: %sjournalctl -u purge-warden -n 50 | grep -i list%s\n' "$C_D" "$C_R"
-		printf '    - Re-check later:         %sdig @127.0.0.1 doubleclick.net%s\n' "$C_D" "$C_R"
+		printf '    - Re-check later:         %sdig %s doubleclick.net%s\n' "$C_D" "$at" "$C_R"
 		# Name the config the daemon actually loaded, not $CONFIG_PATH: on an
 		# /etc-master host the latter does not exist and the operator greps a
 		# missing file while diagnosing a live failure. Falls back to
@@ -2374,6 +3117,7 @@ verify() {
 		local cfg_hint
 		cfg_hint=$(resolve_installed_config) || cfg_hint="$CONFIG_PATH"
 		printf '    - Subscriptions:          %sgrep -A3 blocklists %s%s\n\n' "$C_D" "$cfg_hint" "$C_R"
+		agent_left_off
 		exit 5
 	fi
 	ok "doubleclick.net → 0.0.0.0 (blocked, after ${block_waited}s)"
@@ -2551,7 +3295,8 @@ verify_operator_path() {
 	# Safe here because Phase 8 already hard-failed unless the daemon was
 	# answering, so "not running" at this point cannot mean a legitimately
 	# stopped daemon.
-	if [[ $rc -eq 0 && $out == *"is running"* ]]; then
+	# Exit 7 is a degraded daemon: it answered, so the operator path works.
+	if [[ ($rc -eq 0 || $rc -eq 7) && $out == *"is running"* ]]; then
 		ok "operator path works: '$target' can run \`warden status\`"
 	else
 		warn "'$target' cannot drive warden from a login shell"
@@ -2602,11 +3347,19 @@ verify_operator_path() {
 
 print_next_steps() {
 	step "Install complete"
-	local ip
-	ip=$(detect_lan_ip || echo "<this-host>")
+	local ip port scope at hostport
+	# An upgrade runs no verify, so it has not asked yet.
+	[[ -n $DNS_TARGET ]] || DNS_TARGET=$(dns_listen)
+	read -r ip port scope <<<"$DNS_TARGET"
+	# A wildcard is asked at 127.0.0.1, which a LAN host cannot use: show the
+	# LAN address. Any other address is the only one the daemon answers on.
+	[[ $scope != wild ]] || ip=$(detect_lan_ip || echo "<this-host>")
+	at=$ip hostport="$ip:$port"
+	[[ $port == 53 ]] || at="$ip -p $port"
+	[[ $ip != *:* ]] || hostport="[$ip]:$port"
 
 	printf '\n'
-	printf '%s✓%s purge-warden is running on %s%s:53%s\n\n' "$C_G" "$C_R" "$C_B" "$ip" "$C_R"
+	printf '%s✓%s purge-warden is running on %s%s%s\n\n' "$C_G" "$C_R" "$C_B" "$hostport" "$C_R"
 	printf '%sNext steps:%s\n' "$C_B" "$C_R"
 	printf '  1. Point your router'"'"'s DHCP at %s%s%s as primary DNS\n' "$C_B" "$ip" "$C_R"
 	printf '     (or configure individual LAN devices directly)\n'
@@ -2630,8 +3383,8 @@ print_next_steps() {
 	printf '  Upgrading from a %s/etc/profile.d%s wrapper? Shells already open still hold\n' "$C_D" "$C_R"
 	printf '  the old function: run %sunset -f warden%s in them, or just log in again.\n' "$C_D" "$C_R"
 	printf '\n%sTest from another LAN host:%s\n' "$C_B" "$C_R"
-	printf '  %sdig @%s doubleclick.net    # expect 0.0.0.0 (blocked)%s\n' "$C_D" "$ip" "$C_R"
-	printf '  %sdig @%s google.com         # expect a real IP%s\n' "$C_D" "$ip" "$C_R"
+	printf '  %sdig @%s doubleclick.net    # expect 0.0.0.0 (blocked)%s\n' "$C_D" "$at" "$C_R"
+	printf '  %sdig @%s google.com         # expect a real IP%s\n' "$C_D" "$at" "$C_R"
 	printf '\n%sTo uninstall:%s\n' "$C_B" "$C_R"
 	printf '  %ssudo %s/scripts/uninstall.sh%s\n' "$C_D" "$REPO_ROOT" "$C_R"
 
@@ -2683,6 +3436,18 @@ refuse_unsafe_fresh_legacy_conversion() {
 prepare_fresh_install() {
 	refuse_unsafe_fresh_legacy_conversion
 	migrate_existing_install
+}
+
+# get.sh runs this before it swaps the bundle: the host refusals of the real
+# run, in its order, with no sudo, no log tee and no prompt. A source build
+# has no binary to lint a kept config with until it is built.
+preflight_only() {
+	[[ $UPGRADE == "true" ]] || refuse_unsafe_fresh_legacy_conversion
+	preflight
+	if [[ $UPGRADE != "true" && $MODE != "build" ]]; then
+		lint_existing_config
+	fi
+	exit 0
 }
 
 # ── Main ──────────────────────────────────────────────────────────────
@@ -2752,6 +3517,62 @@ main() {
 				DRY_RUN="true"
 				shift
 				;;
+			--agent-access)
+				AGENT_ACCESS="true"
+				shift
+				;;
+			# An empty =value is refused like a missing one: it would read as
+			# the default.
+			--agent-listen)
+				require_value "$1" "$@"
+				AGENT_LISTEN="$2"
+				shift 2
+				;;
+			--agent-listen=*)
+				AGENT_LISTEN="${1#*=}"
+				[[ -n $AGENT_LISTEN ]] || require_value --agent-listen
+				shift
+				;;
+			--agent-allow-from)
+				require_value "$1" "$@"
+				AGENT_ALLOW_FROM="$2"
+				shift 2
+				;;
+			--agent-allow-from=*)
+				AGENT_ALLOW_FROM="${1#*=}"
+				[[ -n $AGENT_ALLOW_FROM ]] || require_value --agent-allow-from
+				shift
+				;;
+			--agent-level)
+				require_value "$1" "$@"
+				AGENT_LEVEL="$2"
+				shift 2
+				;;
+			--agent-level=*)
+				AGENT_LEVEL="${1#*=}"
+				[[ -n $AGENT_LEVEL ]] || require_value --agent-level
+				shift
+				;;
+			--agent-logs)
+				require_value "$1" "$@"
+				AGENT_LOGS="$2"
+				shift 2
+				;;
+			--agent-logs=*)
+				AGENT_LOGS="${1#*=}"
+				[[ -n $AGENT_LOGS ]] || require_value --agent-logs
+				shift
+				;;
+			--agent-expires)
+				require_value "$1" "$@"
+				AGENT_EXPIRES="$2"
+				shift 2
+				;;
+			--agent-expires=*)
+				AGENT_EXPIRES="${1#*=}"
+				[[ -n $AGENT_EXPIRES ]] || require_value --agent-expires
+				shift
+				;;
 			# Not in --help: get.sh runs it before it replaces the active bundle.
 			--preflight-only)
 				PREFLIGHT_ONLY="true"
@@ -2773,11 +3594,11 @@ main() {
 				;;
 		esac
 	done
+	validate_agent_flags
 
 	# The refusal checks alone, before sudo and the log tee: no host change.
 	if [[ $PREFLIGHT_ONLY == "true" ]]; then
-		check_existing_install
-		exit 0
+		preflight_only
 	fi
 
 	# Auto-escalate to root via sudo (smoother than "re-run with sudo").
@@ -2847,15 +3668,15 @@ main() {
 	# stats the device node, which is mode 0666 even where the process has no
 	# controlling terminal, so it answers true, this branch is skipped, and
 	# `confirm` then fails its read with ENXIO. confirm() cannot distinguish a
-	# failed read from a declined prompt — both are `return 1` — so the install
-	# logs "aborted by user" and exits 0. A piped install on a headless host
-	# would report success and install nothing. Measured, not theorised.
+	# failed read from a declined prompt — both are `return 1` — so a piped
+	# install on a headless host would stop as declined and install nothing,
+	# instead of going on with the defaults. Measured, not theorised.
 	if [[ $YES != "true" && $DRY_RUN != "true" ]]; then
 		if ! have_tty; then
 			warn "no TTY detected — proceeding with defaults (use --yes to silence)"
 		elif ! confirm "Accept these terms and proceed with the install?"; then
-			log "aborted by user"
-			exit 0
+			err "terms not accepted — nothing was installed"
+			exit 1
 		fi
 	fi
 
@@ -2864,9 +3685,13 @@ main() {
 			step "S6 upgrade preview"
 			log "previewing transaction order only; no schema, health, or finalization claim is made"
 			run_upgrade_transaction
-			log "[dry] after a successful transaction, would repair daemon home/token/backup directory, refresh backup unit files, and refresh the operator wrapper"
+			log "[dry] after a successful transaction, would repair daemon home/token/backup directory, install the OUI vendor table, refresh backup unit files, and refresh the operator wrapper"
+			install_oui_table
 		else
-			install_runtime_deps
+			# The gate needs only dig, and a ready binary needs no package.
+			if [[ $MODE == "build" ]] || ! command -v dig >/dev/null 2>&1; then
+				install_runtime_deps
+			fi
 			if [[ $MODE == "build" ]]; then
 				install_build_deps
 				build_binary
@@ -2877,23 +3702,31 @@ main() {
 			migrate_admin_token_to_fhs
 			ensure_admin_token "$UPGRADE_CONFIG"
 			prepare_backup_dir "$UPGRADE_CONFIG"
+			install_oui_table
 			refresh_backup_units_after_upgrade
 			install_operator_wrapper
 			verify_operator_path
 			print_next_steps
+			agent_hint_line
 		fi
 	else
 		prepare_fresh_install
+		# Refuse a kept config before any package; a source build has no
+		# candidate to lint until it is built.
+		if [[ $MODE != "build" ]]; then
+			lint_existing_config
+		fi
 		install_runtime_deps
 		if [[ $MODE == "build" ]]; then
 			install_build_deps
 			build_binary
+			lint_existing_config
 		fi
-		lint_existing_config
 		if [[ $DISABLE_STUB == "true" ]]; then
 			disable_resolved_stub
 		fi
 		install_binary
+		install_oui_table
 		run_warden_init
 		ensure_daemon_home
 		migrate_admin_token_to_fhs
@@ -2904,10 +3737,12 @@ main() {
 		verify
 		verify_operator_path
 		if [[ $DRY_RUN == "true" ]]; then
+			agent_access_step
 			step "Dry run complete"
 			printf '\n  Nothing on this host was changed. Run the same command without\n  --dry-run to install.\n\n'
 		else
 			print_next_steps
+			agent_access_step
 		fi
 	fi
 }

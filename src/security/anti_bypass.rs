@@ -10,7 +10,7 @@
 //! default, add-only, checked ahead of the filter engine, and absent from
 //! the config `warden init` writes, so a fresh install blocked 41 names
 //! the operator could neither see nor override. That is warden holding an
-//! opinion about named companies, which CLAUDE.md §Neutrality forbids in
+//! opinion about named companies, which the neutrality rule forbids in
 //! both directions. The domains now come from exactly two operator-owned
 //! places: `anti_bypass.extra_domains` in their config, and a published
 //! list they choose to import (which, going through the filter engine,
@@ -147,7 +147,7 @@ mod tests {
     /// (`AntiBypassConfig` has no removal field), ran ahead of the filter
     /// engine so operator allow rules never got a say, and `warden init`
     /// never wrote the `[anti_bypass]` section — so a fresh install
-    /// blocked 41 names the operator could not see. See CLAUDE.md
+    /// blocked 41 names the operator could not see. See the project rules
     /// §Neutrality. The replacement is a published list the operator
     /// imports and can drop.
     #[test]

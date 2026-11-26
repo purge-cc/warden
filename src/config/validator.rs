@@ -515,7 +515,7 @@ pub const REWRITE_SHADOWED_BY_GLOBAL_RECORD: &str =
 /// underscore-name namespace. WARN and not a refusal: split-horizon ACME
 /// validation and SRV-published service migrations are legitimate operator
 /// uses of exactly this shape, and warden executes the operator's policy
-/// rather than vetoing it (CLAUDE.md §Neutrality). What was missing was
+/// rather than vetoing it (the neutrality rule). What was missing was
 /// visibility, not permission.
 ///
 /// Carries no service name — the trigger is a leading `_` byte. See

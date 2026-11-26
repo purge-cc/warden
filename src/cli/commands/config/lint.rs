@@ -397,6 +397,28 @@ servers = ["192.0.2.1:53"]
         assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
     }
 
+    /// The lint is the operator's view of a broken file, so it keeps the
+    /// quoted line that the daemon's wire reason drops.
+    #[test]
+    fn lint_shows_the_offending_line_of_a_toml_syntax_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "schema_version = 5\n\n[server]\nnote = \"marker-7f3a\" oops\n",
+        )
+        .unwrap();
+
+        let (result, _) = lint_collect(&path);
+        let errors = result.expect_err("a syntax error must fail the lint");
+        let mut out = Vec::new();
+        write_errors(&mut out, &path, &errors);
+        let out = String::from_utf8(out).unwrap();
+
+        assert!(out.contains("marker-7f3a"), "{out}");
+        assert!(out.contains("4 | note"), "{out}");
+    }
+
     #[test]
     fn lint_rejects_schema_four_without_rewriting_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -425,6 +447,141 @@ servers = ["192.0.2.1:53"]
         let (_dir, path) = current_fixture("tests/fixtures/warns-v1/config.toml");
         let rc = run_lint(&path, false).unwrap();
         assert_eq!(rc, SUCCESS, "a warnings-only config is valid — it boots");
+    }
+
+    /// An address with no MAC under `enforce_device_mac` is a warning: the
+    /// config boots, only `--strict` fails it.
+    #[test]
+    fn lint_warns_on_an_ip_only_device_and_still_exits_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            &dir,
+            r#"schema_version = 5
+
+[server]
+default_profile = "default"
+
+[[devices]]
+id = "laptop"
+display_name = "Laptop"
+ip = "192.0.2.10"
+
+[profiles.default]
+display_name = "Default"
+
+[upstream]
+servers = ["192.0.2.1:53"]
+"#,
+        );
+
+        let (result, warnings) = lint_collect(&path);
+        assert!(result.is_ok());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("`warden device set laptop mac <mac>`"),
+            "{warnings:?}"
+        );
+        assert_eq!(run_lint(&path, false).unwrap(), SUCCESS);
+        assert_eq!(run_lint(&path, true).unwrap(), CONFIG);
+    }
+
+    /// A pack rule with no registrable domain is a warning, one per list,
+    /// that names the rule; the config still lints clean without
+    /// `--strict`.
+    #[test]
+    fn lint_warns_once_per_list_on_pack_rules_with_no_registrable_domain() {
+        use crate::mcp::psl::{suffix_warning, SUFFIX_CASES};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("packs")).unwrap();
+        let mut packs = vec![
+            ("both".to_owned(), "||com^\n||example.com^\n||co.uk^\n"),
+            (
+                "many".to_owned(),
+                "||com^\n||net^\n||org^\n||co.uk^\n*.co.za\n",
+            ),
+        ];
+        let rows: Vec<_> = SUFFIX_CASES
+            .iter()
+            .map(|(rule, _)| format!("# a comment\n{rule}\n"))
+            .collect();
+        for (n, row) in rows.iter().enumerate() {
+            packs.push((format!("case-{n:02}"), row.as_str()));
+        }
+        let mut body = String::from(
+            "schema_version = 5\n[server]\ndefault_profile = \"default\"\n\
+             [upstream]\nservers = [\"192.0.2.1:53\"]\n",
+        );
+        for (id, pack) in &packs {
+            body.push_str(&format!("[[custom_lists]]\nid = \"{id}\"\n"));
+            std::fs::write(dir.path().join(format!("packs/{id}.txt")), pack).unwrap();
+        }
+        let ids: Vec<_> = packs.iter().map(|(id, _)| format!("\"{id}\"")).collect();
+        body.push_str(&format!(
+            "[profiles.default]\ndisplay_name = \"Default\"\ncustom_lists = [{}]\n",
+            ids.join(", ")
+        ));
+        let path = write_config(&dir, &body);
+
+        let (result, warnings) = lint_collect(&path);
+        assert!(result.is_ok(), "{warnings:?}");
+        // In list id order; the zero-padded case ids sort as they are numbered.
+        let mut want = vec![
+            "custom list both: 2 rules have no registrable domain under the \
+                             Public Suffix List, so each matches every site under its suffix: \
+                             ||com^, ||co.uk^. The rules still apply."
+                .to_owned(),
+        ];
+        for (n, (rule, suffix)) in SUFFIX_CASES.iter().enumerate() {
+            if let Some(suffix) = suffix {
+                let warning = suffix_warning(&format!("case-{n:02}"), rule).unwrap();
+                assert!(warning.contains(&format!("names {suffix}, ")), "{warning}");
+                want.push(warning);
+            }
+        }
+        want.push(
+            "custom list many: 5 rules have no registrable domain under the Public Suffix \
+             List, so each matches every site under its suffix: ||com^, ||net^, ||org^ and 2 \
+             more. The rules still apply."
+                .to_owned(),
+        );
+        assert_eq!(warnings, want);
+        assert_eq!(run_lint(&path, false).unwrap(), SUCCESS);
+        assert_eq!(run_lint(&path, true).unwrap(), CONFIG);
+    }
+
+    /// Host bits in an `allow_peer` entry widen the gate to the whole
+    /// network: a warning that names the entry, never a refusal.
+    #[test]
+    fn lint_warns_on_an_allow_peer_entry_with_host_bits_and_still_exits_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            &dir,
+            r#"schema_version = 5
+
+[server]
+default_profile = "default"
+
+[profiles.default]
+display_name = "Default"
+
+[upstream]
+servers = ["192.0.2.1:53"]
+
+[cluster]
+allow_peer = ["10.10.1.94/8"]
+"#,
+        );
+
+        let (result, warnings) = lint_collect(&path);
+        assert!(result.is_ok());
+        let host_bits: Vec<&String> = warnings
+            .iter()
+            .filter(|warning| {
+                warning.contains("cluster.allow_peer[0]") && warning.contains("10.0.0.0/8")
+            })
+            .collect();
+        assert_eq!(host_bits.len(), 1, "{warnings:?}");
+        assert_eq!(run_lint(&path, false).unwrap(), SUCCESS);
     }
 
     /// `--strict` on the SAME config that exits 0 without it.

@@ -19,13 +19,17 @@ use super::observe::{ClusterObserve, SyncStatus};
 
 /// Per-request timeout for the poll HTTP client — bounded so a hung primary
 /// never stalls the loop past a tick or two.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MANAGEMENT_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(3);
 const MANAGEMENT_UPGRADE_RETRY: Duration = Duration::from_secs(300);
+/// How long boot waits for the primary before it serves a complete local pair.
+const BOOTSTRAP_NETWORK_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Run the secondary poll loop forever. Captures clones of the daemon's
 /// shared handles; returns only if the reload channel closes (daemon
-/// shutdown). All identity (`peer`, `token`, `interval`) is fixed at boot.
+/// shutdown). `interval` and the legacy `peer` and `token` are fixed at boot.
+/// A modern node reads its credential and peer at the first successful setup
+/// tick.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     config_path: PathBuf,
@@ -40,55 +44,6 @@ pub(crate) async fn run(
     candidate_runtime: Arc<crate::operator_rules::PolicyCandidateRuntime>,
     node_controller: Arc<super::node_control::NodeController>,
 ) {
-    let modern = modern_membership(&config_path).await;
-    let transport = if modern {
-        let master = config_path.clone();
-        match tokio::task::spawn_blocking(move || {
-            super::pairing::load_secondary_credential(&master)
-        })
-        .await
-        {
-            Ok(Ok(credential)) => match super::pairing::secondary_client(&credential) {
-                Ok(client) => Some((
-                    client,
-                    credential.primary.trim_end_matches('/').to_owned(),
-                    credential.credential.0.clone(),
-                    Some(credential),
-                )),
-                Err(error) => {
-                    tracing::error!(%error, "node replication TLS setup failed");
-                    None
-                }
-            },
-            result => {
-                tracing::error!(?result, "node replication credential unavailable");
-                None
-            }
-        }
-    } else {
-        let peer = peer.trim_end_matches('/').to_owned();
-        let peer_cert = peer_cert_from_config(&config_path);
-        match super::pinned::build_pinned_client(&peer, peer_cert.as_deref(), REQUEST_TIMEOUT) {
-            Ok(client) => Some((client, peer, token, None)),
-            Err(error) => {
-                tracing::error!(%error, "legacy replication TLS setup failed");
-                None
-            }
-        }
-    };
-    let Some((client, peer, token, credential)) = transport else {
-        observe.store_sync(SyncStatus {
-            last_config_hash: None,
-            last_sync: None,
-            last_poll_ok: false,
-            last_error: Some("node replication credential or pinned TLS setup unavailable".into()),
-            synced_at_least_once: false,
-        });
-        return;
-    };
-
-    tracing::info!(%peer, interval_secs = interval.as_secs(), "cluster secondary: poll loop started");
-
     // The ledger survives restart; this observation requires a new session ack.
     let mut last_config_hash: Option<String> = None;
 
@@ -106,9 +61,38 @@ pub(crate) async fn run(
     // boot without waiting a full period.
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut transport = None;
     loop {
         ticker.tick().await;
-        if let Some(credential) = &credential {
+        let (client, peer, token, credential) = match &transport {
+            Some(ready) => ready,
+            None => match setup_transport(&config_path, &peer, &token).await {
+                Ok(ready) => {
+                    tracing::info!(peer = %ready.1, interval_secs = interval.as_secs(), "cluster secondary: poll loop started");
+                    &*transport.insert(ready)
+                }
+                Err(error) => {
+                    if reload_tx.is_closed() {
+                        tracing::info!(
+                            "cluster secondary: reload channel closed; poll loop exiting"
+                        );
+                        return;
+                    }
+                    tracing::warn!(error = %format_args!("{error:#}"), "cluster secondary: transport setup failed; retrying next tick");
+                    observe.store_sync(SyncStatus {
+                        last_config_hash: None,
+                        last_sync: None,
+                        last_poll_ok: false,
+                        last_error: Some(
+                            "node replication credential or pinned TLS setup unavailable".into(),
+                        ),
+                        synced_at_least_once: false,
+                    });
+                    continue;
+                }
+            },
+        };
+        if let Some(credential) = credential {
             if let Err(error) = super::pairing::activate(credential).await {
                 observe.store_sync(SyncStatus {
                     last_config_hash: last_config_hash.clone(),
@@ -120,7 +104,7 @@ pub(crate) async fn run(
                 continue;
             }
         }
-        let roster_error = if let Some(credential) = &credential {
+        let roster_error = if let Some(credential) = credential {
             super::pairing::refresh_roster(credential, &config_path)
                 .await
                 .err()
@@ -128,9 +112,9 @@ pub(crate) async fn run(
             None
         };
         let result = poll_once_v2_observed(
-            &client,
-            &peer,
-            &token,
+            client,
+            peer,
+            token,
             &config_path,
             &reload_tx,
             &mut last_config_hash,
@@ -147,7 +131,7 @@ pub(crate) async fn run(
             None => Ok(()),
         });
         if pinned_poll_succeeded && !primary_rebind_proof_complete {
-            if let Some(credential) = &credential {
+            if let Some(credential) = credential {
                 let endpoint = pinned_primary_endpoint(&credential.primary);
                 match endpoint {
                     Ok(endpoint) => match node_controller
@@ -171,11 +155,11 @@ pub(crate) async fn run(
             }
         }
         if pinned_poll_succeeded && !management_ready && Instant::now() >= management_retry_at {
-            if let Some(credential) = &credential {
+            if let Some(credential) = credential {
                 match negotiate_management_capability(
-                    &client,
-                    &peer,
-                    &token,
+                    client,
+                    peer,
+                    token,
                     credential,
                     &node_controller,
                 )
@@ -227,6 +211,41 @@ pub(crate) async fn run(
             synced_at_least_once: synced_once,
         });
     }
+}
+
+/// One attempt at the poll transport: the client, the peer, the bearer token and
+/// the node credential on a modern node. [`run`] retries it on every tick.
+async fn setup_transport(
+    config_path: &Path,
+    peer: &str,
+    token: &str,
+) -> anyhow::Result<(
+    reqwest::Client,
+    String,
+    String,
+    Option<super::pairing::SecondaryCredential>,
+)> {
+    let master = config_path.to_owned();
+    if modern_membership(config_path).await {
+        let credential =
+            tokio::task::spawn_blocking(move || super::pairing::load_secondary_credential(&master))
+                .await??;
+        let client = super::pairing::secondary_client(&credential)?;
+        return Ok((
+            client,
+            credential.primary.trim_end_matches('/').to_owned(),
+            credential.credential.0.clone(),
+            Some(credential),
+        ));
+    }
+    let peer = peer.trim_end_matches('/').to_owned();
+    let pinned_peer = peer.clone();
+    let client = tokio::task::spawn_blocking(move || {
+        let peer_cert = peer_cert_from_config(&master);
+        super::pinned::build_pinned_client(&pinned_peer, peer_cert.as_deref(), REQUEST_TIMEOUT)
+    })
+    .await??;
+    Ok((client, peer, token.to_owned(), None))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,7 +369,8 @@ async fn modern_membership(config_path: &Path) -> bool {
 }
 
 /// Complete node parser-input acquisition before the daemon's list readiness wait.
-/// A failed primary connection may reuse only a complete previously owned pair.
+/// A failed or stalling primary connection may reuse only a complete previously
+/// owned pair.
 pub(crate) async fn bootstrap(
     config_path: &Path,
     candidate_runtime: Arc<crate::operator_rules::PolicyCandidateRuntime>,
@@ -363,7 +383,7 @@ pub(crate) async fn bootstrap(
         let client = super::pairing::secondary_client(&credential)?;
         super::pairing::activate(&credential).await?;
         if let Err(error) = super::pairing::refresh_roster(&credential, config_path).await {
-            tracing::warn!(%error, "node roster refresh failed during bootstrap");
+            eprintln!("node roster refresh failed during bootstrap: {error}");
         }
         let (tx, _rx) = mpsc::channel(2);
         let mut last_hash = None;
@@ -381,27 +401,57 @@ pub(crate) async fn bootstrap(
             None,
         )
         .await
-    }
-    .await;
-    let path = config_path.to_owned();
-    let local = tokio::task::spawn_blocking(move || {
-        let ledger = super::apply::load_persisted(&path)?
-            .ok_or_else(|| anyhow::anyhow!("CorpusBootstrapPending: no persisted policy"))?;
-        let store = super::corpus::CorpusStore::open(&path)?;
-        let manifest =
-            store.recover_committed_pair(&super::dto::ArtifactIdentity::from(&ledger.manifest))?;
-        Ok::<_, anyhow::Error>(manifest)
-    })
-    .await?;
-    match local {
+    };
+    bootstrap_within(config_path, attempt, BOOTSTRAP_NETWORK_DEADLINE).await
+}
+
+/// Decide boot from `attempt` and the local pair. Past `deadline` a complete
+/// local pair wins and [`run`] fetches from its first tick. Without one, boot
+/// stays strict and waits for the rest of `attempt`.
+async fn bootstrap_within(
+    config_path: &Path,
+    attempt: impl std::future::Future<Output = anyhow::Result<()>>,
+    deadline: Duration,
+) -> anyhow::Result<super::corpus::CorpusManifest> {
+    tokio::pin!(attempt);
+    let network = match tokio::time::timeout(deadline, &mut attempt).await {
+        Ok(finished) => finished,
+        Err(_) => {
+            if let Ok(manifest) = recover_local_pair(config_path).await {
+                // Returning drops the attempt, not a commit it already spawned.
+                // One that has not taken its lock yet can land after the check
+                // above; boot then refuses on the pair mismatch and the next
+                // restart recovers.
+                // `eprintln!`, not `tracing`: boot runs this before `init_tracing`.
+                eprintln!(
+                    "primary did not finish the sync in time; serving the committed pair, \
+                     the sync continues in the background"
+                );
+                return Ok(manifest);
+            }
+            attempt.await
+        }
+    };
+    match recover_local_pair(config_path).await {
         Ok(manifest) => Ok(manifest),
-        Err(local_error) => match attempt {
+        Err(local_error) => match network {
             Err(network_error) => Err(local_error.context(format!(
                 "primary corpus acquisition failed: {network_error}"
             ))),
             Ok(()) => Err(local_error),
         },
     }
+}
+
+async fn recover_local_pair(config_path: &Path) -> anyhow::Result<super::corpus::CorpusManifest> {
+    let path = config_path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let ledger = super::apply::load_persisted(&path)?
+            .ok_or_else(|| anyhow::anyhow!("CorpusBootstrapPending: no persisted policy"))?;
+        let store = super::corpus::CorpusStore::open(&path)?;
+        store.recover_committed_pair(&super::dto::ArtifactIdentity::from(&ledger.manifest))
+    })
+    .await?
 }
 
 pub(crate) async fn fetch_corpus(
@@ -626,29 +676,39 @@ async fn poll_once_v2_observed(
         .json(&request)
         .send()
         .await?;
-    anyhow::ensure!(
-        response.status().is_success(),
-        "artifact heartbeat HTTP {}",
-        response.status()
-    );
+    if !response.status().is_success() {
+        return Err(heartbeat_failure(response).await);
+    }
     let heartbeat: super::dto::HeartbeatV2Response =
         serde_json::from_slice(&read_body_capped(response, 16 * 1024, "heartbeat").await?)?;
     heartbeat.desired.validate()?;
     let corpus = if modern {
-        Some(
-            fetch_corpus(
-                client,
-                peer,
-                token,
-                config_path,
-                &heartbeat.desired,
-                heartbeat
-                    .desired_corpus
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("CorpusPrimaryUnavailable"))?,
+        let generation = heartbeat.desired_corpus.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "CorpusPrimaryUnavailable: the primary has no list corpus for its current \
+                     policy; this node keeps its last policy"
             )
-            .await?,
-        )
+        })?;
+        // Nothing to fetch for the pair this process already serves. Boot has no
+        // `observe`, so it keeps the full path that repairs a damaged object.
+        let settled = corpus_ack_ready
+            && identity.as_ref() == Some(&heartbeat.desired)
+            && pair.active.as_deref() == Some(generation);
+        if settled {
+            None
+        } else {
+            Some(
+                fetch_corpus(
+                    client,
+                    peer,
+                    token,
+                    config_path,
+                    &heartbeat.desired,
+                    generation,
+                )
+                .await?,
+            )
+        }
     } else {
         None
     };
@@ -734,7 +794,7 @@ async fn poll_once_v2_observed(
         let store = super::corpus::CorpusStore::open(config_path)?;
         if store.pair_state()?.persisted.as_deref() != Some(&manifest.generation) {
             let master = config_path.to_owned();
-            let artifact = manifest.artifact.clone();
+            let selected = manifest.clone();
             tokio::task::spawn_blocking(move || {
                 let loaded =
                     crate::config::loader::load_config_v5(&master, time::OffsetDateTime::now_utc())
@@ -744,10 +804,12 @@ async fn poll_once_v2_observed(
                                 crate::cli::commands::start::format_config_errors(&errors)
                             )
                         })?;
-                crate::cli::commands::start::preflight_received_corpus(
+                // The manifest in hand: the store's pointer stays on the
+                // committed pair of this artifact until the install.
+                crate::cli::commands::start::preflight_received_manifest(
                     &master,
                     &loaded.config.validation_projection()?,
-                    &artifact,
+                    &selected,
                 )
             })
             .await??;
@@ -770,6 +832,23 @@ async fn poll_once_v2_observed(
     );
     *last_config_hash = Some(heartbeat.desired.artifact_hash);
     Ok(())
+}
+
+/// The failed status with the primary's plain-text reason. An unreadable,
+/// oversized or empty body leaves the status alone.
+async fn heartbeat_failure(response: reqwest::Response) -> anyhow::Error {
+    let status = response.status();
+    let body = read_body_capped(response, 1024, "heartbeat failure")
+        .await
+        .unwrap_or_default();
+    let body = String::from_utf8_lossy(&body);
+    // Trim first: `terminal_safe` would turn a trailing newline into U+FFFD.
+    let reason = crate::tui::text::terminal_safe(body.trim());
+    if reason.is_empty() {
+        anyhow::anyhow!("artifact heartbeat HTTP {status}")
+    } else {
+        anyhow::anyhow!("artifact heartbeat HTTP {status}: {reason}")
+    }
 }
 
 fn active_artifact_ack(
@@ -886,7 +965,7 @@ fn ensure_active_convergence(
 ///
 /// Read here rather than threaded in from the daemon's already-loaded config
 /// because [`run`]'s caller is outside this lane's ownership; the cost is one
-/// extra load at loop start, which happens once per boot.
+/// extra load per transport setup attempt.
 ///
 /// **Through the loader, not off the master.** An earlier version parsed the
 /// master's raw TOML on the reasoning that `[cluster]` is node-local and never

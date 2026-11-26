@@ -8,7 +8,7 @@
 //! restore: `mycompany` allow-list, three deny lists pulled from
 //! `lists.purge.cc`, the default profile carrying a `blocklists = [...]`
 //! array, and one device. The expected v2 output mirrors the §7 mapping
-//! rules from `_docs/features/lists_categories_v2.md`.
+//! rules from the design notes.
 //!
 //! Pre-`apply_v1_to_v2_transformations` rewrites this fixture would
 //! either:

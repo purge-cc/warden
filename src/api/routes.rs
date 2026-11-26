@@ -63,7 +63,7 @@ pub fn build_router(state: Arc<ApiState>, metrics_enabled: bool) -> Router {
         // auth is deliberate: the knob caps *valid-token* clients,
         // unauthenticated callers cannot probe the window or burn a
         // legit client's budget, a locked-out IP keeps getting the
-        // lockout 429 (Retry-After: 300) rather than a softer rate-limit
+        // lockout 429 (Retry-After: the time left on the lock) rather than a softer rate-limit
         // 429, and lockout accounting is fully settled before the
         // limiter ever runs. `/healthz` + `/metrics` (public,
         // below) and `/api/cluster/*` (own cluster-token + CIDR gate,
@@ -177,6 +177,16 @@ mod tests {
         assert_eq!(API_REQUEST_TIMEOUT, Duration::from_secs(30));
     }
 
+    /// A list edit takes its time before the reload wait starts; 10 s of
+    /// the request budget stay for it, so the answer is never a 408.
+    #[test]
+    fn the_rest_reload_wait_leaves_room_for_the_edit() {
+        assert!(
+            super::super::handlers::REST_RELOAD_WAIT + Duration::from_secs(10)
+                <= API_REQUEST_TIMEOUT
+        );
+    }
+
     /// Verify `tower_http::timeout::TimeoutLayer` translates an over-budget
     /// handler into `408 Request Timeout`. Uses a 100 ms test cap so the test
     /// is fast; production cap is `API_REQUEST_TIMEOUT` (asserted above).
@@ -241,6 +251,10 @@ mod tests {
         assert!(
             body.contains("purge_warden_refused_security_total"),
             "expected security-refusal metric in body, got: {body}"
+        );
+        assert!(
+            body.contains("purge_warden_failed_total"),
+            "expected failed-lookup metric in body, got: {body}"
         );
     }
 
@@ -348,8 +362,8 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
             let resp = router.clone().oneshot(req).await.unwrap();
-            // The stub state has no upstream, so /healthz legitimately
-            // reports degraded (503) — the property under test is only
+            // The stub state has no corpus and no gate, so /healthz
+            // reports failing (503) — the property under test is only
             // that the limiter (budget 1) never throttles it.
             assert_ne!(
                 resp.status(),

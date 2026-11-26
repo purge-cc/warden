@@ -182,6 +182,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
         );
     }
 
+    // The approval of an agent plan. The secret, drawn last, stays above it.
+    crate::tui::agent_activity::render_overlay(f, chunks[2], app);
+
     // Subnets modal overlay (Add / Edit / Delete). Same gate
     // pattern as the Local DNS modal — only one tab modal can be open
     // at a time so cross-modal z-order is moot in practice.
@@ -253,6 +256,17 @@ pub fn render(f: &mut Frame, app: &mut App) {
     // priority (top z-index ↔ first handler wins).
     if let Some(banner) = app.welcome_banner.as_ref() {
         crate::tui::welcome_banner::render_overlay(f, banner, area);
+    }
+
+    // The token modal of a new agent is drawn last, over the frame above the
+    // footer, so nothing can hide it: not a panel, a modal or the banner.
+    // Its keys come first too.
+    if app.agent_secret.is_some() {
+        crate::tui::agent_access::secret::render(
+            f,
+            Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1)),
+            app,
+        );
     }
 }
 
@@ -708,6 +722,7 @@ fn render_active_tab(f: &mut Frame, area: Rect, app: &mut App) {
         Leaf::Logs => tabs::logs::render(f, area, app),
         Leaf::Groups => tabs::groups::render(f, area, app),
         Leaf::Labels => tabs::labels::render(f, area, app),
+        Leaf::Agents => tabs::agents::render(f, area, app),
         #[cfg(feature = "cluster")]
         Leaf::Nodes => tabs::nodes::render(f, area, app),
     }
@@ -740,7 +755,7 @@ fn render_active_tab(f: &mut Frame, area: Rect, app: &mut App) {
 /// and a toast that never paints is indistinguishable from one painted
 /// over. Suppression delivers the invariant without moving anything.
 ///
-/// **The cost is a hand-maintained list**, the same trade `CLAUDE.md`
+/// **The cost is a hand-maintained list**, the same trade the project rules
 /// makes for the thirteen hot-path lock sites and for §Neutrality's
 /// benign-hit classes: a predicate wide enough to catch every overlay
 /// automatically would also catch things that are not overlays. A
@@ -764,6 +779,7 @@ fn tab_dispatched_overlay_open(app: &App) -> bool {
         || app.local_dns.modal.is_some()
         || app.local_dns.inspect_open
         || app.profiles.modal.is_some()
+        || tabs::agents::modal_open(app)
         || {
             #[cfg(feature = "cluster")]
             {
@@ -1184,6 +1200,10 @@ fn modal_form_hints() -> Vec<Span<'static>> {
 /// the operator always sees the shortcuts relevant to the active tab.
 /// Empty for tabs whose only keys are in the global cluster.
 fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
+    // The token modal is in front of everything, a banner included.
+    if let Some(hint) = crate::tui::agent_access::secret_hint(app) {
+        return compact_hint_spans(hint);
+    }
     if app.welcome_banner.is_some() {
         return compact_hint_spans("Any-key continue");
     }
@@ -1262,6 +1282,9 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
             }
             _ => compact_hint_spans("c clients · Esc close"),
         };
+    }
+    if let Some(hint) = tabs::agents::footer_hint(app) {
+        return compact_hint_spans(hint);
     }
     if mouse::overlay_open(app) {
         return compact_hint_spans("Esc close");
@@ -1526,6 +1549,8 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
         Leaf::Logs => {
             spans.extend(key_span("/", "search"));
         }
+        // Each part names its own keys, ahead of this match.
+        Leaf::Agents => {}
         #[cfg(feature = "cluster")]
         Leaf::Nodes => {
             spans.extend(key_span("/", "search"));
@@ -1881,6 +1906,21 @@ mod tests {
                         status_message: None,
                         submitting: false,
                     })
+                }),
+            ),
+            (
+                "agents.access.result",
+                Box::new(|a: &mut App| {
+                    a.active_leaf = Leaf::Agents;
+                    a.agents.access.result = vec!["done".into()];
+                }),
+            ),
+            (
+                "agents.activity.result",
+                Box::new(|a: &mut App| {
+                    a.active_leaf = Leaf::Agents;
+                    a.agents.activity.focus = true;
+                    a.agents.activity.result = vec!["done".into()];
                 }),
             ),
         ];
@@ -2996,7 +3036,7 @@ mod tests {
 
     #[test]
     fn settings_footer_carries_backup_restore_cluster() {
-        // Pin the four Settings-tab verbs in the
+        // Pin the three Settings-tab verbs in the
         // footer so the discoverability gap that landed with the initial
         // Backup/Restore feature can never silently reappear. `R` is
         // uppercase to dodge the global `[r]` refresh — same case-distinct
@@ -3010,7 +3050,7 @@ mod tests {
                 "Settings footer must surface `{hint}`; got: {rendered}"
             );
         }
-        // Defence in depth: none of the four Settings letters collide
+        // Defence in depth: none of the three Settings letters collide
         // with the global cluster (r/p/?/q/s). Case-sensitive — uppercase
         // `[R]` is the Settings restore verb and must remain distinct
         // from the lowercase `[r]` global refresh.

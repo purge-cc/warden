@@ -1,6 +1,6 @@
 //! **The golden that makes the S1 direction refactor falsifiable.**
 //!
-//! `_docs/features/profile_list_policy.md` §4 S1 asks for one thing before
+//! the design notes §4 S1 asks for one thing before
 //! any code moves: a record of what the engine *decides*, taken from HEAD,
 //! that the refactored engine must reproduce line for line.
 //!
@@ -273,7 +273,7 @@ fn config_toml() -> String {
      format = \"domains\"\n\
      base = \"deny\"\n\n\
      # Synthetic. Tagged because `ALLOW_LIST_REQUIRES_TAG`; consent-flagged\n\
-     # because `trust = remote-unsigned` (CLAUDE.md §Neutrality table row 4).\n\
+     # because `trust = remote-unsigned` (the neutrality rule table row 4).\n\
      [[blocklists]]\n\
      id = \"social-exempt\"\n\
      display_name = \"Social exemption\"\n\
@@ -539,7 +539,7 @@ fn compare_with_golden(observed: &str) {
     }
     panic!(
         "VERDICT DIVERGENCE — {} row(s) differ from the golden.\n{diff}\n\
-         This is a FAILURE, not a fixture update. `_docs/features/profile_list_policy.md`\n\
+         This is a FAILURE, not a fixture update. the design notes\n\
          §4 S1: \"Una divergenza è un fallimento, mai un aggiornamento della fixture.\"\n\
          The golden was recorded from the pre-S1 engine through the production install\n\
          path; S1 moves WHERE direction lives, never WHAT it decides. If a row here\n\

@@ -1,14 +1,14 @@
-//! Sprint 47 (Query Log Quick-Action UX) — T5 frozen-strings test.
+//! an earlier release (Query Log Quick-Action UX) — T5 frozen-strings test.
 //!
 //! Pins byte-for-byte the three neutral footer messages introduced in
 //! T2 (`QUERY_NOT_ACTIONABLE_*` in `src/tui/tabs/query_log.rs`) plus a
 //! regression net over the four rule-action templates already pinned
-//! by Sprint 43 T6 in `tests/frozen_strings_s43.rs`. Re-asserting the
+//! by an earlier release in `tests/frozen_strings_s43.rs`. Re-asserting the
 //! S43 strings here is intentional: an accidental removal of the S43
 //! file (or a careless edit) cannot leave them unprotected, because
 //! this file would still fail.
 //!
-//! See `_docs/features/query_log_quick_action_ux.md` §3 for the authoritative
+//! See the design notes §3 for the authoritative
 //! status → message mapping the three new strings implement, and §4 for
 //! the lexicon decision (D3) that keeps the four S43 templates locked
 //! while the modal title/header copy changes around them.
@@ -25,7 +25,7 @@ use purge_warden::tui::{
     QUERY_NOT_ACTIONABLE_LOCAL, QUERY_NOT_ACTIONABLE_REFUSED, QUERY_NOT_ACTIONABLE_UNKNOWN,
 };
 
-// ── Sprint 47 T2 — neutral-status footer messages ────────────────────
+// ── an earlier release — neutral-status footer messages ────────────────────
 
 #[test]
 fn query_not_actionable_local_byte_for_byte() {
@@ -56,7 +56,7 @@ fn query_not_actionable_unknown_byte_for_byte() {
     );
 }
 
-// ── Sprint 43 T6 — rule action templates (regression net) ────────────
+// ── an earlier release — rule action templates (regression net) ────────────
 
 #[test]
 fn rule_applied_device_byte_for_byte() {

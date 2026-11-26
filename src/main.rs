@@ -39,6 +39,14 @@ fn command_needs_socket(command: &cli::Commands) -> bool {
             // Refresh loads its configuration inside run_update so a broken
             // config can return its documented CONFIG exit code.
             | cli::Commands::Lists { action: cli::ListsAction::Refresh }
+            // Credential and agent verbs exit 2 on a config that does not
+            // load, and read the socket for their reload from the config
+            // they wrote.
+            | cli::Commands::Credential { .. }
+            | cli::Commands::Agent { .. }
+            // Reload exits 2 on a config that does not load, and takes its
+            // socket from that load, so it never dials the fallback socket.
+            | cli::Commands::Reload
             // `cluster token|join|leave` edit TOML and never open the socket
             // — only `cluster status` queries the daemon. Scope this rule
             // per action so future IPC-backed cluster actions fail closed.
@@ -171,15 +179,22 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
         match config::loader::load_current_config(&config_path, now) {
             Ok(loaded) => loaded.config.socket.path,
             Err(errs) => {
+                // A daemon that serves the last good copy listens where the
+                // copy says, and status must still reach it.
+                let copy_socket = cli::commands::start::copy_socket_path(&config_path, now);
                 eprintln!(
-                    "warning: cannot read config {} ({} error(s)); using fallback socket path ./control.sock",
+                    "warning: cannot read config {} ({} error(s)); using {}",
                     config_path.display(),
                     errs.len(),
+                    copy_socket.as_ref().map_or_else(
+                        || "fallback socket path ./control.sock".to_owned(),
+                        |path| format!("the socket path of the last good copy, {}", path.display()),
+                    ),
                 );
                 for err in &errs {
                     eprintln!("  - {err}");
                 }
-                PathBuf::from("./control.sock")
+                copy_socket.unwrap_or_else(|| PathBuf::from("./control.sock"))
             }
         }
     } else {
@@ -216,45 +231,30 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
             }
             // Take SIGHUP before any boot work. Its default action ends the
             // process, systemd does not restart a daemon a signal stopped,
-            // and `systemctl reload` sends it as soon as the unit has forked;
-            // the boot can wait 30 s on each config lock below and much longer
-            // for its lists. A SIGHUP from here on stays pending and is
-            // applied as a reload once the daemon serves.
+            // and `kill -HUP` or a verb's reload fallback can send it as soon
+            // as the unit has forked; the boot can wait 30 s on each config
+            // lock below and much longer for its lists. A SIGHUP from here on
+            // stays pending and is applied as a reload once the daemon serves.
             let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
             let runtime_lease = cli::commands::start::acquire_daemon_lease(&config_path)?;
             // Safe mode replaces the on-disk policy with a hardcoded
             // recovery config that REFUSEs every query; see
             // `cli::commands::start::safe_mode_config` for what it still
             // reads and writes.
-            let (config, custom_lists) = if safe_mode {
+            let (config, custom_lists, boot_copy) = if safe_mode {
                 print_safe_mode_banner();
                 (
                     cli::commands::start::safe_mode_config(),
                     config::custom_list::CustomListStore::new(),
+                    None,
                 )
             } else {
                 cli::commands::start::recover_policy_transaction_before_load(&config_path)?;
                 #[cfg(feature = "cluster")]
                 cli::commands::start::prepare_nodes_before_load(&config_path).await?;
                 let now = time::OffsetDateTime::now_utc();
-                let mut loaded = match config::loader::load_config_v5(&config_path, now) {
-                    Ok(l) => l,
-                    Err(errs) => {
-                        eprintln!("config validation failed ({} error(s)):", errs.len());
-                        for err in &errs {
-                            eprintln!("  - {err}");
-                        }
-                        // CLI/IPC mutations are validated against the merged
-                        // tree before the rename (target::write_value_validated),
-                        // so a killed mutation can no longer leave a
-                        // cross-reference-invalid tree. A start-time load
-                        // failure here therefore means a hand-edited or
-                        // externally-corrupted config — point the operator at
-                        // the recovery tooling regardless.
-                        eprintln!("{CONFIG_LOAD_FAILED_HINT}");
-                        anyhow::bail!("invalid schema-5 config at {}", config_path.display());
-                    }
-                };
+                let (mut loaded, boot_copy) =
+                    cli::commands::start::load_boot_config(&config_path, now)?;
 
                 apply_cli_overrides(&mut loaded.config, listen, upstream, lists, update_interval)?;
                 // `--listen` lands after the load-time validator ran, so the
@@ -282,6 +282,7 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
                 (
                     loaded.config.validation_projection()?,
                     config::custom_list::CustomListStore::new(),
+                    boot_copy,
                 )
             };
 
@@ -296,6 +297,8 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
                 runtime_lease,
                 if safe_mode {
                     cli::commands::start::RuntimeCapabilityAttestation::Disabled
+                } else if let Some(boot) = &boot_copy {
+                    cli::commands::start::RuntimeCapabilityAttestation::LastKnownGoodCopy(boot)
                 } else {
                     cli::commands::start::RuntimeCapabilityAttestation::AuthoritativeSchema5Tree
                 },
@@ -324,9 +327,18 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
             cli::exit_codes::exit_with(code);
         }
 
-        cli::Commands::Query { domain, blocklist } => {
-            let code = cli::commands::query::run_query(&domain, blocklist.as_deref(), &socket_path)
-                .await?;
+        cli::Commands::Query {
+            domain,
+            blocklist,
+            client,
+        } => {
+            let code = cli::commands::query::run_query(
+                &domain,
+                blocklist.as_deref(),
+                client,
+                &socket_path,
+            )
+            .await?;
             cli::exit_codes::exit_with(code);
         }
 
@@ -464,6 +476,8 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
                 archive,
                 list,
                 latest,
+                yes,
+                allow_other_host,
             } => {
                 if list {
                     cli::commands::config::run_list_restore_points(&config_path)?;
@@ -480,6 +494,8 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
                         &config_path,
                         &archive,
                         Some(&pid_file),
+                        yes,
+                        allow_other_host,
                     )?;
                     if code != 0 {
                         std::process::exit(code);
@@ -496,6 +512,9 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
                     reverse,
                 )?;
                 cli::exit_codes::exit_with(code);
+            }
+            cli::ConfigAction::Recover { abandon } => {
+                cli::commands::config::recover::run_recover(&config_path, &pid_file, abandon)?;
             }
         },
 
@@ -1260,8 +1279,20 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
             }
         }
 
+        cli::Commands::Credential { action } => {
+            let code = cli::commands::credential::run(&config_path, &pid_file, action).await?;
+            cli::exit_codes::exit_with(code);
+        }
+
+        cli::Commands::Agent { action } => {
+            let code = cli::commands::agent::run(&config_path, &pid_file, action).await?;
+            cli::exit_codes::exit_with(code);
+        }
+
         cli::Commands::Cluster { action } => {
-            cli::commands::cluster::run_nodes(&config_path, &socket_path, action).await?;
+            let code =
+                cli::commands::cluster::run_nodes(&config_path, &socket_path, action).await?;
+            cli::exit_codes::exit_with(code);
         }
 
         cli::Commands::Node { action } => {
@@ -1284,7 +1315,7 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
         },
 
         cli::Commands::Dashboard => {
-            tui::run(&socket_path, &config_path, discovery_warning).await?;
+            tui::run(&socket_path, &config_path, &pid_file, discovery_warning).await?;
         }
 
         cli::Commands::Audit { action } => match action {
@@ -1406,7 +1437,7 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
         },
 
         cli::Commands::Reload => {
-            let code = cli::commands::reload::run(&socket_path).await?;
+            let code = cli::commands::reload::run(&config_path, now).await?;
             cli::exit_codes::exit_with(code);
         }
 
@@ -1584,14 +1615,6 @@ fn print_safe_mode_banner() {
     eprintln!("╚══════════════════════════════════════════════════════════════════╝");
 }
 
-/// Next steps after the daemon's own config load fails. The steps match
-/// the node bootstrap refusal (`boot_refusal` in `cli::commands::start`),
-/// which a cluster build prints for the same failure before this load.
-const CONFIG_LOAD_FAILED_HINT: &str = "\nrun `warden config lint` to see the actionable fixes. \
-Fix the file, then run `systemctl reset-failed purge-warden` and start the service again. \
-`warden start --safe-mode` does not bring DNS back: it answers every query with REFUSED and \
-only gives you CLI and IPC control while you fix the file.";
-
 /// Refusal shown when `warden start --lists` is used.
 ///
 /// The flag wrote the list ids into the part of the configuration that
@@ -1723,8 +1746,62 @@ pub(crate) fn per_query_noise_directive(
     Some("hickory_server=warn")
 }
 
+/// The directive that keeps hickory's failed-send line out of the log, or
+/// `None` when the operator wants it.
+///
+/// `UdpStream` logs one WARN per failed send, and a spoofed subnet-broadcast
+/// source fails every send, so a flood would write one line per query. Unlike
+/// [`per_query_noise_directive`] this applies at `warn` too, where the line
+/// would pass. `error` already drops it, `debug` and `trace` are debugging,
+/// and a `RUST_LOG` that names `hickory_net` has decided.
+pub(crate) fn udp_send_failure_directive(
+    log_level: &str,
+    rust_log: Option<&str>,
+) -> Option<&'static str> {
+    if matches!(
+        log_level.trim().parse::<tracing::Level>(),
+        Ok(tracing::Level::DEBUG | tracing::Level::TRACE | tracing::Level::ERROR)
+    ) {
+        return None;
+    }
+    if rust_log.is_some_and(|s| s.contains("hickory_net")) {
+        return None;
+    }
+    Some("hickory_net::udp::udp_stream=error")
+}
+
+/// The directive that keeps rmcp's lines out of the log at every level
+/// ([`mcp::RMCP_LOG_DIRECTIVE`]), or `None` when a `RUST_LOG` directive
+/// sets the target `rmcp` itself, bare or with a valid level: that operator
+/// has decided, and a later directive on the same target would overwrite
+/// their choice. Any other directive keeps the mute. One on a module, such
+/// as `rmcp::service=trace`, still wins for that module, because
+/// `EnvFilter` prefers the more specific target, and the rest of rmcp stays
+/// off; an invalid level or a span or field part would otherwise leave the
+/// rest of rmcp at the daemon's level. A span directive such as
+/// `[serve_inner]=debug` names no rmcp target but still lets rmcp events
+/// inside that span through, because `EnvFilter` checks span scope before
+/// the static directives: that too is the operator's opt-in.
+pub(crate) fn rmcp_directive(rust_log: Option<&str>) -> Option<&'static str> {
+    let named = rust_log.is_some_and(|directives| {
+        directives
+            .split(',')
+            .map(str::trim)
+            .any(|directive| match directive.split_once('=') {
+                None => directive == "rmcp",
+                Some((target, level)) => {
+                    target == "rmcp"
+                        && level
+                            .parse::<tracing_subscriber::filter::LevelFilter>()
+                            .is_ok()
+                }
+            })
+    });
+    (!named).then_some(mcp::RMCP_LOG_DIRECTIVE)
+}
+
 /// Build the subscriber's filter: `RUST_LOG` directives, then the level,
-/// then the per-query damper.
+/// then the per-query damper, the failed-send mute and the rmcp mute.
 ///
 /// `rust_log` is a parameter rather than a read so the composition can be
 /// tested; the caller reads the variable once. Passing
@@ -1741,10 +1818,20 @@ fn build_log_filter(log_level: &str, rust_log: Option<&str>) -> tracing_subscrib
             .parse()
             .unwrap_or_else(|_| tracing::Level::INFO.into()),
     );
-    match per_query_noise_directive(log_level, rust_log) {
+    let filter = match per_query_noise_directive(log_level, rust_log) {
         // Parsed, not constructed: a literal that stopped parsing would
         // otherwise disappear into a filter that logs everything again,
         // which is the failure this whole function exists to prevent.
+        Some(d) => filter.add_directive(d.parse().expect("static directive literal must parse")),
+        None => filter,
+    };
+    let filter = match udp_send_failure_directive(log_level, rust_log) {
+        Some(d) => filter.add_directive(d.parse().expect("static directive literal must parse")),
+        None => filter,
+    };
+    // After the level, whatever the level: rmcp's debug lines carry
+    // client data.
+    match rmcp_directive(rust_log) {
         Some(d) => filter.add_directive(d.parse().expect("static directive literal must parse")),
         None => filter,
     }
@@ -1826,6 +1913,10 @@ fn init_tracing_with_mode(log_level: &str, mode: LogMode) {
 /// any I/O error logs a warning to stderr (tracing is not initialized
 /// yet at the call site) and the function returns whatever it managed
 /// to delete so far.
+///
+/// When even the newest log is past the window the sweep deletes
+/// nothing, because a clock that jumped forward looks exactly like this.
+/// Today's log then exists, so the next start sweeps as usual.
 fn sweep_old_log_files(logs_dir: &Path, keep_days: i64) -> usize {
     let cutoff = time::OffsetDateTime::now_utc().date() - time::Duration::days(keep_days);
     let entries = match std::fs::read_dir(logs_dir) {
@@ -1844,7 +1935,7 @@ fn sweep_old_log_files(logs_dir: &Path, keep_days: i64) -> usize {
     // future format upgrade does not nuke files it doesn't recognize.
     let format = time::format_description::parse("[year]-[month]-[day]")
         .expect("hardcoded YYYY-MM-DD format always parses");
-    let mut removed = 0usize;
+    let mut dated = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -1855,13 +1946,24 @@ fn sweep_old_log_files(logs_dir: &Path, keep_days: i64) -> usize {
             Ok(d) => d,
             Err(_) => continue,
         };
-        if parsed < cutoff {
-            if let Err(e) = std::fs::remove_file(entry.path()) {
-                eprintln!(
-                    "warning: cannot remove old log {}: {}",
-                    entry.path().display(),
-                    e
-                );
+        dated.push((parsed, entry.path()));
+    }
+    if let Some(newest) = dated.iter().map(|(date, _)| *date).max() {
+        if newest < cutoff {
+            eprintln!(
+                "warning: log sweep skipped: the newest log in {} is from {newest}, over \
+                 {keep_days} days old. The clock may have jumped, or the daemon was stopped \
+                 that long; check the clock",
+                logs_dir.display()
+            );
+            return 0;
+        }
+    }
+    let mut removed = 0usize;
+    for (date, path) in dated {
+        if date < cutoff {
+            if let Err(e) = std::fs::remove_file(&path) {
+                eprintln!("warning: cannot remove old log {}: {}", path.display(), e);
             } else {
                 removed += 1;
             }
@@ -1967,13 +2069,30 @@ mod tests {
     /// "daemon not running".
     #[test]
     fn refresh_defers_socket_loading_but_other_ipc_commands_do_not() {
-        assert!(command_needs_socket(&cli::Commands::Reload));
         assert!(command_needs_socket(&cli::Commands::Dashboard));
+        assert!(
+            !command_needs_socket(&cli::Commands::Reload),
+            "reload takes its socket from its own load"
+        );
         assert!(
             !command_needs_socket(&cli::Commands::Lists {
                 action: cli::ListsAction::Refresh,
             }),
             "refresh resolves its configured socket inside run_update"
+        );
+        assert!(
+            !command_needs_socket(&cli::Commands::Credential {
+                action: cli::CredentialAction::List { json: false },
+            }),
+            "credential verbs resolve their socket after their own load"
+        );
+        assert!(
+            !command_needs_socket(&cli::Commands::Agent {
+                action: cli::AgentAction::Cert {
+                    action: cli::AgentCertAction::Show,
+                },
+            }),
+            "agent verbs resolve their socket after their own load"
         );
     }
 
@@ -2026,21 +2145,6 @@ mod tests {
                 "{argv:?} must exit within the grace"
             );
         }
-    }
-
-    /// The whole text is pinned, so an operator doc that quotes this hint
-    /// word for word cannot drift from it. It names the node bootstrap
-    /// refusal's steps in the same order, and offers safe mode only as a
-    /// way back to control, never to DNS.
-    #[test]
-    fn config_load_hint_names_lint_then_restart_and_no_dns_from_safe_mode() {
-        assert_eq!(
-            CONFIG_LOAD_FAILED_HINT,
-            "\nrun `warden config lint` to see the actionable fixes. Fix the file, then run \
-             `systemctl reset-failed purge-warden` and start the service again. \
-             `warden start --safe-mode` does not bring DNS back: it answers every query with \
-             REFUSED and only gives you CLI and IPC control while you fix the file."
-        );
     }
 
     /// `--lists` is refused rather than silently writing a subscription
@@ -2129,6 +2233,7 @@ mod tests {
         // the logs directory and would be unhappy if we deleted them.
         let dir = tempfile::tempdir().unwrap();
         let today = time::OffsetDateTime::now_utc().date();
+        write_log_at(dir.path(), today); // recent, so the pass counts as a normal one
         write_log_at(dir.path(), today - time::Duration::days(30)); // stale, will go
         std::fs::write(dir.path().join("daemon-stderr.log"), b"panic backtrace").unwrap();
         std::fs::write(dir.path().join("notes.txt"), b"operator note").unwrap();
@@ -2143,6 +2248,22 @@ mod tests {
         assert!(dir.path().join("daemon-stderr.log").exists());
         assert!(dir.path().join("notes.txt").exists());
         assert!(dir.path().join("purge-warden.log.not-a-date").exists());
+    }
+
+    #[test]
+    fn sweep_skips_a_pass_that_would_delete_every_log() {
+        // A clock that jumps past the window puts every file behind the
+        // cutoff at once.
+        let dir = tempfile::tempdir().unwrap();
+        let today = time::OffsetDateTime::now_utc().date();
+        write_log_at(dir.path(), today - time::Duration::days(8));
+        write_log_at(dir.path(), today - time::Duration::days(30));
+        assert_eq!(sweep_old_log_files(dir.path(), 7), 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        // A file exactly `keep_days` old is not past the window.
+        write_log_at(dir.path(), today - time::Duration::days(7));
+        assert_eq!(sweep_old_log_files(dir.path(), 7), 2);
     }
 
     #[test]
@@ -2318,6 +2439,69 @@ mod tests {
         out
     }
 
+    #[test]
+    fn the_failed_send_mute_applies_where_the_line_would_flood() {
+        const MUTE: Option<&str> = Some("hickory_net::udp::udp_stream=error");
+        for (level, rust_log, expected) in [
+            ("info", None, MUTE),
+            ("warn", None, MUTE),
+            ("WARN", None, MUTE),
+            ("bogus", None, MUTE),
+            ("info", Some("warn"), MUTE),
+            ("error", None, None),
+            ("debug", None, None),
+            ("  trace  ", None, None),
+            ("info", Some("hickory_net=warn"), None),
+            ("warn", Some("warn,hickory_net::udp=debug"), None),
+        ] {
+            assert_eq!(
+                udp_send_failure_directive(level, rust_log),
+                expected,
+                "{level} with RUST_LOG {rust_log:?}"
+            );
+        }
+    }
+
+    /// One send through hickory's `UdpStream` that the kernel refuses, for
+    /// the event hickory really emits at its real target. Port 0 is refused.
+    fn fail_one_udp_send() {
+        use futures_util::StreamExt;
+        use hickory_net::runtime::TokioRuntimeProvider;
+        use hickory_net::udp::UdpStream;
+        use hickory_net::DnsStreamHandle;
+        use hickory_proto::op::SerialMessage;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let refused = "127.0.0.1:0".parse().unwrap();
+            let (mut stream, mut handle) =
+                UdpStream::<TokioRuntimeProvider>::with_bound(socket, refused);
+            handle
+                .send(SerialMessage::new(vec![0; 12], refused))
+                .unwrap();
+            // Nothing arrives, so this ends at the timeout, after the send.
+            let _ = tokio::time::timeout(Duration::from_millis(50), stream.next()).await;
+        });
+    }
+
+    /// The target string is checked against the real event, because a wrong
+    /// target would mute nothing and say nothing. `debug` is the control.
+    #[test]
+    fn the_failed_send_line_stops_at_its_real_target() {
+        const TARGET: &str = "hickory_net::udp::udp_stream";
+        let lines = |level| captured_under(build_log_filter(level, None), fail_one_udp_send);
+        let from_target = |seen: Vec<(String, tracing::Level)>| {
+            seen.iter().filter(|(target, _)| target == TARGET).count()
+        };
+        assert_eq!(from_target(lines("debug")), 1, "the control saw no line");
+        assert_eq!(from_target(lines("info")), 0);
+        assert_eq!(from_target(lines("warn")), 0);
+    }
+
     /// The composed filter, not just the directive string: at the
     /// default level a resolver INFO event must be dropped while
     /// warden's own WARN still arrives.
@@ -2358,6 +2542,77 @@ mod tests {
             "debug must not suppress the per-query stream: {seen:?}"
         );
         assert!(seen.iter().any(|(t, _)| t == "purge_warden"), "{seen:?}");
+    }
+
+    // ── rmcp's own lines stay out at every level, unless a RUST_LOG
+    // directive sets the target `rmcp` itself. ──────────────────────
+
+    #[test]
+    fn rmcp_is_muted_unless_rust_log_names_it() {
+        let mute = Some(mcp::RMCP_LOG_DIRECTIVE);
+        assert_eq!(rmcp_directive(None), mute);
+        assert_eq!(rmcp_directive(Some("debug")), mute);
+        assert_eq!(rmcp_directive(Some("warn,hickory_server=info")), mute);
+        assert_eq!(rmcp_directive(Some("rmcp=debug")), None);
+        assert_eq!(rmcp_directive(Some("warn, rmcp=TRACE")), None);
+        assert_eq!(rmcp_directive(Some("rmcp")), None);
+        // A module directive keeps its level under the mute. Anything on
+        // `rmcp` that is not a plain level is no choice for all of rmcp, so
+        // the mute stays.
+        assert_eq!(rmcp_directive(Some("info, rmcp::service=trace")), mute);
+        assert_eq!(rmcp_directive(Some("rmcp=verbose")), mute);
+        assert_eq!(rmcp_directive(Some("rmcp[serve_inner]=debug")), mute);
+        assert_eq!(rmcp_directive(Some("rmcp[{id=1}]=debug")), mute);
+        assert_eq!(rmcp_directive(Some("rmcpx=debug")), mute);
+        assert!(
+            mcp::RMCP_LOG_DIRECTIVE
+                .parse::<tracing_subscriber::filter::Directive>()
+                .is_ok(),
+            "{} must parse as a directive",
+            mcp::RMCP_LOG_DIRECTIVE
+        );
+    }
+
+    /// The composed filter at each level an operator may pick: rmcp's
+    /// lines are dropped and warden's own warning still arrives. Each
+    /// level emits from its own source lines, as above.
+    #[test]
+    fn every_level_keeps_rmcp_out_and_rust_log_can_let_it_in() {
+        let at_info = captured_under(build_log_filter("info", None), || {
+            tracing::warn!(target: "rmcp::service", "response error");
+            tracing::warn!(target: "purge_warden", "refresh refused");
+        });
+        let at_debug = captured_under(build_log_filter("debug", None), || {
+            tracing::debug!(target: "rmcp::service", "received request");
+            tracing::warn!(target: "purge_warden", "refresh refused");
+        });
+        let at_trace = captured_under(build_log_filter("trace", None), || {
+            tracing::trace!(target: "rmcp::service", "new event");
+            tracing::warn!(target: "purge_warden", "refresh refused");
+        });
+        for seen in [at_info, at_debug, at_trace] {
+            assert!(seen.iter().any(|(t, _)| t == "purge_warden"), "{seen:?}");
+            assert!(!seen.iter().any(|(t, _)| t.starts_with("rmcp")), "{seen:?}");
+        }
+        let named = captured_under(build_log_filter("info", Some("rmcp=debug")), || {
+            tracing::debug!(target: "rmcp::service", "received request");
+        });
+        assert!(named.iter().any(|(t, _)| t == "rmcp::service"), "{named:?}");
+        let module = captured_under(
+            build_log_filter("debug", Some("rmcp::service=debug")),
+            || {
+                tracing::debug!(target: "rmcp::service", "received request");
+                tracing::debug!(target: "rmcp::transport", "received body");
+            },
+        );
+        assert!(
+            module.iter().any(|(t, _)| t == "rmcp::service"),
+            "{module:?}"
+        );
+        assert!(
+            !module.iter().any(|(t, _)| t == "rmcp::transport"),
+            "{module:?}"
+        );
     }
 
     // ── Interval flags: only the canonical spelling parses. The

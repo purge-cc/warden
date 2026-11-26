@@ -100,7 +100,7 @@ fn truncate(value: &str, cells: usize, tail: bool) -> String {
 /// Characters that would act on the terminal instead of being shown: C0/C1
 /// controls (ESC starts colour, cursor and title sequences) and the
 /// bidirectional marks and overrides that reorder the rest of a row.
-fn is_terminal_unsafe(c: char) -> bool {
+pub(crate) fn is_terminal_unsafe(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
@@ -130,6 +130,12 @@ pub(crate) fn terminal_safe(value: &str) -> std::borrow::Cow<'_, str> {
     } else {
         value.into()
     }
+}
+
+/// `value` with each line cleaned by [`terminal_safe`]; the line breaks stay.
+pub(crate) fn terminal_safe_lines(value: &str) -> String {
+    let lines: Vec<_> = value.lines().map(terminal_safe).collect();
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -177,6 +183,10 @@ mod tests {
         );
 
         assert_eq!(terminal_safe("a\x1bb\u{2067}"), "a\u{FFFD}b\u{FFFD}");
+        assert_eq!(
+            terminal_safe_lines("a\x1b\nb\u{202E}"),
+            "a\u{FFFD}\nb\u{FFFD}"
+        );
         assert!(matches!(
             terminal_safe("ok"),
             std::borrow::Cow::Borrowed("ok")

@@ -69,7 +69,7 @@ const MAX_TRACKED_BASE_DOMAINS: usize = 100_000;
 /// **ICANN entries only.** These are structural DNS facts: registries
 /// that sell at the third level, so `evil.co.uk` is one registrant's
 /// name and `co.uk` is not. Naming them favours nobody, which is why
-/// CLAUDE.md §Neutrality lists this table as a *legal* site.
+/// the neutrality rule lists this table as a *legal* site.
 ///
 /// # `neutrality-05`: the twelve private-section entries are gone
 ///
@@ -211,7 +211,7 @@ const _: () = assert!(
 ///    them a tunnel. The obvious exact fix, a `HashSet` of seen names per
 ///    bucket, is up to [`MAX_TRACKED_BASE_DOMAINS`] independent jemalloc
 ///    allocations reached from the DNS cache-miss path — the thing
-///    `CLAUDE.md` §Hot path exists to forbid.
+///    the project rules §Hot path exists to forbid.
 /// 2. **Structural bound after.** 8 × `AtomicU64` = 64 B inline per
 ///    bucket, zero heap allocations, `size_of::<SubdomainTracker>()` =
 ///    72 B. At the 100 000-entry cap the map goes from ~7.5 MB (48 B key
@@ -419,7 +419,7 @@ fn is_exempt(domain: &str, exempt: &[CompactString]) -> bool {
 /// `in-addr.arpa` (RFC 1035 §3.5) and `ip6.arpa` (RFC 3596 §2.5) are
 /// protocol structure, not third-party knowledge — the same class as
 /// `RESERVED_TLDS` in the config validator and `HOSTS_SKIP` in the list
-/// parser, and outside what `CLAUDE.md` §Neutrality forbids: that rule
+/// parser, and outside what the neutrality rule forbids: that rule
 /// governs named *services*, and these two names belong to DNS itself.
 ///
 /// Written from scratch because no reusable predicate existed —
@@ -427,7 +427,7 @@ fn is_exempt(domain: &str, exempt: &[CompactString]) -> bool {
 /// the zones in comments and tests.
 ///
 /// **Lives here, not in `dns/handler.rs`,** for a mechanical reason worth
-/// keeping: the handler is one of the four files `CLAUDE.md` §Neutrality
+/// keeping: the handler is one of the four files the neutrality rule
 /// pins at *zero* domain literals outside tests, and its check is a plain
 /// `grep -cE '"[a-z0-9-]+\.[a-z]{2,}"'` that cannot tell an RFC zone from
 /// a vendor name. A legal literal there would still read as a violation
@@ -1089,7 +1089,7 @@ mod tests {
     }
 
     /// `neutrality-05` — the twelve PSL *private*-section entries must
-    /// not come back. Named here, in a test, which per CLAUDE.md
+    /// not come back. Named here, in a test, which per the project rules
     /// §Neutrality is the right place for a vendor name: proving warden
     /// holds no opinion about them.
     #[test]

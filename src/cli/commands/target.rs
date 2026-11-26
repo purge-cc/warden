@@ -1976,9 +1976,11 @@ fn changed_server_policy_fields(write: &PreparedWrite<'_>) -> Vec<String> {
         .flat_map(|table| table.keys())
         .chain(after_server.into_iter().flat_map(|table| table.keys()));
     for key in keys {
-        if !matches!(key.as_str(), "listen" | "log_level" | "tcp_timeout_secs")
-            && before_server.and_then(|table| table.get(key))
-                != after_server.and_then(|table| table.get(key))
+        if !matches!(
+            key.as_str(),
+            "listen" | "log_level" | "tcp_timeout_secs" | "max_in_flight_queries"
+        ) && before_server.and_then(|table| table.get(key))
+            != after_server.and_then(|table| table.get(key))
         {
             sections.push(format!("server.{key}"));
         }

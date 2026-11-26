@@ -18,6 +18,7 @@ PROC_ROOT=${WARDEN_UPGRADE_PROC_ROOT:-/proc}
 # could name tmpfs or a directory another user can rename.
 WORK_ROOT=${WARDEN_UPGRADE_WORK_ROOT:-/var/tmp}
 DNS_SERVER=${WARDEN_UPGRADE_DNS_SERVER:-127.0.0.1}
+DNS_PORT=53
 ALLOW_NAME_EXPLICIT=${WARDEN_UPGRADE_ALLOW_NAME+x}
 BLOCK_NAME_EXPLICIT=${WARDEN_UPGRADE_BLOCK_NAME+x}
 BLOCK_RESPONSE_EXPLICIT=${WARDEN_UPGRADE_BLOCK_RESPONSE+x}
@@ -53,7 +54,7 @@ usage: upgrade_config_gate.sh --binary <candidate-elf> --config <master> [--dry-
 
 Custom health probes require WARDEN_UPGRADE_BLOCK_RESPONSE=zero|nxdomain|refused|soa_nodata.
 By default the allow name must prove a positive answer and the block name must prove the exact
-expected block response for the loopback client. Fully restrictive profiles must explicitly set
+expected block response at the [server].listen address. Fully restrictive profiles must explicitly set
 WARDEN_UPGRADE_HEALTH_CONTRACT=block_all; that contract skips only the positive allow proof.
 WARDEN_UPGRADE_MIGRATION_CHOICES=<absolute path> passes a schema-4 choices file to the v4-to-v5
 check and plan. It must be a regular file owned by root, not group or world writable. Its
@@ -186,12 +187,13 @@ wait_active() {
 # Type=simple reads active as soon as the daemon runs, also when it fails at
 # boot and systemd starts it again after RestartSec, and the daemon binds its
 # listener only at the end of its boot, after its lists load. So only a
-# listener answer while the unit is still active proves the old daemon got
-# past boot. It gets the candidate's health window, at least the recovery one.
-old_answers() {
+# listener answer while the unit is still active proves the daemon got past
+# boot: the old one after a rollback, the candidate after the v4-to-v5
+# finalize. It gets the candidate's health window, at least the recovery one.
+daemon_answers() {
 	local deadline=$((SECONDS + (HEALTH_TIMEOUT > RECOVERY_TIMEOUT ? HEALTH_TIMEOUT : RECOVERY_TIMEOUT)))
 	while unit_active_by "$deadline" "$SERVICE"; do
-		if bounded "$deadline" dig "@$DNS_SERVER" +time=1 +tries=1 +norec localhost >/dev/null 2>&1; then
+		if bounded "$deadline" dig "@$DNS_SERVER" -p "$DNS_PORT" +time=1 +tries=1 +norec localhost >/dev/null 2>&1; then
 			unit_active_by "$deadline" "$SERVICE"; return
 		fi
 		bounded "$deadline" sleep "$RECOVERY_INTERVAL" || return 1
@@ -302,6 +304,26 @@ standalone_by() {
 	out=$(bounded "$1" "$BINARY" --config "$MASTER" config show --section cluster 2>/dev/null) || return 1
 	[[ $'\n'$out$'\n' == *$'\nenabled = false\n'* ]]
 }
+# Set DNS_SERVER and DNS_PORT from [server].listen as the installed old ELF
+# reads it. A wildcard (0.0.0.0 or [::]) is asked at 127.0.0.1: ::1 is not in
+# the default allow_from. Any other answer warns and gives 127.0.0.1 port 53,
+# so nothing from the value reaches dig unchecked. WARDEN_UPGRADE_DNS_SERVER
+# then replaces the address only.
+# Twin of dns_listen in install.sh; change both together.
+listen_target() {
+	local out lines addr=127.0.0.1 port=53 re='^listen = "(\[[0-9A-Fa-f:.]+\]|[0-9.]+):([0-9]{1,5})"$'
+	out=$(bounded "$((SECONDS + RECOVERY_TIMEOUT))" "$BIN_DEST" --config "$MASTER" config show --section server 2>/dev/null) || out=""
+	lines=$(grep '^listen = ' <<<"$out") || lines=""
+	if [[ $lines != *$'\n'* && $lines =~ $re ]]; then
+		addr=${BASH_REMATCH[1]#\[} port=${BASH_REMATCH[2]}
+		addr=${addr%\]}
+		[[ $addr != 0.0.0.0 && $addr != :: ]] || addr=127.0.0.1
+	else
+		echo "upgrade-gate: cannot read [server].listen with the installed ELF; the health checks use port 53" >&2
+	fi
+	DNS_SERVER=${WARDEN_UPGRADE_DNS_SERVER:-$addr} DNS_PORT=$port
+	echo "upgrade-gate: health checks ask $DNS_SERVER port $DNS_PORT"
+}
 # Replace the whole store with the snapshot, which also drops every file the
 # candidate added. Without a snapshot there was no store before the upgrade.
 # The daemon user can rename entries in the state directory, so root writes
@@ -381,7 +403,7 @@ recover() {
 			# start exits, so no single sample proves it runs.
 			bounded "$restore_deadline" systemctl start "$SERVICE" || true
 			old_started=true
-		elif bounded "$restore_deadline" systemctl start "$SERVICE" && wait_active "$restore_deadline" "$SERVICE" && old_answers; then old_started=true; fi
+		elif bounded "$restore_deadline" systemctl start "$SERVICE" && wait_active "$restore_deadline" "$SERVICE" && daemon_answers; then old_started=true; fi
 	fi
 	if ! "$old_started"; then
 		echo "upgrade-gate: RECOVERY REQUIRED: participant containment, rollback, restore, reload, or old-daemon restart was not confirmed; backup timer was not resumed and evidence is preserved." >&2 || :
@@ -538,6 +560,7 @@ if [[ -e $PUB_STORE || -L $PUB_STORE ]] && ! work_root_private "$WORK_ROOT"; the
 	echo "upgrade-gate: publication store snapshot root $WORK_ROOT must be an absolute path of real directories owned by root, each sticky if group or others can write it; nothing was changed." >&2; exit 2
 fi
 echo "upgrade-gate: candidate reports config schema $SCHEMA"
+listen_target
 
 # Entry refusal is non-mutating; capture timer policy before maintenance begins.
 # Schema 5 also accepts a failed old daemon: its swap changes no config, and a
@@ -727,16 +750,16 @@ while :; do
 	before_health_deadline "$deadline" || die "candidate health deadline expired"
 	unit_active_health_by "$deadline" "$SERVICE" || die "candidate daemon became inactive or could not be confirmed during health gate"
 	listener_ok=false; allow_ok=false; block_ok=false
-	if health_probe "$deadline" dig "@$DNS_SERVER" +time=1 +tries=1 +norec localhost >/dev/null; then
+	if health_probe "$deadline" dig "@$DNS_SERVER" -p "$DNS_PORT" +time=1 +tries=1 +norec localhost >/dev/null; then
 		listener_ok=true
 		if [[ $HEALTH_CONTRACT == block_all ]]; then
 			# This is deliberately narrow: a fully restrictive profile still has
 			# to answer locally and prove the configured block response exactly.
 			allow_ok=true
-		elif allow=$(health_probe "$deadline" dig "@$DNS_SERVER" +time=1 +tries=1 "$ALLOW_NAME" A); then
+		elif allow=$(health_probe "$deadline" dig "@$DNS_SERVER" -p "$DNS_PORT" +time=1 +tries=1 "$ALLOW_NAME" A); then
 			allow_response_ok "$allow" && allow_ok=true
 		fi
-		if block=$(health_probe "$deadline" dig "@$DNS_SERVER" +time=1 +tries=1 "$BLOCK_NAME" A); then block_response_ok "$block" && block_ok=true; fi
+		if block=$(health_probe "$deadline" dig "@$DNS_SERVER" -p "$DNS_PORT" +time=1 +tries=1 "$BLOCK_NAME" A); then block_response_ok "$block" && block_ok=true; fi
 	fi
 	if "$listener_ok" && "$allow_ok" && "$block_ok"; then
 		before_health_deadline "$deadline" || die "candidate health deadline expired"
@@ -772,8 +795,8 @@ case $SCHEMA in
 		re='"(already_)?finalized":'
 		[[ $finalize_output =~ $re ]] || die "v4-to-v5 finalize did not confirm receipt $receipt_id"
 		finalized=true
-		if ! bounded "$finalize_deadline" systemctl start "$SERVICE" || ! wait_active "$finalize_deadline" "$SERVICE"; then
-			echo "upgrade-gate: RECOVERY REQUIRED: v4-to-v5 is finalized and has no rollback, but the candidate did not restart. Start $SERVICE and read its journal; the backup timer and .s6-old evidence were left as they are." >&2 || :
+		if ! bounded "$finalize_deadline" systemctl start "$SERVICE" || ! wait_active "$finalize_deadline" "$SERVICE" || ! daemon_answers; then
+			echo "upgrade-gate: RECOVERY REQUIRED: v4-to-v5 is finalized and has no rollback, but the candidate did not restart and answer DNS on $DNS_SERVER port $DNS_PORT. Start $SERVICE and read its journal; the backup timer and .s6-old evidence were left as they are." >&2 || :
 			exit 75
 		fi
 		;;

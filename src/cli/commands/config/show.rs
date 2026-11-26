@@ -22,6 +22,7 @@ use std::path::Path;
 
 use crate::config::cidr::Cidr;
 use crate::config::loader::{self, LoadedConfigV5, ProvenanceMap};
+use crate::config::schema::ConfigV5;
 use crate::config::secrets;
 use crate::config::target_v5::compile_v5_operator_rules;
 use crate::filter::operator_rules::CompileAdmission;
@@ -70,35 +71,12 @@ pub fn run_show(
         return Ok(());
     }
 
+    let rendered = render_config(&loaded.config, section)?;
     match section {
-        None => {
-            // Serialised inside the arm that uses it. Computing it up
-            // front made `--section server` inherit a whole-config
-            // serialisation failure, which inverts what narrowing is for:
-            // the operator reaches for `--section` precisely when the full
-            // dump is unwieldy or broken.
-            let full = toml::to_string_pretty(&loaded.config)
-                .map_err(|e| anyhow::anyhow!("failed to serialise config: {}", e))?;
-            println!("# {}", config_path.display());
-            println!("{full}");
-        }
-        Some(name) => {
-            let value = toml::Value::try_from(&loaded.config)
-                .map_err(|e| anyhow::anyhow!("failed to serialise config: {}", e))?;
-            let table = value
-                .as_table()
-                .ok_or_else(|| anyhow::anyhow!("config did not serialise to a table"))?;
-            let sub = table
-                .get(name)
-                .ok_or_else(|| anyhow::anyhow!("unknown section: {name}"))?;
-            let mut filtered = toml::Table::new();
-            filtered.insert(name.to_string(), sub.clone());
-            let rendered = toml::to_string_pretty(&filtered)
-                .map_err(|e| anyhow::anyhow!("failed to render section: {}", e))?;
-            println!("# {} — section [{}]", config_path.display(), name);
-            println!("{rendered}");
-        }
+        None => println!("# {}", config_path.display()),
+        Some(name) => println!("# {} — section [{}]", config_path.display(), name),
     }
+    println!("{rendered}");
 
     // Print a masked summary of every secret that a
     // blocklist's `auth_token_ref` resolves to. The ref name is already
@@ -109,6 +87,37 @@ pub fn run_show(
     print_secret_mask_footer(config_path, &loaded);
 
     Ok(())
+}
+
+/// The merged config as TOML, whole or one top-level section, with every
+/// hash replaced as `GET /api/config` replaces it.
+fn render_config(config: &ConfigV5, section: Option<&str>) -> anyhow::Result<String> {
+    let config = config.clone().redacted();
+    match section {
+        None => {
+            // Serialised inside the arm that uses it. Computing it up
+            // front made `--section server` inherit a whole-config
+            // serialisation failure, which inverts what narrowing is for:
+            // the operator reaches for `--section` precisely when the full
+            // dump is unwieldy or broken.
+            toml::to_string_pretty(&config)
+                .map_err(|e| anyhow::anyhow!("failed to serialise config: {}", e))
+        }
+        Some(name) => {
+            let value = toml::Value::try_from(&config)
+                .map_err(|e| anyhow::anyhow!("failed to serialise config: {}", e))?;
+            let table = value
+                .as_table()
+                .ok_or_else(|| anyhow::anyhow!("config did not serialise to a table"))?;
+            let sub = table
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("unknown section: {name}"))?;
+            let mut filtered = toml::Table::new();
+            filtered.insert(name.to_string(), sub.clone());
+            toml::to_string_pretty(&filtered)
+                .map_err(|e| anyhow::anyhow!("failed to render section: {}", e))
+        }
+    }
 }
 
 /// After the normal show output, emit one masked line per blocklist that
@@ -559,5 +568,30 @@ servers = ["192.0.2.1:53"]
         assert_eq!(SECRET_MASK, "****");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `config show` masks every hash as `GET /api/config` does, in the
+    /// whole dump and in each section.
+    #[test]
+    fn show_prints_no_hash() {
+        let (_dir, mut loaded) = loaded_fixture();
+        let hashes = ["a1".repeat(32), "b2".repeat(32), "c3".repeat(32)];
+        loaded.config.api.token_hash = Some(hashes[0].clone());
+        loaded.config.cluster.token_hash = Some(hashes[1].clone());
+        let mut entry = toml::Table::new();
+        entry.insert("name".into(), "laptop".into());
+        entry.insert("hash".into(), hashes[2].clone().into());
+        loaded.config.api.credentials.push(entry);
+
+        for section in [None, Some("api"), Some("cluster")] {
+            let out = render_config(&loaded.config, section).unwrap();
+            for hash in &hashes {
+                assert!(!out.contains(hash.as_str()), "{section:?}:\n{out}");
+            }
+            assert!(
+                out.contains(crate::config::schema::REDACTION_PLACEHOLDER),
+                "{section:?}:\n{out}"
+            );
+        }
     }
 }

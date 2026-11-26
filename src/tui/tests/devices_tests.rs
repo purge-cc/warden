@@ -37,6 +37,7 @@ fn mk_mapped(name: &str, ip: &str, owner: Option<&str>) -> MappedDeviceDto {
         hourly_queries: Vec::new(),
         hourly_blocked: None,
         unfiltered: false,
+        mac_drop: None,
     }
 }
 
@@ -884,7 +885,7 @@ fn floor_nested_picker_stays_inside_its_parent_form() {
     );
 }
 
-// rev-2607 (#14): the group-header divider must size its dash fill
+// an internal review (#14): the group-header divider must size its dash fill
 // by display *characters*, not UTF-8 *bytes* — the label comes from
 // operator-supplied owner/department/profile strings.
 #[test]
@@ -2016,6 +2017,47 @@ fn render_mapped_row_filtered_device_no_badge() {
     );
 }
 
+#[test]
+fn dropped_device_shows_the_badge_and_the_card_line() {
+    let badge = "[\u{26a0} DOWNGRADED]";
+    let card_text = |d: &MappedDeviceDto| -> String {
+        mapped_card_lines(d, 0)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let mut dto = mk_mapped("tv", "192.0.2.50", None);
+    assert!(!row_cells_text(&render_mapped_row(&dto, 0))[0].contains("DOWNGRADED"));
+    assert!(!card_text(&dto).contains("Downgraded"));
+
+    dto.mac_drop = Some(crate::ipc::protocol::MacDropDto {
+        reason: crate::ipc::protocol::MacDropReason::NoMac,
+        ip: "192.0.2.50".into(),
+        profile: "adults".into(),
+    });
+    let cells = row_cells_text(&render_mapped_row(&dto, 0));
+    assert!(cells[0].contains(badge), "{:?}", cells[0]);
+    assert!(
+        cells[0].contains("default"),
+        "PROFILE stays: {:?}",
+        cells[0]
+    );
+    let card = card_text(&dto);
+    assert!(
+        card.contains(
+            "Profile    default\nDowngraded queries from 192.0.2.50 get adults: no `mac`"
+        ),
+        "{card}"
+    );
+}
+
 /// Helper: render every cell of a Row to a flat string by
 /// concatenating its spans' content. Test-local — production
 /// code uses ratatui's renderer directly.
@@ -2115,5 +2157,94 @@ fn nested_picker_anchor_follows_the_rendered_focused_field_after_scroll() {
             "anchor must follow the profile row: {label}"
         );
         assert!(anchor.x < 80 && anchor.y < height);
+    }
+}
+
+fn form_shows_mac_warning(form: &DeviceFormState) -> bool {
+    form_body(form, 62)
+        .0
+        .fields
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .contains(crate::config::schema::validator::DEVICE_WITHOUT_MAC_IS_DROPPED)
+}
+
+#[test]
+fn device_form_warns_while_enforcement_would_drop_a_device_with_no_mac() {
+    let mut form = DeviceFormState::new_add().with_mac_enforcement(true);
+    form.ip = "192.0.2.10".into();
+    assert!(form_shows_mac_warning(&form));
+
+    form.mac = "AA:BB:CC:DD:EE:01".into();
+    assert!(!form_shows_mac_warning(&form), "a MAC identifies it");
+
+    form.mac = String::new();
+    form.mac_aliases = "AA:BB:CC:DD:EE:02".into();
+    assert!(!form_shows_mac_warning(&form), "an alias identifies it");
+
+    form.mac_aliases = String::new();
+    form.enforce_device_mac = false;
+    assert!(!form_shows_mac_warning(&form), "enforcement is off");
+}
+
+/// `render_modal` builds the body at `w` and at `w - 1`, so the warning
+/// must not change the row count between the two.
+#[test]
+fn device_form_mac_warning_keeps_one_row_count_at_every_width() {
+    let form = DeviceFormState::new_add().with_mac_enforcement(true);
+    let rows = |width| form_body(&form, width).0.fields.len();
+    assert_eq!(rows(40), rows(66));
+}
+
+#[tokio::test]
+async fn add_and_edit_forms_open_with_the_enforcement_setting() {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    let path = std::path::Path::new("/dev/null");
+    let poller = crate::tui::IpcPoller::new(std::path::Path::new("/tmp/warden-form-mac.sock"));
+    for enforced in [true, false] {
+        let mut app = App::known_standalone_for_test();
+        app.active_leaf = Leaf::Devices;
+        let mut config = crate::config::schema::ConfigV1::default();
+        config.server.enforce_device_mac = enforced;
+        app.loaded_config = Some(crate::config::loader::LoadedConfig {
+            config,
+            master_path: std::path::PathBuf::from("/tmp/dummy.toml"),
+            files_loaded: Vec::new(),
+            total_bytes: 0,
+            provenance: Default::default(),
+            custom_lists: Default::default(),
+        });
+        app.device_view = Some(
+            serde_json::from_value(serde_json::json!({
+                "mapped": [{
+                    "ip": "192.0.2.10", "name": "Laptop", "profile": "default",
+                    "queries": 0, "blocked": 0, "cache_hits": 0,
+                    "last_seen": 0, "online": false,
+                }],
+                "unmapped": [],
+            }))
+            .unwrap(),
+        );
+        app.devices.table_state.select(Some(0));
+        for code in [KeyCode::Char('a'), KeyCode::Enter] {
+            crate::tui::handle_key(
+                &mut app,
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &poller,
+                path,
+            )
+            .await;
+            let Some(DeviceModal::Form(form)) = app.devices.modal.take() else {
+                panic!("{code:?} opens the form");
+            };
+            assert_eq!(form.enforce_device_mac, enforced, "{code:?}");
+        }
     }
 }

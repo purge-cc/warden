@@ -6,8 +6,36 @@ use crate::operator_rules::PersistenceState;
 use crate::tui::modal_form::{self, Action, ActionKind, NoticeSpec, ProseRow, ValueKind};
 use crate::tui::App;
 
+use super::adapter::RetainedPlan;
 use super::controller::PolicyDialog;
 use super::workflow::{RecoveryAction, WorkflowState};
+
+/// The plan's warnings, each wrapped whole. They come before the other
+/// impact rows because the daemon lists them after every member, profile and
+/// recipient row, which can fill one page or more.
+fn warning_rows(plan: &RetainedPlan, more: &str) -> Vec<ProseRow> {
+    let loaded: Vec<&str> = plan
+        .impact_rows
+        .iter()
+        .filter(|row| row.kind == "warning")
+        .map(|row| row.value.as_str())
+        .collect();
+    let mut rows: Vec<ProseRow> = loaded
+        .iter()
+        .flat_map(|value| {
+            crate::tui::text::wrap(&format!("warning: {value}"), modal_form::VERBATIM_WRAP)
+        })
+        .map(|line| ProseRow::emphasis(line, ValueKind::Caution))
+        .collect();
+    let missing = plan.summary.warning_count.saturating_sub(loaded.len());
+    if missing > 0 {
+        rows.push(ProseRow::emphasis(
+            format!("{missing} {more}"),
+            ValueKind::Caution,
+        ));
+    }
+    rows
+}
 
 pub(crate) fn render(frame: &mut Frame, content: Rect, app: &App) {
     let Some(dialog) = app.operator_policy.as_ref() else {
@@ -75,11 +103,15 @@ fn spec(dialog: &PolicyDialog) -> NoticeSpec {
         ),
         WorkflowState::Planned { plan, .. } => {
             let mut prose = prefix_rows(dialog);
+            prose.extend([ProseRow::emphasis(
+                format!("{} operation(s)", plan.summary.operation_count),
+                ValueKind::Identity,
+            )]);
+            prose.extend(warning_rows(
+                plan,
+                "more warning(s) not loaded yet; press n to load more rows",
+            ));
             prose.extend([
-                ProseRow::emphasis(
-                    format!("{} operation(s)", plan.summary.operation_count),
-                    ValueKind::Identity,
-                ),
                 ProseRow::plain(format!(
                     "profiles {} · recipients {} · rules after {}",
                     plan.summary.impacted_profile_count,
@@ -91,6 +123,7 @@ fn spec(dialog: &PolicyDialog) -> NoticeSpec {
             prose.extend(
                 plan.impact_rows
                     .iter()
+                    .filter(|row| row.kind != "warning")
                     .map(|row| ProseRow::plain(format!("{} · {}", row.kind, row.value))),
             );
             NoticeSpec {
@@ -123,7 +156,7 @@ fn spec(dialog: &PolicyDialog) -> NoticeSpec {
             "do not submit a second identity",
             "",
         ),
-        WorkflowState::Outcome { receipt, .. } => {
+        WorkflowState::Outcome { receipt, plan, .. } => {
             let persistence = match receipt.persistence {
                 PersistenceState::Prepared => "prepared",
                 PersistenceState::Committed => "committed",
@@ -131,15 +164,25 @@ fn spec(dialog: &PolicyDialog) -> NoticeSpec {
                 PersistenceState::DurabilityUncertain => "durability uncertain",
             };
             let mut prose = prefix_rows(dialog);
+            prose.extend([ProseRow::emphasis(
+                format!("Persistence · {persistence}"),
+                if receipt.persistence == PersistenceState::Committed {
+                    ValueKind::Editable
+                } else {
+                    ValueKind::Blocking
+                },
+            )]);
+            // The warnings show when the CLI would print them: the change was
+            // committed, or may have been.
+            if matches!(
+                receipt.persistence,
+                PersistenceState::Committed | PersistenceState::DurabilityUncertain
+            ) {
+                if let Some(plan) = plan {
+                    prose.extend(warning_rows(plan, "more warning(s) not shown"));
+                }
+            }
             prose.extend([
-                ProseRow::emphasis(
-                    format!("Persistence · {persistence}"),
-                    if receipt.persistence == PersistenceState::Committed {
-                        ValueKind::Editable
-                    } else {
-                        ValueKind::Blocking
-                    },
-                ),
                 ProseRow::plain(format!("Activation · {}", receipt.activation.state)),
                 ProseRow::plain(format!("Replication · {}", receipt.replication)),
                 ProseRow::plain(format!("Audit · {}", receipt.audit)),

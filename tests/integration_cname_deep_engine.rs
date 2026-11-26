@@ -1,17 +1,18 @@
-//! §4.5 Sprint 2/2 integration tests — CNAME chain deep inspection
+//! §4.5 an earlier release integration tests — CNAME chain deep inspection
 //! engine end-to-end.
 //!
-//! Sprint 1/2 shipped `filter::cname::walk_response` as a pure
+//! an earlier release shipped `filter::cname::walk_response` as a pure
 //! profile-aware walker with 14 unit tests covering the threat
-//! coverage matrix in isolation. Sprint 2/2 wires it into the DNS
+//! coverage matrix in isolation. an earlier release wires it into the DNS
 //! handler at the cache-hit re-check site (M-12 race fix) and the
-//! post-upstream-fetch site, plus emits a `cname_block` audit log
-//! record and a `[CNAME]` Query Log enrichment row on each block.
+//! post-upstream-fetch site, plus a `[CNAME]` Query Log enrichment row
+//! on each block. The `cname_block` audit log record it also wrote is
+//! gone: the query log keeps CNAME blocks.
 //!
 //! These integration tests pin the behaviour at the crate-public
 //! surface, mirroring the splice the handler does on a real cache
 //! hit — same composition pattern as `tests/cache_filter_on_hit.rs`
-//! (which pinned the M-12 wire prior to Sprint 2 typing it). End-to-end
+//! (which pinned the M-12 wire prior to an earlier release typing it). End-to-end
 //! coverage with a live DNS listener lives in the CT smoke matrix on
 //! `the lab host`.
 //!
@@ -156,7 +157,7 @@ fn tail_blocked_chain_trips_with_admin_block_source() {
 
 #[test]
 fn cname_loop_chain_trips_with_cname_loop_source() {
-    // A → B → A loop. Sprint 1 §X decision #2: the visited stack's
+    // A → B → A loop. an earlier release §X decision #2: the visited stack's
     // slot 0 holds the queried apex (alias of the first CNAME record),
     // so cycle detection catches the second hop's target=A. Without
     // that slot, the cycle is invisible to a target-only walker.
@@ -278,7 +279,7 @@ async fn block_path_invalidates_cache_no_poison() {
 
 #[test]
 fn offending_byte_identity_carries_into_audit_label() {
-    // The Sprint 2 audit log record stores `cname_target =
+    // The an earlier release audit log record stores `cname_target =
     // verdict.offending`. The walker case-normalises and strips the
     // trailing dot. This test pins the exact byte sequence the audit
     // log writes — frozen at "tracker.evil.example" lowercase, no

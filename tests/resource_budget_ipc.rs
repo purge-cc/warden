@@ -1,4 +1,4 @@
-//! §4.13 Sprint 1 — end-to-end integration: the resource-budget sampler
+//! §4.13 an earlier release — end-to-end integration: the resource-budget sampler
 //! publishes a snapshot through the shared `ArcSwap` and the IPC `Status`
 //! handler reports it back over a Unix socket.
 //!
@@ -56,6 +56,7 @@ async fn spawn_fixture(tick: Duration, rss_warn_mb: u64) -> Fixture {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -77,7 +78,7 @@ async fn spawn_fixture(tick: Duration, rss_warn_mb: u64) -> Fixture {
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             purge_warden::ipc::socket_server::ListManagerEndpoint::EmptyStable,
         )),
@@ -87,6 +88,9 @@ async fn spawn_fixture(tick: Duration, rss_warn_mb: u64) -> Fixture {
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     };
 
     let server = spawn_ipc_server(socket_path.clone(), Arc::new(state))

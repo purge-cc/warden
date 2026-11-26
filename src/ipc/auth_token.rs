@@ -272,16 +272,6 @@ pub const NO_TOKEN_FILE_MSG: &str =
      /var/lib/purge-warden/token. Run `warden token generate` on the same \
      host as the daemon — it will save the token automatically.";
 
-/// Plain-English message for the "wrong token" case.
-///
-/// Shown when a token is attached but the daemon's verify fails. Usually
-/// means the token was regenerated on the daemon but the CLI is still
-/// holding the old one.
-pub const WRONG_TOKEN_MSG: &str =
-    "the token in /var/lib/purge-warden/token does not match the daemon's. \
-     This usually means the token was regenerated. Run \
-     `warden token regenerate` to create a new matching pair.";
-
 #[cfg(test)]
 mod tests {
     use super::*;

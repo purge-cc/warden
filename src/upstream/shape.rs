@@ -9,7 +9,7 @@
 //! (single source of truth) and the config validator
 //! (`schema::validator::check_upstream_servers`) — they cannot drift.
 //!
-//! **Faithfulness (rev-2606 `rev2606-upstream-server-shape-lint`).** For
+//! **Faithfulness (an internal review `rev2606-upstream-server-shape-lint`).** For
 //! `plain` and `doh` the check is byte-identical to the constructor. For
 //! `dot`/`doq` the constructor additionally *resolves* the hostname (I/O);
 //! lint validates host:port **syntax** only (an `IP:port` literal, or a
@@ -132,8 +132,8 @@ pub fn validate_host_port_server(s: &str) -> Result<(), UpstreamShapeError> {
 /// Dispatch shape validation on the upstream mode. Used by the config
 /// validator to lint primary, fallback, and forwarding-zone server lists
 /// offline. The `doq` arm needs no `cfg` gate — host:port syntax is plain
-/// Rust; the missing-`--features doq` case is a boot concern (`build_upstream`
-/// bails), not a shape one.
+/// Rust; a build without `--features doq` refuses the mode itself in
+/// `check_server_list`, at load, not here.
 pub fn validate_server_shape(mode: UpstreamMode, s: &str) -> Result<(), UpstreamShapeError> {
     match mode {
         UpstreamMode::Plain => validate_plain_server(s).map(|_| ()),

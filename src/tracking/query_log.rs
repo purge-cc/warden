@@ -11,7 +11,8 @@
 //! exceeds it, the file is rotated mid-day to
 //! `query.log.YYYY-MM-DD.N` so the calendar stream stays intact.
 //! Files older than `retention_days` are pruned on every midnight
-//! rotation (names that don't parse as a dated sibling are ignored).
+//! rotation (names that don't parse as a dated sibling are ignored),
+//! except a pass that would delete all of them: see [`prune_old_files`].
 //!
 //! Cabled into the hot path via `StatsEngine::log_query_event`, which is
 //! a no-op when no writer is attached. `start.rs` builds the writer at
@@ -241,6 +242,7 @@ async fn writer_loop(
     let mut buffer: Vec<QueryLogEntry> = Vec::with_capacity(FLUSH_THRESHOLD);
     let flush_interval = Duration::from_secs(1);
     let mut current_day = today_utc();
+    let mut prune_held = false;
 
     loop {
         let entry = tokio::time::timeout(flush_interval, rx.recv()).await;
@@ -316,7 +318,7 @@ async fn writer_loop(
                 );
             }
             rotate_daily(&path, current_day);
-            prune_old_files(&path, retention_days);
+            prune_old_files(&path, retention_days, &mut prune_held);
             current_day = today;
         }
     }
@@ -606,12 +608,34 @@ pub fn migrate_legacy_rotated_files(path: &Path) {
     }
 }
 
+/// The date and size index in what follows `query.log.` in a dated sibling's
+/// name: `YYYY-MM-DD`, index 0, or `YYYY-MM-DD.N` with N all digits. Anything
+/// else is not a log file, such as a snapshot named after a date.
+fn parse_dated_name(rest: &str) -> Option<(time::Date, u32)> {
+    let (date, index) = rest.split_once('.').unwrap_or((rest, "0"));
+    if !index.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let date_fmt = time::macros::format_description!("[year]-[month]-[day]");
+    Some((
+        time::Date::parse(date, &date_fmt).ok()?,
+        index.parse().ok()?,
+    ))
+}
+
 /// Delete `query.log.YYYY-MM-DD*` siblings whose
 /// embedded date is older than `retention_days`. Files whose names
 /// don't parse as a dated sibling of `path` are ignored — a
 /// hand-dropped `query.log.backup` or an operator's `.tar.gz` snapshot
 /// is not touched.
-pub(super) fn prune_old_files(path: &Path, retention_days: u32) {
+///
+/// When even the newest dated file is past retention the pass deletes
+/// nothing: a clock that jumped forward looks exactly like this, and the
+/// files are what an operator needs to investigate it. `held` carries
+/// across passes, so one such episode logs one line. A wrong clock that
+/// stays is only delayed: the next rotation makes a file dated inside
+/// the window, and that pass prunes.
+pub(super) fn prune_old_files(path: &Path, retention_days: u32, held: &mut bool) {
     let Some(parent) = path.parent() else {
         return;
     };
@@ -630,6 +654,7 @@ pub(super) fn prune_old_files(path: &Path, retention_days: u32) {
         Ok(it) => it,
         Err(_) => return,
     };
+    let mut dated: Vec<(time::Date, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
             continue;
@@ -640,16 +665,33 @@ pub(super) fn prune_old_files(path: &Path, retention_days: u32) {
         // The date portion is the first 10 chars; anything after a
         // second `.` is the backstop suffix and is irrelevant for the
         // age test.
-        let date_part = rest.split('.').next().unwrap_or(rest);
-        let date_fmt = time::macros::format_description!("[year]-[month]-[day]");
-        let Ok(date) = time::Date::parse(date_part, &date_fmt) else {
+        let Some((date, _)) = parse_dated_name(rest) else {
             continue;
         };
+        dated.push((date, entry.path()));
+    }
+    if let Some(newest) = dated.iter().map(|(date, _)| *date).max() {
+        if newest < cutoff {
+            if !std::mem::replace(held, true) {
+                tracing::warn!(
+                    %newest,
+                    %today,
+                    retention_days,
+                    "query log prune skipped: every dated file is past retention. The clock may \
+                     have jumped, or nothing was logged for that long. Check the clock; the \
+                     files stay until a newer one appears"
+                );
+            }
+            return;
+        }
+    }
+    *held = false;
+    for (date, file) in dated {
         if date < cutoff {
-            if let Err(e) = std::fs::remove_file(entry.path()) {
+            if let Err(e) = std::fs::remove_file(&file) {
                 tracing::warn!(
                     error = %e,
-                    path = %entry.path().display(),
+                    path = %file.display(),
                     "prune_old_files: rm failed"
                 );
             }
@@ -804,6 +846,12 @@ pub struct QueryLogPage {
     /// TUI resets its page index and says so rather than presenting
     /// unrelated rows as page N.
     pub cursor_stale: bool,
+    /// Timestamp of the first row of the oldest file this reader can
+    /// read: retention and the size backstop delete what came before, so
+    /// a thin page says nothing about traffic before this time. Holes may
+    /// sit inside the files after it: see [`rows_cut_before`]. `None` when
+    /// no file holds a row.
+    pub oldest_kept: Option<String>,
 }
 
 /// What one file's reverse walk yielded, and where to resume inside it.
@@ -1100,10 +1148,11 @@ fn classify_line(
         // pushing a mangled entry nor letting it signal "cross the
         // cutoff" is correct, so the conservative choice is to make it
         // non-load-bearing for the early-termination heuristic.
-        if let Some(ts) = parse_timestamp_epoch(&entry.timestamp) {
-            if ts < cutoff {
-                return LineOutcome::OlderThanCutoff;
-            }
+        let Some(ts) = parse_timestamp_epoch(&entry.timestamp) else {
+            return LineOutcome::Rejected;
+        };
+        if ts < cutoff {
+            return LineOutcome::OlderThanCutoff;
         }
     }
     if !entry_matches_filters(&entry, filters) {
@@ -1132,8 +1181,8 @@ fn classify_line(
 /// and the reverse scan never early-terminated). RFC 3339 accepts
 /// optional subseconds, so this parses both real production output and
 /// the second-precision test fixtures. Uses the `time` crate per
-/// CLAUDE.md common-pitfalls ("don't use chrono").
-fn parse_timestamp_epoch(ts: &str) -> Option<i64> {
+/// the project rules common-pitfalls ("don't use chrono").
+pub(crate) fn parse_timestamp_epoch(ts: &str) -> Option<i64> {
     time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
         .ok()
         .map(|odt| odt.unix_timestamp())
@@ -1392,7 +1441,8 @@ impl AdvancedFilter {
 }
 
 fn entry_matches_filters(e: &QueryLogEntry, filters: &QueryLogFilters) -> bool {
-    if filters.blocked_only && e.result != "BLOCKED" {
+    // The rows `log_mode = blocked_only` keeps; the entry has no `blocked` bool.
+    if filters.blocked_only && !matches!(e.result.as_str(), "BLOCKED" | "REFUSED" | "RRL_DROP") {
         return false;
     }
     if let Some(client) = filters.client.as_ref() {
@@ -1431,7 +1481,8 @@ fn entry_matches_filters(e: &QueryLogEntry, filters: &QueryLogFilters) -> bool {
 /// The returned `QueryLogFileState` describes the *current* file: `Ok`
 /// if it was read successfully (even if empty), `Missing` if it
 /// doesn't exist yet (fresh install), `Unreadable` on any other I/O
-/// error. The TUI's empty-state renderer reads this directly.
+/// error. The TUI's empty-state renderer reads this directly. The last
+/// item is [`QueryLogPage::oldest_kept`].
 pub fn read_log_entries_with_state(
     path: &Path,
     limit: usize,
@@ -1440,10 +1491,14 @@ pub fn read_log_entries_with_state(
     domain_filter: Option<&str>,
     retention_days: u32,
     cutoff_epoch: Option<i64>,
-) -> (Vec<QueryLogEntry>, crate::ipc::protocol::QueryLogFileState) {
+) -> (
+    Vec<QueryLogEntry>,
+    crate::ipc::protocol::QueryLogFileState,
+    Option<String>,
+) {
     let filters = QueryLogFilters::new(client_filter, blocked_only, domain_filter, cutoff_epoch);
     let page = read_log_page(path, limit, &filters, retention_days, None);
-    (page.entries, page.file_state)
+    (page.entries, page.file_state, page.oldest_kept)
 }
 
 /// Read one page of the query log, resuming from `cursor` when given.
@@ -1557,7 +1612,51 @@ pub fn read_log_page(
         file_state: primary_state.unwrap_or_else(|| probe_file_state(path)),
         next_cursor,
         cursor_stale,
+        // The end of the chain is the oldest file this reader can reach,
+        // whatever the page stopped at. A file with no usable row gives
+        // way to the next newer one, so this is one short read unless
+        // the oldest file is empty.
+        oldest_kept: chain.iter().rev().find_map(|f| first_row_timestamp(f)),
     }
+}
+
+/// Timestamp of the first row left in the newest date the size limit cut:
+/// the first row of `.1` of the newest date that has the suffix `max_files`,
+/// as [`rotate_on_size_backstop`] deletes only once every suffix is used.
+/// `None` when no date has it. With `max_files` at 0 nothing is deleted, and
+/// a name with no suffix, index 0, is no mark.
+///
+/// A date that filled the last suffix exactly reads as cut.
+/// A changed `query_log_max_files` can miss an older hole.
+pub(crate) fn rows_cut_before(
+    path: &Path,
+    retention_days: u32,
+    max_files: usize,
+) -> Option<String> {
+    if max_files == 0 {
+        return None;
+    }
+    let prefix = format!("{}.", path.file_name()?.to_str()?);
+    let siblings = dated_siblings_newest_first(path, retention_days);
+    let date = siblings.iter().find_map(|file| {
+        let rest = file.file_name()?.to_str()?.strip_prefix(&prefix)?;
+        let (date, index) = parse_dated_name(rest)?;
+        (usize::try_from(index) == Ok(max_files)).then_some(date)
+    })?;
+    first_row_timestamp(&daily_path(path, date, Some(1)))
+}
+
+/// `timestamp` of the first usable row in the first 8 KiB of `path`, a
+/// size that holds several rows. A row needs a time that parses, so a
+/// caller can compare it with a window.
+fn first_row_timestamp(path: &Path) -> Option<String> {
+    let mut head = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(8 * 1024).read_to_end(&mut head).ok()?;
+    head.split(|&byte| byte == b'\n').find_map(|line| {
+        let entry: QueryLogEntry = serde_json::from_slice(line).ok()?;
+        parse_timestamp_epoch(&entry.timestamp).map(|_| entry.timestamp)
+    })
 }
 
 /// `st_ino` of `path`, or `None` if it cannot be stat'd.
@@ -1589,9 +1688,7 @@ fn parse_sibling_date(primary: &Path, sibling: &Path) -> Option<time::Date> {
     let stem = primary.file_name()?.to_str()?;
     let name = sibling.file_name()?.to_str()?;
     let rest = name.strip_prefix(&format!("{stem}."))?;
-    let date_part = rest.split('.').next()?;
-    let fmt = time::macros::format_description!("[year]-[month]-[day]");
-    time::Date::parse(date_part, &fmt).ok()
+    parse_dated_name(rest).map(|(date, _)| date)
 }
 
 /// Return dated siblings of `path` (shape `query.log.YYYY-MM-DD` or
@@ -1613,8 +1710,7 @@ fn dated_siblings_newest_first(path: &Path, retention_days: u32) -> Vec<PathBuf>
         Ok(e) => e,
         Err(_) => return Vec::new(),
     };
-    let date_fmt = time::macros::format_description!("[year]-[month]-[day]");
-    let mut dated: Vec<(time::Date, u32, PathBuf)> = Vec::new();
+    let mut dated: Vec<(time::Date, Option<std::time::SystemTime>, u32, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
             continue;
@@ -1625,18 +1721,22 @@ fn dated_siblings_newest_first(path: &Path, retention_days: u32) -> Vec<PathBuf>
         // Date part is always the first 10 chars of `rest`; anything
         // after a second `.` is the backstop index (for tie-breaking
         // within a day).
-        let mut parts = rest.splitn(2, '.');
-        let date_part = parts.next().unwrap_or("");
-        let suffix_part = parts.next();
-        let Ok(date) = time::Date::parse(date_part, &date_fmt) else {
+        let Some((date, suffix_idx)) = parse_dated_name(rest) else {
             continue;
         };
-        let suffix_idx: u32 = suffix_part.and_then(|s| s.parse().ok()).unwrap_or(0);
-        dated.push((date, suffix_idx, entry.path()));
+        let mtime = entry.metadata().and_then(|m| m.modified()).ok();
+        dated.push((date, mtime, suffix_idx, entry.path()));
     }
-    // Newest-first. For the same date, higher backstop suffix is
-    // newer (the writer uses next-available-suffix within a day).
-    dated.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    // Newest-first. Within a date the mtime decides: the writer never
+    // appends to a renamed file, so it is the time of the last line. The
+    // suffix cannot: `query.log.DATE` holds the newest part of the day
+    // and a collision file `query.log.DATE.N` is newer still, while the
+    // size files count up from the oldest. It only settles equal mtimes.
+    dated.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
     // Window by distinct DATES, not file count: a single day can own
     // several size-backstop siblings
     // (`query.log.DATE`, `query.log.DATE.1`, …). Truncating at
@@ -1648,7 +1748,7 @@ fn dated_siblings_newest_first(path: &Path, retention_days: u32) -> Vec<PathBuf>
     let mut kept = Vec::new();
     let mut days_seen = 0u32;
     let mut last_date: Option<time::Date> = None;
-    for (date, _suffix, path) in dated {
+    for (date, _mtime, _suffix, path) in dated {
         if last_date != Some(date) {
             if days_seen >= retention_days {
                 break;

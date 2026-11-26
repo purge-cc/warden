@@ -30,21 +30,71 @@
 //! answer means opposite things to the two callers. The shared strings are
 //! frozen and untouched.
 //!
-//! Exit codes: [`SUCCESS`] when the daemon reloaded, [`FAILURE`] otherwise
-//! (unreachable, no token, or refused) — a reload that did not happen is a
-//! failed operation, not information.
+//! Exit codes: [`SUCCESS`] when the daemon reloaded, [`FAILURE`] when it
+//! did not (unreachable, no token, or refused) — a reload that did not
+//! happen is a failed operation, not information — [`CONFIG`] when the
+//! config did not load, so nothing was sent, and `EXIT_PENDING` (5) when
+//! the daemon took the reload but its outcome is not known yet.
 
 use std::path::Path;
+use std::time::Duration;
 
+use time::OffsetDateTime;
+
+use super::credential::cannot_load;
 use super::ipc_reload::{attempt_reload, ReloadOutcome};
-use crate::cli::exit_codes::{FAILURE, SUCCESS};
+use crate::cli::exit_codes::{CONFIG, FAILURE, SUCCESS};
+use crate::config::loader;
+use crate::tui::text::terminal_safe;
+
+/// The reload may still apply: it was running when the daemon stopped
+/// waiting, or its reply was lost. The same 5 as the custom-list verbs'
+/// "committed but not active yet".
+const EXIT_PENDING: i32 = 5;
+
+/// How long a reload waits for the config, past which another writer holds
+/// it. The IPC exchange can take 40 s, and `ExecReload=` has 45 s on Fedora.
+const CONFIG_WAIT: Duration = Duration::from_secs(3);
 
 /// Entry point for the `warden reload` subcommand. Returns the intended
 /// process exit code; `main.rs` translates it via
 /// [`crate::cli::exit_codes::exit_with`].
-pub async fn run(socket_path: &Path) -> anyhow::Result<i32> {
+///
+/// The socket comes from this one load. A config that does not load sends
+/// nothing: the fallback socket of the other IPC verbs may belong to another
+/// daemon. Neither does a load that outlasts [`CONFIG_WAIT`], whose thread
+/// ends with the process.
+pub async fn run(config_path: &Path, now: OffsetDateTime) -> anyhow::Result<i32> {
+    let path = config_path.to_owned();
+    let load = tokio::task::spawn_blocking(move || loader::load_current_config(&path, now));
+    let Ok(loaded) = tokio::time::timeout(CONFIG_WAIT, load).await else {
+        eprintln!(
+            "cannot reload: the config did not load within {} s, so the reload did not run. \
+             Another writer probably holds the config lock: close any open `warden config \
+             edit`, then run this again.",
+            CONFIG_WAIT.as_secs()
+        );
+        return Ok(FAILURE);
+    };
+    match loaded? {
+        Ok(loaded) => reload_at(&loaded.config.socket.path).await,
+        Err(errs) => {
+            eprintln!("cannot reload: {}", cannot_load(config_path, errs));
+            Ok(CONFIG)
+        }
+    }
+}
+
+/// Reload the daemon on `socket_path` and report the outcome.
+async fn reload_at(socket_path: &Path) -> anyhow::Result<i32> {
     let outcome = attempt_reload(socket_path).await;
-    report_standalone_reload(&outcome);
+    let message = standalone_message(&outcome, socket_path);
+    // Failures go to stderr so `warden reload >/dev/null` still shows them.
+    if matches!(outcome, ReloadOutcome::Reloaded) {
+        println!("{message}");
+    } else {
+        eprintln!("{message}");
+    }
     Ok(exit_code_for(&outcome))
 }
 
@@ -55,7 +105,10 @@ pub async fn run(socket_path: &Path) -> anyhow::Result<i32> {
 /// message is the whole contract here.
 fn exit_code_for(outcome: &ReloadOutcome) -> i32 {
     match outcome {
-        ReloadOutcome::Reloaded => SUCCESS,
+        ReloadOutcome::Reloaded
+        | ReloadOutcome::ReloadedWithoutApi(_)
+        | ReloadOutcome::ReloadedNeedsRestart(_) => SUCCESS,
+        ReloadOutcome::Pending => EXIT_PENDING,
         ReloadOutcome::DaemonUnreachable
         | ReloadOutcome::NoToken { .. }
         | ReloadOutcome::ReloadFailed(_) => FAILURE,
@@ -65,42 +118,43 @@ fn exit_code_for(outcome: &ReloadOutcome) -> i32 {
 /// Operator feedback for a *standalone* reload.
 ///
 /// Deliberately NOT [`super::ipc_reload::report_reload_outcome`]: these
-/// four strings describe a reload that was the whole operation, where that
-/// one describes a courtesy reload after a write. See the module docs.
-/// Failures go to stderr so `warden reload >/dev/null` still shows them.
-fn report_standalone_reload(outcome: &ReloadOutcome) {
+/// strings describe a reload that was the whole operation, where that one
+/// describes a courtesy reload after a write. See the module docs.
+fn standalone_message(outcome: &ReloadOutcome, socket_path: &Path) -> String {
     match outcome {
-        ReloadOutcome::Reloaded => {
-            println!("daemon reloaded — config and lists are live");
+        ReloadOutcome::Reloaded => "daemon reloaded — config and lists are live".into(),
+        ReloadOutcome::ReloadedWithoutApi(msg) => {
+            format!("daemon reloaded, but the API is down and retrying ({msg})")
         }
-        ReloadOutcome::DaemonUnreachable => {
-            eprintln!(
-                "cannot reload: the daemon is not running. Nothing was reloaded — \
-                 start it with `systemctl start purge-warden` (or `warden start`)."
-            );
+        ReloadOutcome::ReloadedNeedsRestart(msg) => {
+            format!("daemon reloaded — config and lists are live. {msg}")
         }
+        ReloadOutcome::Pending => "reload still running: the daemon took the request but has \
+             not reported the outcome yet, and it may still apply. Check `warden status` or \
+             `warden audit tail` before you reload again."
+            .into(),
+        ReloadOutcome::DaemonUnreachable => format!(
+            "cannot reload: nothing answered on {}, so nothing was reloaded. The daemon is \
+             stopped, still starting, or listening on another path. Start it with `systemctl \
+             start purge-warden` (or `warden start`), or wait for it to finish starting. After \
+             a change to `[socket] path`, run `systemctl restart purge-warden`.",
+            terminal_safe(&socket_path.display().to_string())
+        ),
         ReloadOutcome::NoToken { io_error } => {
-            eprintln!(
+            let mut message = String::from(
                 "cannot reload: no admin token is available to authenticate the \
-                 request. Run `warden token generate`, or `systemctl reload \
-                 purge-warden` to pick up the on-disk config (SIGHUP is \
-                 unauthenticated, so it works without a token)."
+                 request. Run `systemctl reload purge-warden` to pick up the \
+                 on-disk config: it runs as the daemon user, which needs no token.",
             );
             if let Some(e) = io_error {
-                eprintln!("  (token file present but unreadable: {e})");
+                message.push_str(&format!("\n  (token file present but unreadable: {e})"));
             }
+            message
         }
-        ReloadOutcome::ReloadFailed(msg) => {
-            eprintln!(
-                "reload refused by the daemon ({msg}). The running config is \
-                 unchanged. Check `journalctl -u purge-warden`. If it shows \
-                 `reload requires daemon restart`, only `systemctl restart \
-                 purge-warden` applies the change: `systemctl reload` is refused \
-                 the same way. Otherwise try `systemctl reload purge-warden` — it \
-                 enters the same reload through SIGHUP instead of IPC. A restart \
-                 stops DNS until the lists reload."
-            );
-        }
+        ReloadOutcome::ReloadFailed(msg) => format!(
+            "reload refused by the daemon ({msg}). {}",
+            super::ipc_reload::reload_failed_advice(msg)
+        ),
     }
 }
 
@@ -112,18 +166,19 @@ mod tests {
     /// The headline fix: a reload that did not happen must not exit 0.
     ///
     /// The socket is absent, so the classifier yields
-    /// `DaemonUnreachable` (or `NoToken`, if the running user has no
-    /// token file — either way the reload did not happen). Both map to
-    /// [`FAILURE`]. Previously the wrapper returned `Ok(())`
-    /// unconditionally and a systemd `ExecReload=` or a deploy script
-    /// read "reloaded" from a daemon that was not running.
+    /// `DaemonUnreachable` with or without a token file, and the reload
+    /// did not happen. That maps to [`FAILURE`]. Previously the wrapper
+    /// returned `Ok(())` unconditionally and a systemd `ExecReload=` or a
+    /// deploy script read "reloaded" from a daemon that was not running.
     #[tokio::test]
     async fn reload_exits_non_zero_when_the_daemon_is_not_running() {
         let dir = tempfile::tempdir().unwrap();
         let fake_socket: PathBuf = dir.path().join("absent.sock");
         assert!(!fake_socket.exists());
 
-        let code = run(&fake_socket).await.expect("wrapper must not error");
+        let code = reload_at(&fake_socket)
+            .await
+            .expect("wrapper must not error");
         assert_eq!(
             code, FAILURE,
             "a reload against a dead daemon reported success"
@@ -139,12 +194,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake_socket = dir.path().join("missing.sock");
         let direct = attempt_reload(&fake_socket).await;
-        assert!(matches!(
-            direct,
-            ReloadOutcome::DaemonUnreachable | ReloadOutcome::NoToken { .. }
-        ));
+        assert!(matches!(direct, ReloadOutcome::DaemonUnreachable));
         // ...and the wrapper agrees with the classifier it delegates to.
-        assert_eq!(run(&fake_socket).await.unwrap(), exit_code_for(&direct));
+        assert_eq!(
+            reload_at(&fake_socket).await.unwrap(),
+            exit_code_for(&direct)
+        );
     }
 
     /// The whole point of the split: only an actual reload is success.
@@ -154,6 +209,7 @@ mod tests {
     #[test]
     fn only_an_actual_reload_is_success() {
         assert_eq!(exit_code_for(&ReloadOutcome::Reloaded), SUCCESS);
+        assert_eq!(exit_code_for(&ReloadOutcome::Pending), EXIT_PENDING);
         assert_eq!(exit_code_for(&ReloadOutcome::DaemonUnreachable), FAILURE);
         assert_eq!(
             exit_code_for(&ReloadOutcome::NoToken { io_error: None }),
@@ -163,6 +219,69 @@ mod tests {
             exit_code_for(&ReloadOutcome::ReloadFailed("boom".into())),
             FAILURE
         );
+    }
+
+    /// Each code goes with the text that explains it: applied, refused with
+    /// the daemon's reason, and still running.
+    #[test]
+    fn each_exit_code_pairs_with_its_text() {
+        let reason = "reload rejected: reload requires daemon restart for runtime sections: cache";
+        let cases = [
+            (ReloadOutcome::Reloaded, SUCCESS, "daemon reloaded"),
+            (
+                ReloadOutcome::ReloadedWithoutApi("API listener not started: port in use".into()),
+                SUCCESS,
+                "API listener not started: port in use",
+            ),
+            (ReloadOutcome::ReloadFailed(reason.into()), FAILURE, reason),
+            (ReloadOutcome::Pending, EXIT_PENDING, "reload still running"),
+        ];
+        for (outcome, code, text) in cases {
+            assert_eq!(exit_code_for(&outcome), code, "{outcome:?}");
+            let message = standalone_message(&outcome, Path::new("control.sock"));
+            assert!(message.contains(text), "{message}");
+            assert!(
+                !message.contains("running config is unchanged"),
+                "{message}"
+            );
+        }
+        let refused = standalone_message(
+            &ReloadOutcome::ReloadFailed(reason.into()),
+            Path::new("control.sock"),
+        );
+        assert!(
+            refused.contains("systemctl restart purge-warden") && !refused.contains("SIGHUP"),
+            "{refused}"
+        );
+    }
+
+    /// No answer on the socket proves no cause: the daemon may be stopped,
+    /// still starting, or listening on the path it started with.
+    #[test]
+    fn an_unanswered_socket_names_every_cause() {
+        let socket = Path::new("/run/example/control.sock");
+        let message = standalone_message(&ReloadOutcome::DaemonUnreachable, socket);
+        for text in [
+            "/run/example/control.sock",
+            "nothing was reloaded",
+            "stopped",
+            "still starting",
+            "listening on another path",
+            "`systemctl restart purge-warden`",
+        ] {
+            assert!(message.contains(text), "{message}");
+        }
+        assert!(!message.contains("is not running"), "{message}");
+    }
+
+    #[test]
+    fn a_missing_token_points_to_systemctl_reload() {
+        let m = standalone_message(
+            &ReloadOutcome::NoToken { io_error: None },
+            Path::new("/run/purge-warden/ipc.sock"),
+        );
+        assert!(m.contains("Run `systemctl reload purge-warden`"), "{m}");
+        assert!(!m.contains("token generate"), "{m}");
     }
 
     /// The separation this module protects. `warden reload` must
@@ -183,7 +302,7 @@ mod tests {
         // wrong reason — and the module docs deliberately *quote* the
         // post-write strings to explain why they are wrong here.
         let body = source
-            .split_once("fn report_standalone_reload")
+            .split_once("fn standalone_message")
             .expect("reporter must exist")
             .1
             .split_once("\n}\n")

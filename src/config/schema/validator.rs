@@ -8,7 +8,7 @@
 //! handles everything the type system cannot express on its own.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use time::OffsetDateTime;
 
@@ -25,8 +25,8 @@ use super::id::Id;
 use super::label::{Label, LabelKind};
 use super::retired::{RetiredEntry, RetiredType};
 use super::{
-    ClusterRole, ConfigV1, ScheduleTargetType, REPLICATED_BUT_ALLOWED_IN_A_SECONDARY_MASTER,
-    REPLICATED_SECTIONS, SCHEMA_VERSION_V1,
+    ClusterRole, ConfigV1, Device, ScheduleTargetType,
+    REPLICATED_BUT_ALLOWED_IN_A_SECONDARY_MASTER, REPLICATED_SECTIONS, SCHEMA_VERSION_V1,
 };
 use crate::config::loader::{is_cluster_drop_in, ProvenanceMap};
 use crate::config::settings::UpstreamMode;
@@ -195,9 +195,15 @@ pub fn validate_collect_for_schema(
             ErrorContext::new(error).with_entity("node"),
         ));
     }
-    check_cluster(config, &mut errs);
+    check_cluster(config, &mut errs, warns);
     check_secondary_master_is_policy_free(config, provenance, &mut errs);
     check_api(config, &mut errs, warns);
+    // Push only: the agent-access hub logs each bad entry when the daemon loads the set.
+    let (_, credential_issues) =
+        crate::mcp::credential::parse_entries(&config.api.credentials, now);
+    credential_issues
+        .iter()
+        .for_each(|issue| warns.push(issue.to_string()));
     check_group_priority_conflicts(config, &mut errs);
     check_profile_list_coverage(config, warns);
     check_blocklist_base_trust(config, &mut errs, warns);
@@ -409,13 +415,23 @@ fn check_server_defaults(
         ));
     }
     // Scalar gates on the daemon-startup fields. A zero TCP timeout
-    // expires every TCP query instantly; port 0 binds a kernel-chosen
-    // ephemeral port — clients can never be pointed at it.
+    // expires every TCP query instantly; a zero query bound drops every UDP
+    // query; port 0 binds a kernel-chosen ephemeral port — clients can never
+    // be pointed at it.
     if config.server.tcp_timeout_secs == 0 {
         errs.push(ConfigError::ValidationFailed(
             ErrorContext::new("server.tcp_timeout_secs must be >= 1 (got 0)".to_string())
                 .with_entity("server.tcp_timeout_secs")
                 .with_suggestion("set server.tcp_timeout_secs = 10 (the default) or drop the key"),
+        ));
+    }
+    if config.server.max_in_flight_queries == 0 {
+        errs.push(ConfigError::ValidationFailed(
+            ErrorContext::new("server.max_in_flight_queries must be >= 1 (got 0)".to_string())
+                .with_entity("server.max_in_flight_queries")
+                .with_suggestion(
+                    "set server.max_in_flight_queries = 256 (the default) or drop the key",
+                ),
         ));
     }
     if config.server.listen.port() == 0 {
@@ -707,7 +723,7 @@ pub const SECURITY_TUNNELING_WINDOW_ZERO: &str =
 ///    an operator at a list here would send them somewhere that cannot
 ///    produce the behaviour they just asked for.
 ///
-/// Names no provider, by construction — CLAUDE.md §Neutrality applies to
+/// Names no provider, by construction — the neutrality rule applies to
 /// frozen strings too.
 pub const ANTI_BYPASS_ENABLED_NO_DOMAINS: &str =
     "[anti_bypass] enabled = true but has no domains to block — \
@@ -752,7 +768,7 @@ pub fn anti_bypass_has_no_domain_source(config: &ConfigV1) -> bool {
 /// and tunneling detection — the three things they were switching off
 /// when they reached for it.
 ///
-/// Names no provider, by construction — CLAUDE.md §Neutrality binds
+/// Names no provider, by construction — the neutrality rule binds
 /// frozen strings too.
 pub const SECURITY_DISABLED_DROPS_ANTI_BYPASS: &str =
     "[security] enabled = false switches off every security sub-checker, \
@@ -1282,6 +1298,12 @@ pub const UPSTREAM_FALLBACK_SERVERS_EMPTY: &str =
      never take over. Remove the [upstream.fallback] table or list at least \
      one server.";
 
+/// A list in mode `doq` on a build without DNS-over-QUIC, which could not
+/// start it.
+pub const UPSTREAM_DOQ_NOT_BUILT: &str =
+    "this build has no DNS-over-QUIC; choose plain, doh or dot, or run a build with the doq \
+     feature";
+
 /// A `[[forwarding]]` zone with no `servers`. The zone drops every matching
 /// query; the constructor bails at boot. Frozen (pinned by
 /// `tests/frozen_strings_rev2606_upstream.rs`).
@@ -1359,9 +1381,10 @@ fn check_upstream_servers(config: &ConfigV1, errs: &mut Vec<ConfigError>) {
     }
 }
 
-/// Non-empty + per-entry shape for one upstream server list. `entity` is the
-/// TOML path used in the error's `for <entity>` decoration; `empty_msg` is the
-/// frozen emptiness string for this list.
+/// Non-empty + per-entry shape for one upstream server list, and a mode
+/// this build can run. `entity` is the TOML path used in the error's
+/// `for <entity>` decoration; `empty_msg` is the frozen emptiness string for
+/// this list.
 fn check_server_list(
     mode: UpstreamMode,
     servers: &[String],
@@ -1374,6 +1397,12 @@ fn check_server_list(
             ErrorContext::new(empty_msg.to_string()).with_entity(entity.to_string()),
         ));
         return;
+    }
+    if mode == UpstreamMode::Doq && !cfg!(feature = "doq") {
+        errs.push(ConfigError::ValidationFailed(
+            ErrorContext::new(format!("{entity} ({mode}): {UPSTREAM_DOQ_NOT_BUILT}"))
+                .with_entity(entity.to_string()),
+        ));
     }
     for (i, s) in servers.iter().enumerate() {
         if let Err(e) = crate::upstream::shape::validate_server_shape(mode, s) {
@@ -1441,6 +1470,17 @@ pub const CLUSTER_SECONDARY_REQUIRES_PEER: &str =
 pub const CLUSTER_ALLOW_PEER_INVALID_CIDR: &str =
     "cluster: `allow_peer` entry '{entry}' is not a valid CIDR ({reason}). \
      Use forms like 10.10.1.94/32 or 10.10.1.0/24.";
+
+/// An `allow_peer` entry with host bits below its prefix, such as
+/// `10.10.1.94/8`: the parser masks them, so the entry admits the whole
+/// network, not the one host it names. A warning, not an error, so a
+/// config that loaded before still loads. `{index}`, `{entry}` and
+/// `{network}` (the masked network) are substituted at construction.
+/// Frozen (the template).
+pub const CLUSTER_ALLOW_PEER_HOST_BITS: &str =
+    "cluster.allow_peer[{index}] '{entry}' has host bits set below its prefix, \
+     so it admits all of {network}. Write the network address or a single host \
+     (/32 for IPv4, /128 for IPv6).";
 
 /// `role = "secondary"` but `peer` is not an acceptable URL.
 /// `{peer}`/`{reason}` substituted at construction.
@@ -1622,8 +1662,9 @@ fn policy_arrives_from_a_primary(config: &ConfigV1) -> bool {
 ///   needs a primary to poll).
 /// - every `allow_peer` entry must parse as a CIDR — it gates a
 ///   defence-in-depth network check; malformed entries are rejected here
-///   so they never reach that code path.
-fn check_cluster(config: &ConfigV1, errs: &mut Vec<ConfigError>) {
+///   so they never reach that code path. An entry with host bits below
+///   its prefix only warns.
+fn check_cluster(config: &ConfigV1, errs: &mut Vec<ConfigError>, warns: &mut AuditWarnings) {
     let cluster = &config.cluster;
 
     if cluster.enabled {
@@ -1729,15 +1770,26 @@ fn check_cluster(config: &ConfigV1, errs: &mut Vec<ConfigError>) {
     }
 
     for (i, entry) in cluster.allow_peer.iter().enumerate() {
-        if let Err(reason) = Cidr::parse(entry) {
-            errs.push(ConfigError::ValidationFailed(
+        match Cidr::parse(entry) {
+            Err(reason) => errs.push(ConfigError::ValidationFailed(
                 ErrorContext::new(
                     CLUSTER_ALLOW_PEER_INVALID_CIDR
                         .replace("{entry}", entry)
                         .replace("{reason}", &reason),
                 )
                 .with_entity(format!("cluster.allow_peer[{i}]")),
-            ));
+            )),
+            Ok(network) if Cidr::input_has_host_bits(entry) => {
+                let msg = CLUSTER_ALLOW_PEER_HOST_BITS
+                    .replace("{index}", &i.to_string())
+                    .replace("{entry}", entry)
+                    .replace("{network}", &network.to_string());
+                if warns.emit() {
+                    tracing::warn!(target: "audit", "{msg}");
+                }
+                warns.push(msg);
+            }
+            Ok(_) => {}
         }
     }
 }
@@ -1764,6 +1816,42 @@ pub const API_TLS_PAIR_INCOMPLETE: &str =
     "api: `tls_cert` and `tls_key` must be set together — with only one, \
      the server silently falls back to plain HTTP.";
 
+/// An `api.allow_from` entry is not a valid CIDR, so the `/mcp` source
+/// gate could not apply it. `{entry}`/`{reason}` substituted at
+/// construction.
+pub const API_ALLOW_FROM_INVALID: &str =
+    "api: `allow_from` entry '{entry}' is not a valid CIDR ({reason}). \
+     Use forms like 192.168.1.0/24 or 10.10.1.94/32.";
+
+/// An `api.allow_from` entry is a /0 in either family, or an IPv6 block
+/// that contains `::ffff:0:0/96`, which names the whole IPv4 space in the
+/// mapped form. Two /1 halves still pass: the check refuses these two
+/// shapes, not every list that adds up to a whole family. `{entry}`
+/// substituted at construction.
+pub const API_ALLOW_FROM_TOO_WIDE: &str =
+    "api: `allow_from` entry '{entry}' is a /0 or an IPv6 block that \
+     contains ::ffff:0:0/96 (all of IPv4 in the mapped form); neither is \
+     accepted for `/mcp`. List the local subnet instead, e.g. \
+     192.168.1.0/24.";
+
+/// An `api.allow_from` entry has host bits below its prefix, so it names
+/// a wider block than its address suggests: `192.168.1.5/8` admits all of
+/// 192.0.0.0/8, public space included, not one host. `{entry}`
+/// substituted at construction.
+pub const API_ALLOW_FROM_HOST_BITS: &str =
+    "api: `allow_from` entry '{entry}' has host bits set below its prefix, \
+     so it covers more than the address suggests. Write the network \
+     address (e.g. 192.168.1.0/24) or a single host (/32 for IPv4, /128 \
+     for IPv6).";
+
+/// An `api.allow_from` entry lies inside `::ffff:0:0/96`. The listener
+/// sees every IPv4 peer in IPv4 form, so a block in the mapped form
+/// would match no peer. `{entry}` substituted at construction.
+pub const API_ALLOW_FROM_MAPPED: &str =
+    "api: `allow_from` entry '{entry}' is an IPv4-mapped IPv6 block, \
+     which matches no peer: IPv4 clients reach `/mcp` as IPv4 addresses. \
+     Write the IPv4 form a.b.c.d/N instead, e.g. 192.168.1.0/24.";
+
 /// `metrics_enabled` on a non-loopback `api.listen`
 /// serves `GET /metrics` operational telemetry (query rate, block ratio,
 /// device count) UNAUTHENTICATED to the whole network — `/metrics` sits
@@ -1786,37 +1874,46 @@ pub fn format_api_metrics_public_unauth(addr: &SocketAddr) -> String {
 }
 
 /// Validate the `[api]` section.
-/// Inert when `enabled = false`, mirroring `[cluster]`.
+/// Inert when both `enabled` and `mcp_enabled` are false, mirroring
+/// `[cluster]`.
 ///
 /// Rules:
 /// - `enabled = true` ⇒ `token_hash` must be non-empty (otherwise the
-///   server binds and 401s every request with no diagnostic).
-/// - `enabled = true` + non-loopback `listen` ⇒ both `tls_cert` and
-///   `tls_key` must be set (otherwise `spawn_api_server` takes the
-///   plain-HTTP branch and bearer tokens cross the network in clear).
-/// - `enabled = true` ⇒ `tls_cert`/`tls_key` set together or not at all
-///   (a half pair silently degrades to plain HTTP).
+///   server binds and 401s every request with no diagnostic). Agent
+///   access alone (`mcp_enabled`) needs no admin token.
+/// - non-loopback `listen` ⇒ both `tls_cert` and `tls_key` must be set
+///   (otherwise `spawn_api_server` takes the plain-HTTP branch and
+///   bearer tokens cross the network in clear).
+/// - `tls_cert`/`tls_key` set together or not at all (a half pair
+///   silently degrades to plain HTTP).
 /// - `enabled = true` + `metrics_enabled` + non-loopback `listen` ⇒ audit
 ///   WARN — `/metrics` is served unauthenticated
 ///   network-wide; a posture notice, not a refusal.
+/// - every `allow_from` entry is a CIDR ([`API_ALLOW_FROM_INVALID`]),
+///   not a /0 or a block containing `::ffff:0:0/96`
+///   ([`API_ALLOW_FROM_TOO_WIDE`]), not in the IPv4-mapped form
+///   ([`API_ALLOW_FROM_MAPPED`]), and without host bits
+///   ([`API_ALLOW_FROM_HOST_BITS`]).
 fn check_api(config: &ConfigV1, errs: &mut Vec<ConfigError>, warns: &mut AuditWarnings) {
     let api = &config.api;
-    if !api.enabled {
+    if !(api.enabled || api.mcp_enabled) {
         return;
     }
 
-    let has_hash = api
-        .token_hash
-        .as_deref()
-        .is_some_and(|h| !h.trim().is_empty());
-    let membership_only = config.cluster.enabled
-        && config.cluster.role == ClusterRole::Primary
-        && config.cluster.membership_version == Some(1);
-    if !has_hash && !membership_only {
-        errs.push(ConfigError::MissingRequired(
-            ErrorContext::new(API_ENABLED_REQUIRES_TOKEN_HASH.to_string())
-                .with_entity("api.token_hash"),
-        ));
+    if api.enabled {
+        let has_hash = api
+            .token_hash
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty());
+        let membership_only = config.cluster.enabled
+            && config.cluster.role == ClusterRole::Primary
+            && config.cluster.membership_version == Some(1);
+        if !has_hash && !membership_only {
+            errs.push(ConfigError::MissingRequired(
+                ErrorContext::new(API_ENABLED_REQUIRES_TOKEN_HASH.to_string())
+                    .with_entity("api.token_hash"),
+            ));
+        }
     }
 
     let tls_pair = (api.tls_cert.is_some(), api.tls_key.is_some());
@@ -1844,13 +1941,53 @@ fn check_api(config: &ConfigV1, errs: &mut Vec<ConfigError>, warns: &mut AuditWa
     // unauthenticated network-wide (TLS encrypts but doesn't authenticate). WARN
     // via the audit log, not a refusal — a deliberate public-TLS scrape behind a
     // network ACL is a valid setup, so we surface it without blocking boot.
-    if api.metrics_enabled && !api.listen.ip().is_loopback() {
+    // An agent-only listener mounts no REST route, `/metrics` included.
+    if api.enabled && api.metrics_enabled && !api.listen.ip().is_loopback() {
         let msg = format_api_metrics_public_unauth(&api.listen);
         if warns.emit() {
             tracing::warn!(target: "audit", "{msg}");
         }
         warns.push(msg);
     }
+
+    for (i, entry) in api.allow_from.iter().enumerate() {
+        let text = match Cidr::parse(entry) {
+            Err(reason) => API_ALLOW_FROM_INVALID
+                .replace("{entry}", entry)
+                .replace("{reason}", &reason),
+            Ok(cidr) if allow_from_too_wide(cidr) => {
+                API_ALLOW_FROM_TOO_WIDE.replace("{entry}", entry)
+            }
+            Ok(cidr) if allow_from_mapped(cidr) => API_ALLOW_FROM_MAPPED.replace("{entry}", entry),
+            // `Cidr::parse` masks host bits silently; on a new key that
+            // gates a trust boundary the entry is refused, not corrected.
+            Ok(_) if Cidr::input_has_host_bits(entry) => {
+                API_ALLOW_FROM_HOST_BITS.replace("{entry}", entry)
+            }
+            Ok(_) => continue,
+        };
+        errs.push(ConfigError::ValidationFailed(
+            ErrorContext::new(text).with_entity(format!("api.allow_from[{i}]")),
+        ));
+    }
+}
+
+/// True when an `api.allow_from` block is a /0 in either family, or an
+/// IPv6 block that contains `::ffff:0:0/96`: the whole IPv4 space in the
+/// mapped form.
+fn allow_from_too_wide(cidr: Cidr) -> bool {
+    const V4_MAPPED: Ipv6Addr = Ipv4Addr::UNSPECIFIED.to_ipv6_mapped();
+    match cidr {
+        Cidr::V4 { prefix, .. } => prefix == 0,
+        Cidr::V6 { prefix, .. } => prefix <= 96 && cidr.contains(IpAddr::V6(V4_MAPPED)),
+    }
+}
+
+/// True when an `api.allow_from` block narrower than /96 lies inside
+/// `::ffff:0:0/96`, the IPv4-mapped form.
+fn allow_from_mapped(cidr: Cidr) -> bool {
+    matches!(cidr, Cidr::V6 { network, prefix }
+        if prefix > 96 && Ipv6Addr::from(network).to_ipv4_mapped().is_some())
 }
 
 // ── [[blocklists]] ─────────────────────────────────────────────
@@ -2733,10 +2870,10 @@ pub const DEVICE_RULES_SOFT_CAP: usize = 64;
 // ── operator free-text bounds ───────────────────────────────────
 
 /// Byte cap for `display_name` on every entity.
-const DISPLAY_NAME_MAX_BYTES: usize = 128;
+pub(crate) const DISPLAY_NAME_MAX_BYTES: usize = 128;
 /// Byte cap for device free-text metadata (`owner`, `device_type`,
-/// `department`, `notes`).
-const FREE_TEXT_MAX_BYTES: usize = 1024;
+/// `department`, `notes`) and a custom list's description.
+pub(crate) const FREE_TEXT_MAX_BYTES: usize = 1024;
 
 /// Shared bounds for operator free-text.
 ///
@@ -2791,6 +2928,33 @@ fn check_display_text(
 
 // ── [[devices]] ────────────────────────────────────────────────
 
+/// The one text for a pinned device with no `mac` under `enforce_device_mac`.
+/// `warden config lint`, `warden device add` and `set`, the TUI form and the
+/// device listings all show it. It has to stay true for a device that has
+/// `mac_aliases` but no `mac`: the listing marks one when no alias is seen at
+/// the address.
+pub const DEVICE_WITHOUT_MAC_IS_DROPPED: &str =
+    "no `mac` set, so `enforce_device_mac` ignores this device's profile, groups, \
+     schedules and `unfiltered`. Add one with `warden device set <id> mac <mac>`, \
+     or set `enforce_device_mac = false` under `[server]`";
+
+/// A device with an address and nothing to identify it by MAC. A device with
+/// `mac_aliases` counts as identified.
+pub fn is_ip_only_under_enforcement(config: &ConfigV1, device: &Device) -> bool {
+    config.server.enforce_device_mac
+        && device.ip.is_some()
+        && device.mac.is_none()
+        && device.mac_aliases.is_empty()
+}
+
+/// [`DEVICE_WITHOUT_MAC_IS_DROPPED`] for one device.
+pub fn device_without_mac_warning(id: &str) -> String {
+    format!(
+        "device \"{id}\": {}",
+        DEVICE_WITHOUT_MAC_IS_DROPPED.replace("<id>", id)
+    )
+}
+
 fn check_devices(
     config: &ConfigV1,
     profile_ids: &HashSet<Id>,
@@ -2817,6 +2981,13 @@ fn check_devices(
     let mut seen_network_name: HashMap<String, Id> = HashMap::new();
     for (i, d) in config.devices.iter().enumerate() {
         let entity = format!("devices.{}", d.id);
+        if is_ip_only_under_enforcement(config, d) {
+            let msg = device_without_mac_warning(d.id.as_str());
+            if warns.emit() {
+                tracing::warn!(target: "audit", "{msg}");
+            }
+            warns.push(msg);
+        }
         check_display_text(
             &d.display_name,
             &entity,
@@ -3011,7 +3182,7 @@ fn check_devices(
         // const, and `cli/commands/devices.rs` still bails on the same
         // pairing. That leaves the CLI refusing what the validator now
         // accepts — the same CLI-refuses / validator-accepts asymmetry
-        // CLAUDE.md documents for the allow-list tag gate.
+        // the project rules documents for the allow-list tag gate.
 
         // network_name: FQDN-label syntax (reuses the same rule as
         // local_dns domains) + wildcard-without-name mutex + collision
@@ -3417,7 +3588,7 @@ fn check_schedules(
                 // so load proceeds; the audit target captures the
                 // diagnostic for the operator.
                 let msg = format!(
-                    "schedules[{i}] \"{}\".expires_at {exp} is in the past — schedule is inactive and will be pruned automatically; run `warden schedule remove {}` to drop it now",
+                    "schedules[{i}] \"{}\".expires_at {exp} is in the past — schedule is inactive; it stays in the file until `warden device quiet` runs or `warden schedule remove {}` drops it",
                     s.id,
                     s.id
                 );
@@ -3710,7 +3881,7 @@ pub fn format_network_name_wildcard_without_name(id: &str) -> String {
 /// **Guarded on the config having enabled lists**, deliberately: a config
 /// with no lists yet is a fresh install, not a misconfiguration, and a WARN
 /// that fires on every profile of every new config is a WARN nobody reads —
-/// the failure mode CLAUDE.md §Neutrality documents twice for detectors.
+/// the failure mode the neutrality rule documents twice for detectors.
 ///
 /// WARN and not ERROR: a profile that deliberately filters nothing is
 /// legitimate (a guest profile with `block_all`, an admin bypass). What is

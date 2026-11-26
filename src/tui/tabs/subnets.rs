@@ -1662,6 +1662,7 @@ mod tests {
             hourly_queries: hourly,
             hourly_blocked: None,
             unfiltered: false,
+            mac_drop: None,
         }
     }
 

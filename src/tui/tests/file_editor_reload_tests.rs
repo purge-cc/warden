@@ -59,6 +59,7 @@ display_name = "Edited By Operator"
         "fixture sanity check before the edit"
     );
 
+    let original = std::fs::read_to_string(&master).unwrap();
     let editor = format!("cp {}", edited.display());
     let outcome = run_file_editor_guarded(&mut app, &master, &editor);
     assert!(outcome.edit_error.is_none(), "{:?}", outcome.step_error);
@@ -77,6 +78,30 @@ display_name = "Edited By Operator"
     assert_eq!(
         app.file.config_text,
         std::fs::read_to_string(&edited).unwrap()
+    );
+
+    // The record carries the hash of the bytes before and after the edit.
+    let record = crate::cli::commands::audit_emit::last_record(&master);
+    assert_eq!(record.action.as_deref(), Some("config.tui_edit"));
+    assert_eq!(record.uid, crate::cli::commands::audit_emit::current_uid());
+    assert_eq!(
+        record.files,
+        [std::fs::canonicalize(&master)
+            .unwrap()
+            .display()
+            .to_string()]
+    );
+    let hex = |bytes: &[u8]| {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    };
+    assert_eq!(
+        record.pre_hash.as_deref(),
+        Some(hex(original.as_bytes()).as_str())
+    );
+    assert_eq!(
+        record.post_hash.as_deref(),
+        Some(hex(&std::fs::read(&edited).unwrap()).as_str())
     );
 }
 
@@ -137,6 +162,8 @@ fn invalid_staged_edit_leaves_the_live_bytes_and_cache_unchanged() {
         app.loaded_config.as_ref().unwrap().config.profiles["default"].display_name,
         "Default"
     );
+    // A refused edit appends no audit record.
+    assert!(!crate::cli::commands::audit::audit_log_path_for(&master).exists());
     assert!(
         !outcome.should_attempt_reload(),
         "an invalid pre-commit edit must not request daemon reload"

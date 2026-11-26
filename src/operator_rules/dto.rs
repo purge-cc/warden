@@ -323,6 +323,9 @@ pub struct Receipt {
     pub config_revision: String,
     pub operator_policy_hash: Option<String>,
     pub activation: Activation,
+    /// `unknown` before the commit on a primary; `pending` once the commit
+    /// handed the change to the cluster publisher, which does not mean the
+    /// secondaries have it yet; otherwise `not_configured`.
     pub replication: String,
     pub audit: String,
     pub diagnostics: Vec<String>,

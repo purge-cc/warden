@@ -3,7 +3,7 @@
 //! The current (in-progress) bucket lives behind `ArcSwap` so `record()`
 //! is lock-free on the common path: a guard load + atomic `fetch_add`
 //! on the per-counter atomics. No `Mutex` is touched on the DNS hot
-//! path (CLAUDE.md §hot path).
+//! path (the project rules §hot path).
 //!
 //! A `Mutex<VecDeque>` protects the archive of completed buckets and is
 //! taken only on rollover — once per hour (or per day), per bucket.
@@ -34,6 +34,14 @@ pub struct TimeBucket {
     pub queries: u64,
     pub blocked: u64,
     pub cache_hits: u64,
+    /// Lookups that failed, a subset of `queries`. Zero on snapshots written
+    /// before this field existed.
+    #[serde(default)]
+    pub failed: u64,
+    /// Security refusals, a subset of `queries` and of `blocked`. Zero on
+    /// snapshots written before this field existed.
+    #[serde(default)]
+    pub refused: u64,
     /// Per-`TypeBucket` query counter in canonical order (`TypeBucket::ALL`).
     /// Sums to `queries` modulo concurrent updates straddling the snapshot.
     #[serde(default = "zero_per_type")]
@@ -51,6 +59,8 @@ struct CurrentBucket {
     queries: AtomicU64,
     blocked: AtomicU64,
     cache_hits: AtomicU64,
+    failed: AtomicU64,
+    refused: AtomicU64,
     /// Parallel to `GlobalStats::per_type`. `Relaxed` ordering matches
     /// the existing counters.
     per_type: [AtomicU64; TYPE_BUCKET_COUNT],
@@ -64,6 +74,8 @@ impl CurrentBucket {
             queries: AtomicU64::new(0),
             blocked: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
             per_type: std::array::from_fn(|_| AtomicU64::new(0)),
             blocked_per_type: std::array::from_fn(|_| AtomicU64::new(0)),
         }
@@ -75,6 +87,8 @@ impl CurrentBucket {
             queries: self.queries.load(Ordering::Relaxed),
             blocked: self.blocked.load(Ordering::Relaxed),
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
             per_type: std::array::from_fn(|i| self.per_type[i].load(Ordering::Relaxed)),
             blocked_per_type: std::array::from_fn(|i| {
                 self.blocked_per_type[i].load(Ordering::Relaxed)
@@ -102,7 +116,7 @@ const MAX_HOURLY: usize = 168;
 /// anchored on today (UTC). Older, smaller-capacity snapshots load
 /// cleanly: `load()` enforces capacity only on push, so the deque
 /// grows organically as new days roll in.
-const MAX_DAILY: usize = 10;
+pub(crate) const MAX_DAILY: usize = 10;
 const SECS_PER_HOUR: u64 = 3600;
 const SECS_PER_DAY: u64 = 86400;
 
@@ -157,6 +171,35 @@ impl TimeSeries {
             cache_hit,
             bucket,
         );
+    }
+
+    /// Count a failed lookup in the current hour and day. This path never
+    /// rolls over; it relies on [`Self::record`] having run for this query.
+    /// Accepted drift, as in `record_into`: another thread can roll over
+    /// between the two calls, and the count then lands in the next bucket.
+    pub fn record_failed(&self) {
+        self.current_hour
+            .load()
+            .failed
+            .fetch_add(1, Ordering::Relaxed);
+        self.current_day
+            .load()
+            .failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count a security refusal in the current hour and day. Same contract
+    /// and same drift as [`Self::record_failed`]: the count can land in the
+    /// next bucket when another thread rolls over after [`Self::record`].
+    pub fn record_refused(&self) {
+        self.current_hour
+            .load()
+            .refused
+            .fetch_add(1, Ordering::Relaxed);
+        self.current_day
+            .load()
+            .refused
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Get hourly buckets (historical + current in-progress).
@@ -297,6 +340,8 @@ fn merge_current_into_snapshot(result: &mut Vec<TimeBucket>, current: TimeBucket
             last.queries = last.queries.saturating_add(current.queries);
             last.blocked = last.blocked.saturating_add(current.blocked);
             last.cache_hits = last.cache_hits.saturating_add(current.cache_hits);
+            last.failed = last.failed.saturating_add(current.failed);
+            last.refused = last.refused.saturating_add(current.refused);
             for i in 0..TYPE_BUCKET_COUNT {
                 last.per_type[i] = last.per_type[i].saturating_add(current.per_type[i]);
                 last.blocked_per_type[i] =
@@ -321,6 +366,8 @@ fn dedupe_by_timestamp_summing(input: Vec<TimeBucket>) -> Vec<TimeBucket> {
                 e.queries = e.queries.saturating_add(b.queries);
                 e.blocked = e.blocked.saturating_add(b.blocked);
                 e.cache_hits = e.cache_hits.saturating_add(b.cache_hits);
+                e.failed = e.failed.saturating_add(b.failed);
+                e.refused = e.refused.saturating_add(b.refused);
                 for i in 0..TYPE_BUCKET_COUNT {
                     e.per_type[i] = e.per_type[i].saturating_add(b.per_type[i]);
                     e.blocked_per_type[i] =
@@ -512,6 +559,8 @@ mod tests {
                 queries: 100,
                 blocked: 10,
                 cache_hits: 50,
+                failed: 0,
+                refused: 0,
                 per_type: zero_per_type(),
                 blocked_per_type: zero_per_type(),
             })
@@ -532,6 +581,8 @@ mod tests {
                 queries: 1000,
                 blocked: 100,
                 cache_hits: 500,
+                failed: 0,
+                refused: 0,
                 per_type: zero_per_type(),
                 blocked_per_type: zero_per_type(),
             })
@@ -551,6 +602,8 @@ mod tests {
                 queries: 50,
                 blocked: 5,
                 cache_hits: 20,
+                failed: 0,
+                refused: 0,
                 per_type: zero_per_type(),
                 blocked_per_type: zero_per_type(),
             },
@@ -559,6 +612,8 @@ mod tests {
                 queries: 60,
                 blocked: 8,
                 cache_hits: 25,
+                failed: 0,
+                refused: 0,
                 per_type: zero_per_type(),
                 blocked_per_type: zero_per_type(),
             },
@@ -747,6 +802,8 @@ mod tests {
             queries,
             blocked,
             cache_hits,
+            failed: 0,
+            refused: 0,
             per_type: zero_per_type(),
             blocked_per_type: zero_per_type(),
         }
@@ -826,6 +883,30 @@ mod tests {
     // T, post-restart). The fix folds the in-flight bucket into the
     // trailing archive entry when their timestamps match.
 
+    /// Restart fragments of one hour and the live bucket all keep their
+    /// failed lookups and security refusals.
+    #[test]
+    fn failed_and_refused_counts_survive_a_restart_inside_the_hour() {
+        let hour = truncate_hour(now_secs());
+        let fragment = |count| TimeBucket {
+            failed: count,
+            refused: count,
+            ..bucket(hour, 5, 0, 0)
+        };
+        let ts = TimeSeries::new();
+        ts.load(vec![fragment(2), fragment(3)], Vec::new());
+
+        ts.record(false, false, 0);
+        ts.record_failed();
+        ts.record_refused();
+
+        let snapshot = ts.hourly_snapshot();
+        assert_eq!(snapshot.iter().map(|b| b.failed).sum::<u64>(), 6);
+        assert_eq!(snapshot.last().unwrap().failed, 6);
+        assert_eq!(snapshot.iter().map(|b| b.refused).sum::<u64>(), 6);
+        assert_eq!(snapshot.last().unwrap().refused, 6);
+    }
+
     /// `record()` after `load()` for the same hour MUST collapse into
     /// a single snapshot entry, not produce two same-timestamp rows.
     #[test]
@@ -844,6 +925,8 @@ mod tests {
                 queries: 41,
                 blocked: 31,
                 cache_hits: 2,
+                failed: 0,
+                refused: 0,
                 per_type: [0; TYPE_BUCKET_COUNT],
                 blocked_per_type: [0; TYPE_BUCKET_COUNT],
             }],
@@ -892,6 +975,8 @@ mod tests {
                 queries: 5_000,
                 blocked: 2_000,
                 cache_hits: 100,
+                failed: 0,
+                refused: 0,
                 per_type: [0; TYPE_BUCKET_COUNT],
                 blocked_per_type: [0; TYPE_BUCKET_COUNT],
             }],

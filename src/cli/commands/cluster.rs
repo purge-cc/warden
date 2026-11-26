@@ -788,6 +788,18 @@ pub async fn run_status(socket_path: &Path, config_path: &Path) -> anyhow::Resul
     print_config_status(config_path)
 }
 
+#[cfg(feature = "cluster")]
+async fn last_known_good_line(socket_path: &Path) -> Option<String> {
+    use crate::ipc::protocol::{IpcCommand, IpcResponse};
+    let reply = crate::ipc::socket_client::send_command(socket_path, &IpcCommand::Status).await;
+    match reply {
+        Ok(IpcResponse::Status { health, .. }) => {
+            health.as_ref()?.last_known_good().map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
 /// Print the on-disk `[cluster]` config summary — no daemon contact. The
 /// always-available fallback, and the only output on a feature-less build.
 fn print_config_status(config_path: &Path) -> anyhow::Result<()> {
@@ -1625,11 +1637,18 @@ pub async fn run_nodes(
     config_path: &Path,
     socket_path: &Path,
     action: crate::cli::ClusterAction,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i32> {
     use crate::cli::ClusterAction as Action;
     use crate::cluster::lifecycle::{self, LifecycleRequest as Request};
     match action {
         Action::Status => {
+            // The sentence on stderr: stdout stays one JSON document.
+            if let Some(line)=last_known_good_line(socket_path).await {
+                eprintln!("{line}");
+                let state=serde_json::json!({"state":"serving_last_known_good","detail":line});
+                println!("{}",serde_json::to_string_pretty(&state)?);
+                return Ok(crate::cli::exit_codes::DEGRADED);
+            }
             let command=crate::ipc::protocol::IpcCommand::NodesStatus;
             if let Ok(crate::ipc::protocol::IpcResponse::NodesStatus { status })=crate::ipc::socket_client::send_command(socket_path,&command).await {
                 println!("{}",serde_json::to_string_pretty(&status)?);
@@ -1669,7 +1688,7 @@ pub async fn run_nodes(
             }
         }
     }
-    Ok(())
+    Ok(crate::cli::exit_codes::SUCCESS)
 }
 
 #[cfg(not(feature = "cluster"))]
@@ -1677,7 +1696,7 @@ pub async fn run_nodes(
     _config_path: &Path,
     _socket_path: &Path,
     _action: crate::cli::ClusterAction,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i32> {
     anyhow::bail!("this binary was built without Nodes support")
 }
 
@@ -1748,7 +1767,12 @@ async fn nodes_apply(
             if result.operation == crate::cluster::lifecycle::LifecycleOperation::Rename {
                 use crate::cli::commands::ipc_reload::{attempt_reload, ReloadOutcome};
                 result.message = match attempt_reload(socket).await {
-                    ReloadOutcome::Reloaded => "Name saved and reload requested.".into(),
+                    ReloadOutcome::Reloaded
+                    | ReloadOutcome::ReloadedWithoutApi(_)
+                    | ReloadOutcome::ReloadedNeedsRestart(_) => {
+                        "Name saved and reload requested.".into()
+                    }
+                    ReloadOutcome::Pending => "Name saved; reload still running.".into(),
                     ReloadOutcome::DaemonUnreachable => "Name saved; daemon unreachable.".into(),
                     ReloadOutcome::NoToken { .. } => "Name saved; reload has no API token.".into(),
                     ReloadOutcome::ReloadFailed(reason) => {

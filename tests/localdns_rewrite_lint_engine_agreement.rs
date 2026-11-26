@@ -1,4 +1,4 @@
-//! rev-2606 cfg-validator-03 (+04): lint↔engine agreement for local-DNS
+//! an internal review cfg-validator-03 (+04): lint↔engine agreement for local-DNS
 //! records and rewrite rules.
 //!
 //! The campaign's central property — a record or rewrite spelling that
@@ -127,7 +127,7 @@ value = "NAS.Home."
 
 #[test]
 fn wildcard_global_record_lints_clean_and_resolves_descendant() {
-    // rev-2606 global-localdns-wildcard-dead: a global `match_subdomains = true`
+    // an internal review global-localdns-wildcard-dead: a global `match_subdomains = true`
     // record on a non-public-suffix apex lints clean (DR9 passes — `example.test`
     // is not a public suffix) AND must now resolve its descendants at runtime.
     // Pre-fix the engine ignored the flag, so this lint-clean record was
@@ -270,7 +270,7 @@ match_subdomains = true
 }
 
 // ── FQDN gate: lint refuses what the engine silently dropped ────
-// (rev-2606 cfg-validator-04)
+// (an internal review cfg-validator-04)
 
 #[test]
 fn malformed_domain_refused_and_engine_dead() {
@@ -396,7 +396,7 @@ value = "192.168.1.50"
     );
 }
 
-// ── [local_dns].ttl_secs fallback bound (rev-2606 cfg-validator-01) ──
+// ── [local_dns].ttl_secs fallback bound (an internal review cfg-validator-01) ──
 // The value actually served (fallback records + NODATA + profile-scope
 // fallback) now carries the same 1..=86_400 bound DR5 always enforced on
 // the per-record override.

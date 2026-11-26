@@ -36,6 +36,7 @@ use super::target::{
     read_or_empty_locked, resolve_explicit_into_under_locked, write_value_validated_locked,
 };
 use crate::config::write_lock::{acquire_for_write, ConfigWriteLock};
+use crate::policy_write::LocalDnsOp;
 
 use self::profile_scoped::{
     ensure_profile_exists_in, ensure_profile_exists_locked, find_profile_entry_mut,
@@ -152,6 +153,15 @@ impl LocalRecordScope {
         match self {
             Self::Global => "local_dns".to_string(),
             Self::Profile(id) => format!("profiles.{id}.local_records"),
+        }
+    }
+
+    /// The profile id of a profile-scoped mutation; `None` for the global
+    /// table.
+    fn profile_id(&self) -> Option<String> {
+        match self {
+            Self::Global => None,
+            Self::Profile(id) => Some(id.clone()),
         }
     }
 
@@ -300,12 +310,16 @@ pub(crate) fn add_inner_locked(
     };
 
     // 6. TOML mutation.
-    let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
-    let inserted = match scope {
-        LocalRecordScope::Global => append_global_record(&mut doc, spec)?,
-        LocalRecordScope::Profile(id) => append_profile_record(&mut doc, id, spec)?,
+    let op = LocalDnsOp::Add {
+        domain: spec.domain.clone(),
+        record_type: spec.record_type_str().to_string(),
+        value: spec.value.clone(),
+        profile: scope.profile_id(),
+        match_subdomains: spec.match_subdomains,
+        ttl_secs: spec.ttl_secs,
     };
-    if !inserted {
+    let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
+    if op.stage(&mut doc)? == 0 {
         // Race / drift: another writer added the same byte-identical
         // record between step 3 and now. Treat as no-op.
         return Ok(AddOutcome::NoOp);
@@ -419,15 +433,13 @@ pub(crate) fn remove_inner_locked(
         })
         .collect();
 
-    let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
-    let n_dropped = match scope {
-        LocalRecordScope::Global => {
-            drop_global_records(&mut doc, &canonical_domain, record_type_filter)?
-        }
-        LocalRecordScope::Profile(id) => {
-            drop_profile_records(&mut doc, id, &canonical_domain, record_type_filter)?
-        }
+    let op = LocalDnsOp::Remove {
+        domain: canonical_domain.clone(),
+        profile: scope.profile_id(),
+        record_type: record_type_filter.map(|rt| record_type_to_str(rt).to_string()),
     };
+    let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
+    let n_dropped = op.stage(&mut doc)?;
     if n_dropped == 0 {
         return Ok(RemoveOutcome::NotFound);
     }
@@ -956,14 +968,7 @@ pub(crate) mod profile_scoped {
         let now = time::OffsetDateTime::now_utc();
         load_current_config(config_path, now)
             .map(|loaded| loaded.config)
-            .map_err(|errs| {
-                let mut msg = format!("cannot load config ({} error(s)):", errs.len());
-                for e in &errs {
-                    msg.push_str("\n  - ");
-                    msg.push_str(&e.to_string());
-                }
-                anyhow::anyhow!(msg)
-            })
+            .map_err(crate::cli::commands::format_config_errors)
     }
 
     pub(crate) fn load_for_resolution_locked(
@@ -973,14 +978,7 @@ pub(crate) mod profile_scoped {
         let now = time::OffsetDateTime::now_utc();
         load_config_for_schema_under_guard(guard, config_path, TARGET_SCHEMA_VERSION_V5, now)
             .map(|loaded| loaded.config)
-            .map_err(|errs| {
-                let mut msg = format!("cannot load config ({} error(s)):", errs.len());
-                for e in &errs {
-                    msg.push_str("\n  - ");
-                    msg.push_str(&e.to_string());
-                }
-                anyhow::anyhow!(msg)
-            })
+            .map_err(crate::cli::commands::format_config_errors)
     }
 
     pub(crate) fn find_profile_entry_mut<'a>(
@@ -1037,6 +1035,50 @@ fn count_devices_on_profile_locked(
 }
 
 // ── Helpers: TOML mutations ───────────────────────────────────────────
+
+impl LocalDnsOp {
+    /// Applies the operation to `doc`: the master for the global table, or
+    /// the member that holds the profile. Returns the records added or
+    /// dropped; `0` means an add found the same record already there, or a
+    /// remove found none, and the caller writes nothing.
+    pub(crate) fn stage(&self, doc: &mut Value) -> anyhow::Result<usize> {
+        match self {
+            Self::Add {
+                domain,
+                record_type,
+                value,
+                profile,
+                match_subdomains,
+                ttl_secs,
+            } => {
+                let spec = LocalRecordSpec {
+                    domain: domain.to_ascii_lowercase(),
+                    record_type: parse_record_type(record_type)?,
+                    value: value.clone(),
+                    match_subdomains: *match_subdomains,
+                    ttl_secs: *ttl_secs,
+                };
+                let inserted = match profile {
+                    None => append_global_record(doc, &spec)?,
+                    Some(id) => append_profile_record(doc, id, &spec)?,
+                };
+                Ok(usize::from(inserted))
+            }
+            Self::Remove {
+                domain,
+                profile,
+                record_type,
+            } => {
+                let domain = domain.to_ascii_lowercase();
+                let filter = record_type.as_deref().map(parse_record_type).transpose()?;
+                match profile {
+                    None => drop_global_records(doc, &domain, filter),
+                    Some(id) => drop_profile_records(doc, id, &domain, filter),
+                }
+            }
+        }
+    }
+}
 
 /// Append a record to `[[local_dns.records]]` under the global table.
 /// Returns `true` if a row was added.

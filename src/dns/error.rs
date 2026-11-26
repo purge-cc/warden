@@ -34,4 +34,8 @@ pub enum DnsError {
     /// this single fetch outcome instead of fanning out.
     #[error("uncacheable upstream response: {0}")]
     Uncacheable(ResponseCode),
+    /// Too many queries are waiting on the upstream. Raised before the cache
+    /// fetch, so the circuit breaker never counts it as an upstream failure.
+    #[error("too many queries waiting on the upstream")]
+    UpstreamCapped,
 }

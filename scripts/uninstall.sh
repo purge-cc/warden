@@ -16,6 +16,7 @@ set -euo pipefail
 # removing it covers the old layout without a version check.
 LIBEXEC_DIR="/usr/local/libexec/purge-warden"
 BINARY_DEST="$LIBEXEC_DIR/warden"
+OUI_DEST_DIR="$LIBEXEC_DIR/assets/oui"
 WRAPPER_DEST="/usr/local/bin/warden"
 LEGACY_PROFILED_WRAPPER="/etc/profile.d/purge-warden-wrapper.sh"
 UNIT_DEST="/etc/systemd/system/purge-warden.service"
@@ -25,6 +26,7 @@ STATE_DIR="/var/lib/purge-warden"
 ETC_DIR="/etc/purge-warden"
 RUN_DIR="/run/purge-warden"
 RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/purge-warden-no-stub.conf"
+RESOLVED_RELINK_MARKER="# install.sh relinked /etc/resolv.conf to the uplink file"
 RESOLVED_STUB_RESOLV="/run/systemd/resolve/stub-resolv.conf"
 RESOLVED_UPLINK_RESOLV="/run/systemd/resolve/resolv.conf"
 SYSTEM_RESOLV_CONF="${SYSTEM_RESOLV_CONF:-/etc/resolv.conf}"
@@ -61,6 +63,8 @@ PURGE="false"
 YES="false"
 DRY_RUN="false"
 RESTORE_RESOLVED="false"
+# The agent listen port, read before Phase 5 can delete the config.
+AGENT_PORT=""
 
 print_help() {
 	cat <<EOF
@@ -110,12 +114,21 @@ run() {
 	fi
 }
 
+# install.sh's repoint appends RESOLVED_RELINK_MARKER to its drop-in. Read it
+# before the drop-in is removed.
+dropin_records_relink() {
+	grep -qxF -- "$RESOLVED_RELINK_MARKER" "$RESOLVED_DROPIN" 2>/dev/null
+}
+
 # install.sh's repoint writes an ABSOLUTE link to the uplink file; distros
-# write relative links, operators write regular files. Only ours goes back,
-# and only once the stub listens again: another drop-in can keep it off, and
-# a link to a stub that nothing serves leaves the host without DNS.
-restore_resolv_conf_to_stub() {
-	if [[ ! -L $SYSTEM_RESOLV_CONF || $(readlink "$SYSTEM_RESOLV_CONF") != "$RESOLVED_UPLINK_RESOLV" ]]; then
+# write relative links, operators write regular files or the same absolute
+# link, so the drop-in's record decides. Only ours goes back, and only once
+# the stub listens again: another drop-in can keep it off, and a link to a
+# stub that nothing serves leaves the host without DNS.
+restore_resolv_conf_to_stub() { # $1: true when dropin_records_relink held
+	if [[ $1 != "true" ]]; then
+		ok "$SYSTEM_RESOLV_CONF left as it is (the drop-in records no relink by install.sh)"
+	elif [[ ! -L $SYSTEM_RESOLV_CONF || $(readlink "$SYSTEM_RESOLV_CONF") != "$RESOLVED_UPLINK_RESOLV" ]]; then
 		ok "$SYSTEM_RESOLV_CONF left as it is (not the link install.sh wrote)"
 	elif [[ $DRY_RUN == "true" ]]; then
 		printf '  %s[dry]%s relink %s → %s, if the stub listens again after the restart\n' \
@@ -129,11 +142,27 @@ restore_resolv_conf_to_stub() {
 	fi
 }
 
+# Phase 7 (--restore-resolved): undo install.sh's disable_resolved_stub.
+restore_resolved_stub() {
+	step "Phase 7: Restore systemd-resolved"
+	if [[ -f $RESOLVED_DROPIN ]]; then
+		local relinked=false
+		dropin_records_relink && relinked=true
+		run rm -f "$RESOLVED_DROPIN"
+		run systemctl restart systemd-resolved.service
+		ok_after_run "removed $RESOLVED_DROPIN and restarted systemd-resolved"
+		restore_resolv_conf_to_stub "$relinked"
+	else
+		ok "no drop-in found at $RESOLVED_DROPIN"
+	fi
+}
+
 print_uninstall_plan() {
 	step "Uninstall plan"
 	printf '  Stop + disable service:   %s\n' "$UNIT_DEST"
 	printf '  Stop + remove backup timer: %s + .service\n' "$BACKUP_TIMER_DEST"
 	printf '  Remove binary:            %s\n' "$BINARY_DEST"
+	printf '  Remove OUI vendor table:  %s\n' "$OUI_DEST_DIR"
 	printf '  Remove unit file:         %s\n' "$UNIT_DEST"
 	local leftover
 	for leftover in "$UNIT_DEST.s6-old" "$BINARY_DEST.s6-old"; do
@@ -195,6 +224,33 @@ remove_s6_old() {
 	ok_after_run "$1 removed (left by an interrupted upgrade; that upgrade can no longer be recovered)"
 }
 
+# rmdir, not rm -rf: an empty-check failure means something else put a file
+# there, and a recursive delete would take it with us.
+# Its own dry branch rather than `run`: the status of rmdir decides what
+# is reported, and `run` swallows it in dry mode — which would delete the
+# directory during a preview.
+remove_empty_dir() {
+	[[ -d $1 ]] || return 0
+	if [[ $DRY_RUN == "true" ]]; then
+		printf '  %s[dry]%s rmdir %s\n' "$C_Y" "$C_R" "$1"
+	elif rmdir "$1" 2>/dev/null; then
+		ok "$1 removed"
+	else
+		warn "$1 not empty — left in place"
+	fi
+}
+
+# The OUI vendor table install.sh puts beside the binary.
+remove_oui_table() {
+	local f
+	for f in "$OUI_DEST_DIR/oui.bin" "$OUI_DEST_DIR/oui.strings"; do
+		[[ -e $f || -L $f ]] || continue
+		run rm -f -- "$f"
+	done
+	remove_empty_dir "$OUI_DEST_DIR"
+	remove_empty_dir "$LIBEXEC_DIR/assets"
+}
+
 # install.sh creates the home that /etc/passwd names for the daemon user
 # (useradd --system makes none). Remove only that directory: one of the
 # two names install.sh has used, a real directory owned by the user, and
@@ -249,6 +305,60 @@ report_firewall_dns() {
 	fi
 }
 
+# The port of [api] listen in the kept config, or nothing.
+agent_listen_port() {
+	local f
+	for f in "$ETC_DIR/config.toml" "$STATE_DIR/config.toml"; do
+		[[ -r $f ]] || continue
+		awk '/^[[:space:]]*\[/ {api = ($0 ~ /^[[:space:]]*\[api\][[:space:]]*(#.*)?$/)}
+			api && /^[[:space:]]*listen[[:space:]]*=/ && match($0, /:[0-9]+"/) {print substr($0, RSTART + 1, RLENGTH - 2); exit}' "$f"
+		return 0
+	done
+}
+
+# install.sh opens the agent port in firewalld for the allow list when it
+# turns agent access on: in the zone bound to each source, else the
+# interface zone, in the runtime and the permanent set. Reported like the
+# DNS rule, never changed: only the rules of the form install.sh writes,
+# for the port the config names, in every zone and both sets.
+report_firewall_agent() {
+	local zone perm rule pat
+	local -a zones cmds=()
+	[[ -n $AGENT_PORT ]] || return 0
+	command -v firewall-cmd >/dev/null 2>&1 || return 0
+	systemctl is-active --quiet firewalld 2>/dev/null || return 0
+	pat="rule family=\"ipv4\" source address=\"[0-9./]+\" port port=\"$AGENT_PORT\" protocol=\"tcp\" accept"
+	# A zone may exist in one set only: each pass lists that set's zones.
+	for perm in "" --permanent; do
+		read -ra zones <<<"$(firewall-cmd ${perm:+"$perm"} --get-zones 2>/dev/null || true)"
+		for zone in "${zones[@]}"; do
+			while IFS= read -r rule; do
+				cmds+=("sudo firewall-cmd ${perm:+$perm }--zone=$zone --remove-rich-rule='$rule'")
+			done < <(firewall-cmd ${perm:+"$perm"} --zone="$zone" --list-rich-rules 2>/dev/null | grep -xE "$pat" || true)
+		done
+	done
+	if ((${#cmds[@]} == 0)); then
+		ok "firewalld has no agent rule for $AGENT_PORT/tcp"
+		return 0
+	fi
+	warn "firewalld still allows the agent port $AGENT_PORT/tcp from the LAN.
+    install.sh opens it when it turns agent access on; this script leaves
+    the firewall as it is. If nothing else on this host uses the port,
+    close it:"
+	printf '      %s\n' "${cmds[@]}" >&2
+}
+
+# install.sh leaves the agent's .env block in the state directory for the
+# operator to copy. A kept state directory keeps it, and a reinstall adopts
+# the kept config, whose credential the token matches.
+report_agent_env_files() {
+	local f
+	while IFS= read -r f; do
+		warn "$f holds a live agent token. Once the agent has it, delete it:"
+		printf '      sudo rm %s\n' "$f" >&2
+	done < <(compgen -G "$STATE_DIR/.warden-agent-env-*" || true)
+}
+
 main() {
 	while [[ $# -gt 0 ]]; do
 		case $1 in
@@ -284,6 +394,7 @@ main() {
 
 	print_uninstall_plan
 	refuse_unfinished_config_transaction
+	AGENT_PORT=$(agent_listen_port)
 
 	if [[ $YES != "true" && $DRY_RUN != "true" ]]; then
 		# confirm() reads /dev/tty, which exists as a mode-0666 node even where
@@ -292,9 +403,10 @@ main() {
 		# the open instead, and refuse rather than proceed: this removes a
 		# resolver, and consent that could not be given must not be assumed.
 		#
-		# Non-zero, not `exit 0`. An uninstall that removed nothing and
-		# reported success is indistinguishable from one that worked, and a
-		# script driving this would carry on as though the box were clean.
+		# Both refusals exit non-zero, not 0: no terminal, or a declined
+		# prompt. An uninstall that removed nothing and reported success is
+		# indistinguishable from one that worked, and a script driving this
+		# would carry on as though the box were clean.
 		if ! (: </dev/tty) 2>/dev/null; then
 			err "no terminal available to confirm the uninstall, and --yes was
     not given. Nothing has been removed.
@@ -304,8 +416,8 @@ main() {
 			exit 1
 		fi
 		confirm "Proceed with uninstall?" || {
-			log "aborted"
-			exit 0
+			err "uninstall not confirmed. Nothing has been removed."
+			exit 1
 		}
 	fi
 
@@ -370,21 +482,9 @@ main() {
 		ok "binary already absent"
 	fi
 	remove_s6_old "$BINARY_DEST.s6-old"
-	# rmdir, not rm -rf: the directory is ours and holds one file, so an
-	# empty-check failure means something else put a file there and a
-	# recursive delete would take it with us.
-	# Its own dry branch rather than `run`: the status of rmdir decides what
-	# is reported, and `run` swallows it in dry mode — which would delete the
-	# directory during a preview.
-	if [[ -d $LIBEXEC_DIR ]]; then
-		if [[ $DRY_RUN == "true" ]]; then
-			printf '  %s[dry]%s rmdir %s\n' "$C_Y" "$C_R" "$LIBEXEC_DIR"
-		elif rmdir "$LIBEXEC_DIR" 2>/dev/null; then
-			ok "$LIBEXEC_DIR removed"
-		else
-			warn "$LIBEXEC_DIR not empty — left in place"
-		fi
-	fi
+	remove_oui_table
+	# The directory is ours and holds only the files removed above.
+	remove_empty_dir "$LIBEXEC_DIR"
 
 	# §4.40 DISC-5: mirror the install-time wrapper drop. The wrapper
 	# routes `warden` invocations through the daemon user; leaving it
@@ -427,11 +527,12 @@ main() {
 	else
 		if [[ -d $STATE_DIR ]]; then
 			ok "$STATE_DIR preserved (pass --purge to delete)"
+			report_agent_env_files
 		else
 			ok "$STATE_DIR already absent"
 		fi
 	fi
-	# rev-2606 uninstall-02: on FHS/migrated layouts the master config
+	# an internal review uninstall-02: on FHS/migrated layouts the master config
 	# tree lives under /etc/purge-warden — api.token_hash, the device
 	# MAC/IP/owner inventory, possibly backups/ archives. "Remove
 	# everything" must not leave the most sensitive tree behind.
@@ -464,18 +565,11 @@ main() {
 	fi
 
 	if [[ $RESTORE_RESOLVED == "true" ]]; then
-		step "Phase 7: Restore systemd-resolved"
-		if [[ -f $RESOLVED_DROPIN ]]; then
-			run rm -f "$RESOLVED_DROPIN"
-			run systemctl restart systemd-resolved.service
-			ok_after_run "removed $RESOLVED_DROPIN and restarted systemd-resolved"
-			restore_resolv_conf_to_stub
-		else
-			ok "no drop-in found at $RESOLVED_DROPIN"
-		fi
+		restore_resolved_stub
 	fi
 
 	report_firewall_dns
+	report_firewall_agent
 
 	if [[ $DRY_RUN == "true" ]]; then
 		step "Dry run complete"

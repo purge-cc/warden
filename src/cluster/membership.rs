@@ -11,11 +11,20 @@ use serde::{Deserialize, Serialize};
 use super::store::PrivateStore;
 use crate::auth::token::{generate_token, hash_token, verify_token};
 use crate::config::write_lock::MigrationWriteLock;
+use crate::private_store::FileStamp;
 
 pub const MEMBERSHIP_VERSION: u32 = 1;
 pub const INVITE_TTL: u64 = 15 * 60;
 pub const PENDING_TTL: u64 = 24 * 60 * 60;
 pub(crate) const STORE: &str = ".warden-node-membership";
+
+/// Whether this node holds the credential `cluster join` saves. Creates nothing.
+pub(crate) fn holds_secondary_credential(guard: &MigrationWriteLock) -> anyhow::Result<bool> {
+    Ok(match PrivateStore::open_existing(guard, STORE)? {
+        Some(files) => files.read("secondary.json", 8192)?.is_some(),
+        None => false,
+    })
+}
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITES: usize = 64;
 
@@ -153,9 +162,22 @@ impl<'g> MembershipStore<'g> {
     }
     pub(crate) fn open(guard: &'g MigrationWriteLock) -> anyhow::Result<Self> {
         let files = PrivateStore::open(guard, STORE)?;
-        let bytes = files
-            .read("roster.json", 256 * 1024)?
+        let roster = Self::read_roster(&files)?
             .context("modern membership is not initialized; explicit migration required")?;
+        Ok(Self { files, roster })
+    }
+    /// [`Self::open`] that creates nothing. `None` means no store or no
+    /// roster; a roster that does not read is an error.
+    pub(crate) fn open_existing(guard: &'g MigrationWriteLock) -> anyhow::Result<Option<Self>> {
+        let Some(files) = PrivateStore::open_existing(guard, STORE)? else {
+            return Ok(None);
+        };
+        Ok(Self::read_roster(&files)?.map(|roster| Self { files, roster }))
+    }
+    fn read_roster(files: &PrivateStore<'_>) -> anyhow::Result<Option<Roster>> {
+        let Some(bytes) = files.read("roster.json", 256 * 1024)? else {
+            return Ok(None);
+        };
         let roster: Roster = serde_json::from_slice(&bytes)?;
         ensure!(
             roster.version == MEMBERSHIP_VERSION
@@ -178,23 +200,28 @@ impl<'g> MembershipStore<'g> {
             );
             validate_name(&member.view.name)?;
         }
-        Ok(Self { files, roster })
+        Ok(Some(roster))
     }
     fn save(&self) -> anyhow::Result<()> {
         self.files
             .write("roster.json", &serde_json::to_vec(&self.roster)?)
     }
-    fn expire(&mut self, now: u64) {
+    /// Whether anything expired.
+    fn expire(&mut self, now: u64) -> bool {
+        let invites = self.roster.invites.len();
         self.roster
             .invites
             .retain(|_, invite| invite.expires_at > now);
+        let mut changed = self.roster.invites.len() != invites;
         for member in self.roster.members.values_mut() {
             if member.view.state == MemberState::Pending
                 && member.view.expires_at.is_some_and(|until| until <= now)
             {
                 member.view.state = MemberState::Revoked;
+                changed = true;
             }
         }
+        changed
     }
     pub(crate) fn invite(&mut self, now: u64) -> anyhow::Result<Invitation> {
         self.expire(now);
@@ -386,7 +413,7 @@ impl<'g> MembershipStore<'g> {
         principal: &AuthenticatedNode,
         now: u64,
     ) -> anyhow::Result<()> {
-        self.expire(now);
+        let expired = self.expire(now);
         let member = self
             .roster
             .members
@@ -396,6 +423,12 @@ impl<'g> MembershipStore<'g> {
             member.view.state != MemberState::Revoked,
             "membership revoked or expired"
         );
+        // Every secondary activates on every tick: a save that changes
+        // nothing would only move the stamp of the roster set.
+        if !expired && member.view.state == MemberState::Active && member.view.expires_at.is_none()
+        {
+            return Ok(());
+        }
         member.view.state = MemberState::Active;
         member.view.expires_at = None;
         self.save()
@@ -437,6 +470,19 @@ impl<'g> MembershipStore<'g> {
             })
             .collect()
     }
+    /// Every credential hash and the stamp of the roster they came from. Revoked
+    /// and expired rows stay in: [`Self::authenticate`] refuses those.
+    pub(crate) fn credential_set(&self) -> anyhow::Result<(FileStamp, Vec<String>)> {
+        Ok((
+            self.files.stamp("roster.json")?,
+            self.roster
+                .members
+                .values()
+                .map(|member| member.credential_hash.clone())
+                .collect(),
+        ))
+    }
+
     pub(crate) fn matches(&self, cluster_id: &str, primary: &str) -> bool {
         self.roster.cluster_id == cluster_id && self.roster.primary_node_id == primary
     }
@@ -497,6 +543,35 @@ mod tests {
     use super::*;
     use crate::config::write_lock::acquire_for_migration;
     #[test]
+    fn open_existing_creates_nothing_and_keeps_the_checks_of_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = acquire_for_migration(&dir.path().join("config.toml")).unwrap();
+        assert!(MembershipStore::open_existing(&guard).unwrap().is_none());
+        assert!(PrivateStore::open_existing(&guard, STORE)
+            .unwrap()
+            .is_none());
+
+        let files = PrivateStore::open(&guard, STORE).unwrap();
+        drop(files);
+        assert!(MembershipStore::open_existing(&guard).unwrap().is_none());
+
+        let files = PrivateStore::open(&guard, STORE).unwrap();
+        files.write("roster.json", b"{").unwrap();
+        drop(files);
+        assert!(MembershipStore::open_existing(&guard).is_err());
+
+        PrivateStore::open(&guard, STORE)
+            .unwrap()
+            .remove("roster.json")
+            .unwrap();
+        drop(
+            MembershipStore::initialize(&guard, &random_id(), &random_id(), &"a".repeat(64))
+                .unwrap(),
+        );
+        let roster = MembershipStore::open_existing(&guard).unwrap().unwrap();
+        assert!(roster.views(0).is_empty());
+    }
+    #[test]
     fn invitation_is_one_use_with_idempotent_pending_recovery_and_individual_revocation() {
         let dir = tempfile::tempdir().unwrap();
         let guard = acquire_for_migration(&dir.path().join("config.toml")).unwrap();
@@ -530,7 +605,10 @@ mod tests {
         let principal = store.authenticate(&credential.0, 103).unwrap();
         assert_eq!(principal.node_id, id);
         store.activate(&principal, 104).unwrap();
+        // A second activation changes nothing, so it writes nothing.
+        let stamp = store.files.stamp("roster.json").unwrap();
         store.activate(&principal, 105).unwrap();
+        assert!(stamp.is_current());
         drop(store);
         let mut store = MembershipStore::open(&guard).unwrap();
         assert!(store

@@ -27,9 +27,10 @@
 #
 # ── Environment knobs (a pipeline cannot take positional flags) ───────
 #   PURGE_VERSION=v0.39.0     pin a version instead of reading /stable
-#   PURGE_BASE_URL=https://…  alternate artifact host. Must be https — every
-#                             fetch runs with --proto '=https', so a plain-http
-#                             host is refused rather than silently downgraded
+#   PURGE_BASE_URL=https://…  alternate artifact host: https:// and a host,
+#                             checked before the root check and before any
+#                             fetch. curl runs with --proto '=https' and follows
+#                             only https redirects; wget follows no redirect
 #   PURGE_INSTALL_DIR=…       where the bundle is unpacked
 #                             (default /usr/local/lib/purge-warden)
 #   PURGE_ALLOW_PACKAGE_OVERLAP=1
@@ -188,7 +189,7 @@ detect_target() {
 	*) die "unsupported architecture: $m
 
 purge-warden publishes x86_64 builds only. Build from source instead:
-    https://github.com/purge-cc/Warden — see BUILDING.md" ;;
+    https://github.com/purge-cc/warden — see BUILDING.md" ;;
 	esac
 	[ "$(uname -s 2>/dev/null)" = Linux ] ||
 		die "purge-warden is a Linux systemd service; this host is not Linux."
@@ -200,7 +201,7 @@ fetch() {
 	if have curl; then
 		curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"
 	else
-		wget -q --https-only -O "$2" "$1"
+		wget -q --https-only --max-redirect=0 -O "$2" "$1"
 	fi
 }
 
@@ -220,6 +221,17 @@ validate_version() {
 	'' | *[!0-9A-Za-z.-]*) return 1 ;;
 	esac
 	printf '%s' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+}
+
+# The same shape release_publish.sh accepts for BASE_URL, so the publisher and
+# the fetcher agree. The case stage refuses a newline and any other character,
+# % and @ among them; the grep then checks the shape.
+validate_base_url() {
+	case "$BASE_URL" in
+	'' | *[!A-Za-z0-9.:/_~-]*) ;;
+	*) printf '%s' "$BASE_URL" | LC_ALL=C grep -Eq '^https://[A-Za-z0-9.-]+([/:][A-Za-z0-9._~:/-]*)?$' && return 0 ;;
+	esac
+	die "PURGE_BASE_URL must be https:// and a host, with only letters, digits and . : / _ ~ - (got: $BASE_URL). Unset it to use https://get.purge.cc."
 }
 
 resolve_version() {
@@ -272,7 +284,7 @@ download_and_verify() {
 
 If this version exists, the build for $TARGET may not be published.
 Releases after v0.43.0 publish x86_64 builds only. On other architectures,
-build from source: https://github.com/purge-cc/Warden — see BUILDING.md"
+build from source: https://github.com/purge-cc/warden — see BUILDING.md"
 	log "SHA256SUMS"
 	fetch "$BASE_URL/$VERSION/SHA256SUMS" "$WORKDIR/SHA256SUMS" ||
 		die "cannot fetch the checksum manifest — refusing to install an
@@ -329,16 +341,18 @@ validate_bundle_archive() {
 	tar -tzf "$WORKDIR/$ARTIFACT" >"$listing" ||
 		die "cannot inspect $ARTIFACT — the archive is corrupt."
 
-	# The bundle is an executable plus the exact installer support files. An
-	# unexpected member is a packaging error and could also be a traversal or
-	# link that escapes the private staging directory.
+	# The bundle is an executable plus the exact installer support files and
+	# the OUI vendor table, which a bundle may lack. An unexpected member is a
+	# packaging error and could also be a traversal or link that escapes the
+	# private staging directory.
 	while IFS= read -r member; do
 		case "$member" in
 		./ | ./warden | ./scripts/ | ./scripts/install.sh | \
 		./scripts/uninstall.sh | ./scripts/upgrade_config_gate.sh | \
 		./scripts/migrate-shield-to-warden.sh | ./systemd/ | \
 		./systemd/purge-warden.service | ./systemd/purge-warden-backup.service | \
-		./systemd/purge-warden-backup.timer | ./docs/ | ./docs/UPGRADE_RECOVERY.md) ;;
+		./systemd/purge-warden-backup.timer | ./docs/ | ./docs/UPGRADE_RECOVERY.md | \
+		./assets/ | ./assets/oui/ | ./assets/oui/oui.bin | ./assets/oui/oui.strings) ;;
 		*) die "the bundle contains an unexpected path: $member" ;;
 		esac
 	done <"$listing"
@@ -403,9 +417,10 @@ This is a broken release, not a broken host. Nothing was installed."
 		# run_installer cannot undo: a refusal keeps the installed release's bundle.
 		# Installers before 0.44.5 exit 2 on --preflight-only, so a pinned older
 		# release is asked only if its script has the option's case label (a
-		# comment that names the flag does not count).
+		# comment that names the flag does not count). It gets the staged binary
+		# first, as run_installer passes the bundle's.
 		if grep -q '^[[:space:]]*--preflight-only)' "$STAGING_DIR/scripts/install.sh"; then
-			preflight_out=$(PURGE_BUNDLE_DIR=$INSTALL_DIR bash "$STAGING_DIR/scripts/install.sh" --preflight-only "$@" 2>&1) || {
+			preflight_out=$(PURGE_BUNDLE_DIR=$INSTALL_DIR bash "$STAGING_DIR/scripts/install.sh" --preflight-only --binary "$STAGING_DIR/warden" "$@" 2>&1) || {
 				preflight_rc=$?
 				printf '%s\n' "$preflight_out"
 				exit "$preflight_rc"
@@ -466,6 +481,7 @@ read_dry_run_flag() { for arg do case $arg in --dry-run) DRY_RUN=1 DRY_RUN_ARG=1
 
 main() {
 	read_dry_run_flag "$@"
+	validate_base_url
 	require_root
 	require_tools
 	check_no_distro_package

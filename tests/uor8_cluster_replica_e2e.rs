@@ -160,21 +160,42 @@ impl Drop for Daemon {
 }
 
 fn free_tcp_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("reserve TCP port")
-        .local_addr()
-        .unwrap()
+    pick_port(false)
+}
+
+// Test ports sit below the ephemeral range: a port inside it can be taken by any
+// socket bound to port 0 between this check and the daemon's own bind. DNS and API
+// ports share one counter, so one binary never hands out a port twice.
+fn pick_port(udp_too: bool) -> SocketAddr {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const LOW: u32 = 20_000;
+    // shortcut: a range that starts at or below LOW falls back to LOW..32768, which
+    // overlaps it; choose another span if a test host ever has such a range.
+    let high = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse::<u32>().ok())
+        .filter(|start| *start > LOW)
+        .unwrap_or(32_768);
+    let span = high - LOW;
+    for _ in 0..span {
+        // Spread by pid so binaries that run at the same time start apart.
+        let slot = std::process::id()
+            .wrapping_mul(101)
+            .wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let addr = SocketAddr::from(([127, 0, 0, 1], (LOW + slot % span) as u16));
+        if let Ok(tcp) = TcpListener::bind(addr) {
+            if !udp_too || std::net::UdpSocket::bind(addr).is_ok() {
+                drop(tcp);
+                return addr;
+            }
+        }
+    }
+    panic!("no free test port")
 }
 
 fn free_dns_addr() -> SocketAddr {
-    for _ in 0..32 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve TCP DNS port");
-        let address = listener.local_addr().unwrap();
-        if std::net::UdpSocket::bind(address).is_ok() {
-            return address;
-        }
-    }
-    panic!("could not reserve a TCP+UDP DNS address");
+    pick_port(true)
 }
 
 #[tokio::test]

@@ -516,7 +516,7 @@ fn without_consent_the_config_does_not_load() {
 ///
 /// It used to read "…and permits nothing": an untagged allow-list
 /// intersected no profile's tags, so its bit never entered `list_bitmask`
-/// and the deny list was unopposed. `_docs/features/profile_list_policy.md`
+/// and the deny list was unopposed. the design notes
 /// §2.2 retires that property by name — *"Allow-list senza tag = inerte →
 /// ritirato, perde la premessa"* — because direction is now inherited by
 /// every profile from the list's own `kind`. An untagged allow-list is not

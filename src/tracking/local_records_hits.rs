@@ -1,4 +1,4 @@
-//! Sprint 44 T3 — per-record hit counter for the Local DNS Scoping v2
+//! an earlier release — per-record hit counter for the Local DNS Scoping v2
 //! feature.
 //!
 //! Lock-free atomic counter keyed per `(scope, apex)` tuple, where `scope`
@@ -23,7 +23,7 @@
 //! The counter is cumulative-since-boot. The §9 "hits (24h)" column
 //! header in the TUI is honoured by labelling the column "hits (since
 //! boot)" until a future sprint grows the counter to a 24-bucket
-//! rolling ring (see `_docs/features/local_dns_scoping.md` §14.3
+//! rolling ring (see the design notes §14.3
 //! carry-forward). Cumulative is sufficient signal for the operator
 //! ("which records actually fire?") and avoids paying for a per-second
 //! tick advance on the hot path.

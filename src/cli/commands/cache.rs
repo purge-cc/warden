@@ -15,6 +15,7 @@
 
 use std::path::Path;
 
+use super::IPC_TOKEN_HINT;
 use crate::ipc::protocol::{IpcCommand, IpcResponse};
 use crate::ipc::socket_client;
 
@@ -59,7 +60,7 @@ pub async fn run_flush(
                  there is no signal-based fallback. Check that:\n  \
                  • the daemon is running (`warden status`)\n  \
                  • the socket path matches your config\n  \
-                 • you have a valid token (`warden token generate` if not)"
+                 • {IPC_TOKEN_HINT}"
             );
         }
     }

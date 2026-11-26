@@ -1,5 +1,5 @@
 //! `ProfileUpdatePatch.tags` is **refused** over IPC —
-//! `_docs/features/profile_list_policy.md` §4 S3.
+//! the design notes §4 S3.
 //!
 //! # What this file used to prove
 //!
@@ -83,6 +83,7 @@ async fn spawn_fixture() -> Fixture {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -104,7 +105,7 @@ async fn spawn_fixture() -> Fixture {
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             purge_warden::ipc::socket_server::ListManagerEndpoint::EmptyStable,
         )),
@@ -114,6 +115,9 @@ async fn spawn_fixture() -> Fixture {
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     };
 
     let handle = spawn_ipc_server(socket_path.clone(), Arc::new(state))
@@ -200,7 +204,7 @@ async fn a_profile_tags_delta_is_refused_over_ipc_and_writes_nothing() {
 /// The TUI's profile modal submits its whole patch on every save, so a form
 /// that changed only a scalar can carry `TagsPatch { add: [], remove: [] }`.
 /// Refusing that would make unrelated fields unwritable through a rule about
-/// tags — the refusal-that-cannot-be-satisfied shape CLAUDE.md records for
+/// tags — the refusal-that-cannot-be-satisfied shape the project rules records for
 /// the old TUI consent gate.
 #[tokio::test]
 async fn an_empty_tags_delta_is_not_refused() {

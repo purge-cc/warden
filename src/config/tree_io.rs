@@ -32,6 +32,10 @@ impl MemberKey {
         );
         Ok(Self(path))
     }
+
+    pub(crate) fn as_os_str(&self) -> &OsStr {
+        self.0.as_os_str()
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -303,7 +303,7 @@ fn future_retired_at_is_refused() {
     );
 }
 
-/// schema-02 (rev-2606): `ConfigV1::test_scaffold()` is a VALID config —
+/// schema-02 (an internal review): `ConfigV1::test_scaffold()` is a VALID config —
 /// the manual `Default` pins `schema_version = SCHEMA_VERSION_V1`
 /// instead of the derive's 0, which `validate` rejects. Internal
 /// construction sites no longer need to hand-patch the version.
@@ -319,7 +319,7 @@ fn cluster_default_is_inert_and_valid() {
     // The default `[cluster]` (disabled, primary) adds no errors —
     // proves the section is inert.
     let mut errs = Vec::new();
-    check_cluster(&basic_config(), &mut errs);
+    check_cluster(&basic_config(), &mut errs, &mut AuditWarnings::silent());
     assert!(
         errs.is_empty(),
         "default cluster must produce no errors: {errs:?}"
@@ -333,7 +333,7 @@ fn cluster_enabled_without_token_hash_errors() {
     c.cluster.enabled = true;
     c.cluster.token_hash = None;
     let mut errs = Vec::new();
-    check_cluster(&c, &mut errs);
+    check_cluster(&c, &mut errs, &mut AuditWarnings::silent());
     assert_eq!(errs.len(), 1);
     assert!(errs[0].to_string().contains("token_hash"));
 }
@@ -344,7 +344,7 @@ fn cluster_enabled_with_blank_token_hash_errors() {
     c.cluster.enabled = true;
     c.cluster.token_hash = Some("   ".into());
     let mut errs = Vec::new();
-    check_cluster(&c, &mut errs);
+    check_cluster(&c, &mut errs, &mut AuditWarnings::silent());
     assert_eq!(errs.len(), 1);
 }
 
@@ -354,7 +354,7 @@ fn cluster_enabled_with_token_hash_ok() {
     c.cluster.enabled = true;
     c.cluster.token_hash = Some("a".repeat(64));
     let mut errs = Vec::new();
-    check_cluster(&c, &mut errs);
+    check_cluster(&c, &mut errs, &mut AuditWarnings::silent());
     assert!(errs.is_empty(), "{errs:?}");
 }
 
@@ -364,7 +364,7 @@ fn cluster_secondary_without_peer_errors() {
     c.cluster.role = ClusterRole::Secondary;
     c.cluster.peer = None;
     let mut errs = Vec::new();
-    check_cluster(&c, &mut errs);
+    check_cluster(&c, &mut errs, &mut AuditWarnings::silent());
     assert_eq!(errs.len(), 1);
     assert!(errs[0].to_string().contains("peer"));
 }
@@ -375,7 +375,7 @@ fn cluster_secondary_with_peer_ok() {
     c.cluster.role = ClusterRole::Secondary;
     c.cluster.peer = Some("https://10.10.1.94:8053".into());
     let mut errs = Vec::new();
-    check_cluster(&c, &mut errs);
+    check_cluster(&c, &mut errs, &mut AuditWarnings::silent());
     assert!(errs.is_empty(), "{errs:?}");
 }
 
@@ -384,9 +384,65 @@ fn cluster_invalid_allow_peer_cidr_errors() {
     let mut c = ConfigV1::test_scaffold();
     c.cluster.allow_peer = vec!["not-a-cidr".into(), "10.10.1.0/24".into()];
     let mut errs = Vec::new();
-    check_cluster(&c, &mut errs);
+    let mut warns = AuditWarnings::silent();
+    check_cluster(&c, &mut errs, &mut warns);
     assert_eq!(errs.len(), 1, "only the bad entry errors: {errs:?}");
     assert!(errs[0].to_string().contains("not-a-cidr"));
+    assert!(
+        warns.into_messages().is_empty(),
+        "an error, not also a warning"
+    );
+}
+
+#[test]
+fn cluster_allow_peer_with_host_bits_warns_and_still_validates() {
+    let mut c = basic_config();
+    c.cluster.allow_peer = vec![
+        "10.0.0.0/8".into(),
+        "10.10.1.94/8".into(),
+        "fd00::1/64".into(),
+    ];
+    let mut warns = AuditWarnings::silent();
+    let result = validate_collect(&c, now(), &mut warns, None, None);
+    assert!(result.is_ok(), "{result:?}");
+    let host_bits = |index: &str, entry: &str, network: &str| {
+        CLUSTER_ALLOW_PEER_HOST_BITS
+            .replace("{index}", index)
+            .replace("{entry}", entry)
+            .replace("{network}", network)
+    };
+    let allow_peer: Vec<String> = warns
+        .into_messages()
+        .into_iter()
+        .filter(|message| message.starts_with("cluster.allow_peer["))
+        .collect();
+    assert_eq!(
+        allow_peer,
+        [
+            host_bits("1", "10.10.1.94/8", "10.0.0.0/8"),
+            host_bits("2", "fd00::1/64", "fd00::/64"),
+        ]
+    );
+}
+
+#[test]
+fn cluster_allow_peer_aligned_bare_and_wide_entries_do_not_warn() {
+    let mut c = ConfigV1::test_scaffold();
+    c.cluster.allow_peer = [
+        "10.0.0.0/8",
+        "10.10.1.94",
+        "10.10.1.94/32",
+        "fd00::/64",
+        "0.0.0.0/0",
+        "::/0",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut errs = Vec::new();
+    let mut warns = AuditWarnings::silent();
+    check_cluster(&c, &mut errs, &mut warns);
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(warns.into_messages().is_empty());
 }
 
 #[test]
@@ -409,7 +465,7 @@ fn cluster_secondary_plaintext_offbox_peer_errors() {
     c.cluster.role = ClusterRole::Secondary;
     c.cluster.peer = Some("http://10.10.1.94:8053".into());
     let mut errs = Vec::new();
-    check_cluster(&c, &mut errs);
+    check_cluster(&c, &mut errs, &mut AuditWarnings::silent());
     assert_eq!(errs.len(), 1, "{errs:?}");
     assert!(errs[0].to_string().contains("peer"));
     // A loopback http:// peer (the CT-smoke rig) is still accepted.
@@ -417,7 +473,7 @@ fn cluster_secondary_plaintext_offbox_peer_errors() {
     c2.cluster.role = ClusterRole::Secondary;
     c2.cluster.peer = Some("http://127.0.0.1:18080".into());
     let mut errs2 = Vec::new();
-    check_cluster(&c2, &mut errs2);
+    check_cluster(&c2, &mut errs2, &mut AuditWarnings::silent());
     assert!(errs2.is_empty(), "loopback http peer must pass: {errs2:?}");
 }
 
@@ -429,7 +485,7 @@ fn cluster_zero_poll_interval_when_enabled_errors() {
     c.cluster.token_hash = Some("a".repeat(64));
     c.cluster.poll_interval_secs = 0;
     let mut errs = Vec::new();
-    check_cluster(&c, &mut errs);
+    check_cluster(&c, &mut errs, &mut AuditWarnings::silent());
     assert_eq!(errs.len(), 1, "{errs:?}");
     assert!(errs[0].to_string().contains("poll_interval_secs"));
 }
@@ -545,7 +601,7 @@ fn an_unjoined_secondary_gets_no_exemption() {
     );
 }
 
-// ── [api] (rev-2606 §07) ──────────────────────────────
+// ── [api] (an internal review §07) ──────────────────────────────
 
 #[test]
 fn api_disabled_section_inert_ok() {
@@ -625,7 +681,7 @@ fn api_enabled_nonloopback_with_tls_ok() {
 
 #[test]
 fn api_metrics_on_public_warns_not_errors() {
-    // rev-2606 §07 addendum: `metrics_enabled` + non-loopback (with TLS set,
+    // an internal review §07 addendum: `metrics_enabled` + non-loopback (with TLS set,
     // so the cleartext rule passes) is a posture WARN, not a hard error —
     // `check_api` must still validate clean. The warn is an audit-log
     // side-effect (like cidr-02); here we pin that it does NOT block boot.
@@ -682,6 +738,251 @@ fn api_enabled_no_token_fails_full_validate() {
     assert!(errs
         .iter()
         .any(|e| matches!(e, ConfigError::MissingRequired(_)) && e.to_string().contains("api")));
+}
+
+// ── [api] agent access ────────────────────────────────
+
+#[test]
+fn api_agent_only_needs_no_token_hash() {
+    // Agent-only mode leaves `enabled` false: no admin token, plain HTTP
+    // on the default loopback listen.
+    let mut c = ConfigV1::test_scaffold();
+    c.api.mcp_enabled = true;
+    c.api.token_hash = None;
+    let mut errs = Vec::new();
+    check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn api_agent_only_keeps_the_tls_rules() {
+    let mut c = ConfigV1::test_scaffold();
+    c.api.mcp_enabled = true;
+    c.api.listen = "192.168.1.10:8443".parse().unwrap();
+    let mut errs = Vec::new();
+    check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].context().reason, API_NONLOOPBACK_REQUIRES_TLS);
+
+    c.api.tls_cert = Some("/etc/warden/agent.crt".into());
+    let mut errs = Vec::new();
+    check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].context().reason, API_TLS_PAIR_INCOMPLETE);
+
+    c.api.tls_key = Some("/etc/warden/agent.key".into());
+    let mut errs = Vec::new();
+    check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn api_enabled_with_agent_access_still_requires_token_hash() {
+    // A later edit that sets `enabled = true` without a token fails
+    // exactly as before, agent access or not.
+    let mut c = ConfigV1::test_scaffold();
+    c.api.enabled = true;
+    c.api.mcp_enabled = true;
+    c.api.token_hash = None;
+    let mut errs = Vec::new();
+    check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(matches!(errs[0], ConfigError::MissingRequired(_)));
+    assert_eq!(errs[0].context().reason, API_ENABLED_REQUIRES_TOKEN_HASH);
+}
+
+#[test]
+fn api_primary_waiver_holds_with_agent_access() {
+    let mut c = ConfigV1::test_scaffold();
+    c.cluster.enabled = true;
+    c.cluster.role = ClusterRole::Primary;
+    c.cluster.membership_version = Some(1);
+    c.api.enabled = true;
+    c.api.mcp_enabled = true;
+    c.api.token_hash = None;
+    let mut errs = Vec::new();
+    check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn api_allow_from_checked_whenever_the_listener_runs() {
+    // Both flags off: inert, like every other `[api]` rule. Either flag
+    // on: the entry is refused.
+    for (enabled, mcp_enabled, refused) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let mut c = ConfigV1::test_scaffold();
+        c.api.enabled = enabled;
+        c.api.mcp_enabled = mcp_enabled;
+        c.api.token_hash = Some("a".repeat(64));
+        c.api.allow_from = vec!["0.0.0.0/0".into(), "bogus".into()];
+        let mut errs = Vec::new();
+        check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+        let expected = if refused { 2 } else { 0 };
+        assert_eq!(
+            errs.len(),
+            expected,
+            "enabled {enabled} mcp_enabled {mcp_enabled}: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn api_allow_from_invalid_entry_errors() {
+    let mut c = ConfigV1::test_scaffold();
+    c.api.mcp_enabled = true;
+    c.api.allow_from = vec![
+        "192.168.1.0/24".into(),
+        "not-a-cidr".into(),
+        "10.0.0.0/33".into(),
+        "fd00::/129".into(),
+    ];
+    let mut errs = Vec::new();
+    check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+    assert_eq!(errs.len(), 3, "{errs:?}");
+    for (err, (i, entry)) in
+        errs.iter()
+            .zip([(1, "not-a-cidr"), (2, "10.0.0.0/33"), (3, "fd00::/129")])
+    {
+        assert!(matches!(err, ConfigError::ValidationFailed(_)));
+        let ctx = err.context();
+        assert_eq!(
+            ctx.entity.as_deref(),
+            Some(format!("api.allow_from[{i}]").as_str())
+        );
+        let (head, _) = API_ALLOW_FROM_INVALID.split_once("{reason}").unwrap();
+        assert!(
+            ctx.reason.starts_with(&head.replace("{entry}", entry)),
+            "{}",
+            ctx.reason
+        );
+    }
+}
+
+#[test]
+fn api_allow_from_too_wide_entry_errors() {
+    for entry in [
+        "0.0.0.0/0",
+        "10.1.2.3/0",
+        "0.0.0.0/00",
+        "::/0",
+        "::ffff:0.0.0.0/96",
+        "::ffff:0:0/96",
+        "::/80",
+        "::/1",
+    ] {
+        let mut c = ConfigV1::test_scaffold();
+        c.api.mcp_enabled = true;
+        c.api.allow_from = vec![entry.into()];
+        let mut errs = Vec::new();
+        check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+        assert_eq!(errs.len(), 1, "{entry}: {errs:?}");
+        let ctx = errs[0].context();
+        assert_eq!(
+            ctx.reason,
+            API_ALLOW_FROM_TOO_WIDE.replace("{entry}", entry)
+        );
+        assert_eq!(ctx.entity.as_deref(), Some("api.allow_from[0]"));
+    }
+}
+
+#[test]
+fn api_allow_from_mapped_entry_errors() {
+    // The listener sees IPv4 peers as IPv4, so a mapped block never
+    // matches; a mapped /96 or wider is the too-wide refusal instead.
+    for entry in [
+        "::ffff:0:0/97",
+        "::ffff:192.168.1.0/120",
+        "::ffff:10.10.1.94",
+    ] {
+        let mut c = ConfigV1::test_scaffold();
+        c.api.mcp_enabled = true;
+        c.api.allow_from = vec![entry.into()];
+        let mut errs = Vec::new();
+        check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+        assert_eq!(errs.len(), 1, "{entry}: {errs:?}");
+        let ctx = errs[0].context();
+        assert_eq!(ctx.reason, API_ALLOW_FROM_MAPPED.replace("{entry}", entry));
+        assert_eq!(ctx.entity.as_deref(), Some("api.allow_from[0]"));
+    }
+}
+
+#[test]
+fn api_allow_from_host_bits_entry_errors() {
+    for entry in ["10.10.1.94/24", "192.168.1.5/8", "fd00::1/64"] {
+        let mut c = ConfigV1::test_scaffold();
+        c.api.mcp_enabled = true;
+        c.api.allow_from = vec![entry.into()];
+        let mut errs = Vec::new();
+        check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+        assert_eq!(errs.len(), 1, "{entry}: {errs:?}");
+        let ctx = errs[0].context();
+        assert_eq!(
+            ctx.reason,
+            API_ALLOW_FROM_HOST_BITS.replace("{entry}", entry)
+        );
+        assert_eq!(ctx.entity.as_deref(), Some("api.allow_from[0]"));
+    }
+}
+
+#[test]
+fn api_allow_from_narrow_entries_pass() {
+    let mut c = ConfigV1::test_scaffold();
+    c.api.mcp_enabled = true;
+    c.api.allow_from = vec![
+        "192.168.1.0/24".into(),
+        "10.10.1.94".into(),
+        "0.0.0.0/1".into(),
+        "10.10.1.0/24".into(),
+        "10.10.1.94/32".into(),
+        "::/96".into(),
+        "2001:db8::/32".into(),
+        "::1".into(),
+    ];
+    let mut errs = Vec::new();
+    check_api(&c, &mut errs, &mut AuditWarnings::emitting());
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn api_agent_only_wide_allow_from_fails_full_validate() {
+    // Wired into `validate()`, so load, reload and `config lint` refuse it.
+    let mut c = basic_config();
+    c.api.mcp_enabled = true;
+    assert!(validate(&c, now()).is_ok(), "{:?}", validate(&c, now()));
+    c.api.allow_from = vec!["::/0".into()];
+    let errs = validate(&c, now()).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.context().reason == API_ALLOW_FROM_TOO_WIDE.replace("{entry}", "::/0")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn api_metrics_warning_needs_the_rest_api() {
+    // An agent-only listener mounts no `/metrics`, so the public-scrape
+    // warning would be false there.
+    for (enabled, warned) in [(false, false), (true, true)] {
+        let mut c = ConfigV1::test_scaffold();
+        c.api.enabled = enabled;
+        c.api.mcp_enabled = true;
+        c.api.token_hash = Some("a".repeat(64));
+        c.api.metrics_enabled = true;
+        c.api.listen = "10.0.0.1:8053".parse().unwrap();
+        c.api.tls_cert = Some("/etc/warden/api.crt".into());
+        c.api.tls_key = Some("/etc/warden/api.key".into());
+        let mut errs = Vec::new();
+        let mut warns = AuditWarnings::silent();
+        check_api(&c, &mut errs, &mut warns);
+        assert!(errs.is_empty(), "{errs:?}");
+        let msgs = warns.into_messages();
+        assert_eq!(!msgs.is_empty(), warned, "enabled {enabled}: {msgs:?}");
+    }
 }
 
 // ── schema_version ────────────────────────────────────
@@ -895,7 +1196,7 @@ fn subnet_referencing_unknown_profile_rejected() {
         .any(|e| matches!(e, ConfigError::CrossRefMiss(_))));
 }
 
-// ── rev-2606 schema-validator-08: duplicate subnet CIDRs ──────
+// ── an internal review schema-validator-08: duplicate subnet CIDRs ──────
 
 fn test_subnet(id: &str, cidr: &str, profile: &str, priority: i32) -> Subnet {
     Subnet {
@@ -972,7 +1273,7 @@ fn duplicate_cidr_same_profile_accepted() {
     assert!(validate(&c, now()).is_ok());
 }
 
-// ── rev-2606 schema-validator-11: display_name / free-text bounds ──
+// ── an internal review schema-validator-11: display_name / free-text bounds ──
 
 #[test]
 fn empty_display_name_rejected_per_entity() {
@@ -1147,11 +1448,11 @@ fn schedule_invalid_hours_rejected() {
 
 #[test]
 fn schedule_past_expiry_accepted_as_inert() {
-    // rev-2606 schema-validator-01 regression: an expired one-shot
-    // schedule on disk must NOT fail validation — the old hard error
-    // bricked boot, reload, and every CLI mutation the moment a
-    // `warden device quiet` window lapsed. The row is inert at
-    // resolver build and gets pruned; validation only WARNs.
+    // An expired one-shot schedule on disk must not fail validation: a
+    // hard error would refuse boot, reload and every CLI mutation once a
+    // `warden device quiet` window lapses. The row is inert at resolver
+    // build and stays in the file until `warden device quiet` runs or
+    // `warden schedule remove` drops it; validation only warns.
     let mut c = basic_config();
     c.devices.push(device("edo", "10.0.0.1", Some("default")));
     c.schedules.push(Schedule {
@@ -1164,7 +1465,19 @@ fn schedule_past_expiry_accepted_as_inert() {
         hours: "22:00-06:00".into(),
         expires_at: Some(datetime!(2020-01-01 00:00:00 UTC)),
     });
-    validate(&c, now()).expect("expired schedule must not fail validation");
+    let mut warns = AuditWarnings::silent();
+    validate_collect(&c, now(), &mut warns, None, None)
+        .expect("expired schedule must not fail validation");
+    let msgs = warns.into_messages();
+    let msg = msgs
+        .iter()
+        .find(|m| m.contains(".expires_at"))
+        .unwrap_or_else(|| panic!("no expiry warning in {msgs:?}"));
+    assert!(msg.contains("schedules[0] \"x\".expires_at"), "{msg}");
+    assert!(msg.contains("is in the past"), "{msg}");
+    assert!(msg.contains("`warden device quiet`"), "{msg}");
+    assert!(msg.contains("`warden schedule remove x`"), "{msg}");
+    assert!(!msg.contains("prune"), "{msg}");
 }
 
 #[test]
@@ -1186,7 +1499,7 @@ fn schedule_future_expiry_accepted() {
 
 #[test]
 fn schedule_all_day_midnight_form_accepted() {
-    // rev-2606 devices-01: `00:00-00:00` is the engine's canonical
+    // an internal review devices-01: `00:00-00:00` is the engine's canonical
     // always-on window (res-13 carve-out in ParsedSchedule::parse_v1)
     // and what `warden device quiet` writes — the validator must
     // mirror the engine, not reject the one form that has no
@@ -1311,7 +1624,7 @@ fn clear_priority_winner_accepted() {
 
 #[test]
 fn ambiguous_priority_via_device_side_groups_rejected() {
-    // rev-2606 schema-validator-04: the primary CLI join path writes
+    // an internal review schema-validator-04: the primary CLI join path writes
     // `[[devices]].groups`, which this check used to be blind to —
     // the exact conflict below linted clean and the resolver
     // tie-broke by id silently.
@@ -1371,7 +1684,7 @@ fn symmetric_membership_not_double_counted() {
     assert!(validate(&c, now()).is_ok());
 }
 
-// ── rev-2606 schema-validator-07/-09 — WITHDRAWN at the plp cutover ──
+// ── an internal review schema-validator-07/-09 — WITHDRAWN at the plp cutover ──
 //
 // `typo_tagged_config_still_validates_ok` and its `slug()` helper lived
 // here. The test built a config whose tags all missed and asserted
@@ -1485,7 +1798,7 @@ fn server_default_ttl_zero_rejected() {
 }
 
 // ── server.listen × server.allow_from open-resolver gate ──────
-// rev-2606 init-01: the unspecified-bind + empty-ACL combination is
+// an internal review init-01: the unspecified-bind + empty-ACL combination is
 // an open resolver (the DNS handler accepts ALL sources on an empty
 // ACL). These pins keep the three "the validator already refuses"
 // comments (dns/handler.rs, start.rs ×2) true.
@@ -1704,7 +2017,7 @@ fn every_schema_struct_denies_unknown_fields() {
     );
 }
 
-// ── Sprint 38 QLP3: [tracking] knobs ─────────────────────
+// ── an earlier release: [tracking] knobs ─────────────────────
 
 fn has_entity(errs: &[ConfigError], entity: &str) -> bool {
     errs.iter().any(|e| match e {
@@ -1734,7 +2047,7 @@ fn tracking_config_rejects_retention_days_out_of_range() {
     }
 }
 
-// ── rev-2606 settings-02 — zero intervals abort the daemon ───
+// ── an internal review settings-02 — zero intervals abort the daemon ───
 
 #[test]
 fn tracking_zero_intervals_rejected() {
@@ -1768,7 +2081,7 @@ fn lists_zero_update_interval_rejected() {
 
 #[test]
 fn lists_shrink_guard_pct_out_of_range_rejected() {
-    // rev-2606 §06 manager-01: 0 and >100 are misconfigurations.
+    // an internal review §06 manager-01: 0 and >100 are misconfigurations.
     let mut c = basic_config();
     for bad in [0u8, 101, 255] {
         c.lists.shrink_guard_max_drop_pct = bad;
@@ -1787,7 +2100,7 @@ fn lists_shrink_guard_pct_out_of_range_rejected() {
     }
 }
 
-// ── rev-2606 config-01 / settings-12 — [security] scalars ────
+// ── an internal review config-01 / settings-12 — [security] scalars ────
 
 #[test]
 fn security_rrl_zero_rps_rejected() {
@@ -1960,7 +2273,7 @@ fn security_gates_scoped_to_enabled_flags() {
     );
 }
 
-// ── rev-2606 settings-11 / schema-validator-02 — [cache] ─────
+// ── an internal review settings-11 / schema-validator-02 — [cache] ─────
 
 #[test]
 fn cache_inverted_ttl_pair_rejected() {
@@ -2153,7 +2466,7 @@ fn whitespace_only_control_chars_are_refused() {
     );
 }
 
-// ── rev-2606 blocklist-02 — max_consecutive_failures ─────────
+// ── an internal review blocklist-02 — max_consecutive_failures ─────────
 
 #[test]
 fn blocklist_zero_max_consecutive_failures_rejected() {
@@ -2176,7 +2489,7 @@ fn blocklist_zero_max_consecutive_failures_rejected() {
     assert!(validate(&c, now()).is_ok(), "1 is valid");
 }
 
-// ── rev-2606 schema-validator-02 — server/upstream/backup ────
+// ── an internal review schema-validator-02 — server/upstream/backup ────
 
 #[test]
 fn server_zero_tcp_timeout_rejected() {
@@ -2186,6 +2499,17 @@ fn server_zero_tcp_timeout_rejected() {
     assert!(has_entity(&errs, "server.tcp_timeout_secs"));
 
     c.server.tcp_timeout_secs = 1;
+    assert!(validate(&c, now()).is_ok());
+}
+
+#[test]
+fn server_zero_max_in_flight_queries_rejected() {
+    let mut c = basic_config();
+    c.server.max_in_flight_queries = 0;
+    let errs = validate(&c, now()).unwrap_err();
+    assert!(has_entity(&errs, "server.max_in_flight_queries"));
+
+    c.server.max_in_flight_queries = 1;
     assert!(validate(&c, now()).is_ok());
 }
 
@@ -2207,14 +2531,14 @@ fn upstream_empty_servers_rejected() {
     let errs = validate(&c, now()).unwrap_err();
     assert!(has_entity(&errs, "upstream.servers"));
 
-    // Non-empty AND shape-valid for the default (plain) mode. rev-2606
+    // Non-empty AND shape-valid for the default (plain) mode. an internal review
     // added per-entry shape validation, so a DoH URL here (the previous
     // placeholder) is now correctly rejected under `mode = "plain"`.
     c.upstream.servers = vec!["1.1.1.1:53".into()];
     assert!(validate(&c, now()).is_ok());
 }
 
-// ── rev-2606 rev2606-upstream-server-shape-lint ───────────
+// ── an internal review rev2606-upstream-server-shape-lint ───────────
 
 #[test]
 fn upstream_malformed_plain_server_rejected() {
@@ -2292,6 +2616,46 @@ fn forwarding_malformed_and_valid_servers() {
     assert!(validate(&c, now()).is_ok());
 }
 
+/// A doq list loads only on a build with DNS-over-QUIC: the primary list,
+/// the fallback and a forwarding zone alike.
+#[test]
+fn a_doq_list_loads_only_on_a_build_with_dns_over_quic() {
+    use crate::config::settings::{FallbackConfig, ForwardingZoneConfig};
+    let servers = vec!["resolver.example:853".to_owned()];
+    let mut primary = basic_config();
+    primary.upstream.mode = UpstreamMode::Doq;
+    primary.upstream.servers = servers.clone();
+    let mut fallback = basic_config();
+    fallback.upstream.fallback = Some(FallbackConfig {
+        mode: UpstreamMode::Doq,
+        servers: servers.clone(),
+    });
+    let mut zone = basic_config();
+    zone.forwarding = vec![ForwardingZoneConfig {
+        suffix: "corp.example.com".into(),
+        mode: UpstreamMode::Doq,
+        servers,
+    }];
+    let cases = [
+        (primary, "upstream.servers"),
+        (fallback, "upstream.fallback.servers"),
+        (zone, "forwarding[corp.example.com].servers"),
+    ];
+    for (config, entity) in cases {
+        let result = validate(&config, now());
+        if cfg!(feature = "doq") {
+            assert!(result.is_ok(), "{entity}: {result:?}");
+            continue;
+        }
+        let errs = result.unwrap_err();
+        assert_eq!(errs.len(), 1, "{entity}: {errs:?}");
+        assert!(has_entity(&errs, entity), "{errs:?}");
+        let text = errs[0].to_string();
+        assert!(text.contains(UPSTREAM_DOQ_NOT_BUILT), "{text}");
+        assert!(!text.contains("warden init"), "{text}");
+    }
+}
+
 #[test]
 fn backup_unparseable_auto_interval_rejected() {
     let mut c = basic_config();
@@ -2314,7 +2678,7 @@ fn backup_unparseable_auto_interval_rejected() {
     assert!(validate(&c, now()).is_ok(), "unset auto_interval is valid");
 }
 
-// ── rev-2606 settings-13 — [dnssec] caps ─────────────────────
+// ── an internal review settings-13 — [dnssec] caps ─────────────────────
 
 #[test]
 fn dnssec_zero_caps_rejected_when_mode_active() {
@@ -2369,7 +2733,7 @@ fn dnssec_caps_inert_when_mode_off() {
     );
 }
 
-// ── rev-2606 settings-03 — [lists] caps fail-open at 0 ───────
+// ── an internal review settings-03 — [lists] caps fail-open at 0 ───────
 
 #[test]
 fn lists_zero_caps_rejected() {
@@ -2387,7 +2751,7 @@ fn lists_zero_caps_rejected() {
     assert!(validate(&c, now()).is_ok(), "caps of 1 are valid");
 }
 
-// ── Sprint 43 T4 — DM1 / DM6 device overlay validation ───────
+// ── an earlier release — DM1 / DM6 device overlay validation ───────
 
 fn admin_rule(id: &str, rule: &str) -> super::super::admin_rule::AdminRule {
     super::super::admin_rule::AdminRule {
@@ -2446,7 +2810,7 @@ fn device_with_known_rule_ids_accepted() {
     assert!(validate(&c, now()).is_ok());
 }
 
-// ── rev-2606 schema-validator-05: admin rule text parse-validated ──
+// ── an internal review schema-validator-05: admin rule text parse-validated ──
 
 #[test]
 fn admin_rule_broken_regex_rejected() {
@@ -2724,7 +3088,7 @@ fn unsigned_allow_list_accepted_format_helper_substitutes() {
     assert!(!s.contains("{id}"), "placeholder left unsubstituted: {s}");
 }
 
-/// Sprint 50 T2: byte-for-byte pin for the new frozen string.
+/// an earlier release: byte-for-byte pin for the new frozen string.
 /// `tests/frozen_strings_s50.rs` (T5 deliverable) will mirror this
 /// assertion into the dedicated frozen-strings file; pinning here as
 /// well guards against accidental rewording during the inter-phase
@@ -2776,7 +3140,7 @@ fn network_name_wildcard_without_name_format_helper_substitutes() {
     assert!(!s.contains("{id}"));
 }
 
-// ── rev-2606 §05 schema-validator-03 ──────────────────────────────
+// ── an internal review §05 schema-validator-03 ──────────────────────────────
 //
 // The lint and the fetcher must agree on which list URLs can ever be
 // downloaded. The host verdict is the fetcher's own `validate_list_url`;
@@ -2820,7 +3184,7 @@ fn blocklist_url_policy_agrees_with_the_fetcher() {
         "https://[::ffff:127.0.0.1]/ads.txt",
         // RFC 3849 documentation prefix, not a real provider's address:
         // a public v6 literal is needed here and a vendor one would put a
-        // named service into src/ for no reason (CLAUDE.md Rule 10).
+        // named service into src/ for no reason (the project rules Rule 10).
         "https://[2001:db8::1]/ads.txt",
         "https://lists.purge.cc:8443/ads.txt",
         "https://192.0.2.10:8443/ads.txt",
@@ -2969,7 +3333,7 @@ fn a_profile_that_ignores_every_list_is_warned_about() {
 /// Control arm for the test above. Without it, the assertion there also
 /// passes against a validator that warned about *every* profile — which
 /// is the failure mode this whole class of WARN dies of, and the one
-/// CLAUDE.md names twice for detectors.
+/// the project rules names twice for detectors.
 #[test]
 fn a_profile_that_filters_one_list_is_silent() {
     let c = basic_config();
@@ -4253,7 +4617,7 @@ fn profile_ecs_subnet_prefix_v6_too_large_rejected() {
     );
 }
 
-/// cfg-validator-05 (rev-2606): a set-but-out-of-range prefix is
+/// cfg-validator-05 (an internal review): a set-but-out-of-range prefix is
 /// rejected even when `mode` is inherited (None) — pre-fix it loaded
 /// clean and `EdnsClientSubnet::new(..).ok()` silently disabled ECS
 /// for the profile at query time.
@@ -4306,7 +4670,7 @@ fn profile_ecs_subnet_valid_prefixes_pass() {
 
 #[test]
 fn profile_ecs_coarse_rejects_out_of_range_prefixes() {
-    // cfg-validator-05 (rev-2606): pre-fix, coarse ignored explicit
+    // cfg-validator-05 (an internal review): pre-fix, coarse ignored explicit
     // prefix values entirely (out-of-range accepted as inert). A set
     // value is now range-checked in every mode — coarse hardcodes
     // /24 + /56 at runtime, but a broken override would arm itself
@@ -4343,7 +4707,7 @@ fn profile_ecs_coarse_rejects_out_of_range_prefixes() {
 
 #[test]
 fn profile_ecs_off_rejects_out_of_range_prefixes() {
-    // cfg-validator-05 (rev-2606): same as coarse — `off` ignores the
+    // cfg-validator-05 (an internal review): same as coarse — `off` ignores the
     // fields at runtime, but a set-but-broken value is rejected at
     // lint so it cannot lie dormant.
     let mut c = basic_config();
@@ -4426,6 +4790,55 @@ fn warns_for(c: &ConfigV1) -> Vec<String> {
     let mut warns = AuditWarnings::silent();
     let _ = validate_collect(c, now(), &mut warns, None, None);
     warns.into_messages()
+}
+
+fn ip_only_warnings(c: &ConfigV1) -> Vec<String> {
+    warns_for(c)
+        .into_iter()
+        .filter(|w| w.contains("enforce_device_mac"))
+        .collect()
+}
+
+#[test]
+fn ip_only_device_warns_once_with_or_without_a_profile() {
+    for profile in [Some("default"), None] {
+        let mut c = basic_config();
+        c.devices.push(device("laptop", "192.0.2.10", profile));
+        let warns = ip_only_warnings(&c);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        for text in [
+            "device \"laptop\"",
+            "profile, groups, schedules and `unfiltered`",
+            "`warden device set laptop mac <mac>`",
+            "`enforce_device_mac = false`",
+        ] {
+            assert!(warns[0].contains(text), "{text}: {warns:?}");
+        }
+    }
+}
+
+#[test]
+fn a_device_with_a_mac_or_an_alias_raises_no_mac_warning() {
+    let mut with_mac = basic_config();
+    let mut d = device("laptop", "192.0.2.10", Some("default"));
+    d.mac = Some("AA:BB:CC:DD:EE:01".into());
+    with_mac.devices.push(d);
+    assert_eq!(ip_only_warnings(&with_mac), Vec::<String>::new());
+
+    let mut with_alias = basic_config();
+    let mut d = device("laptop", "192.0.2.10", Some("default"));
+    d.mac_aliases = vec!["AA:BB:CC:DD:EE:01".into()];
+    with_alias.devices.push(d);
+    assert_eq!(ip_only_warnings(&with_alias), Vec::<String>::new());
+}
+
+#[test]
+fn ip_only_device_raises_no_mac_warning_with_enforcement_off() {
+    let mut c = basic_config();
+    c.server.enforce_device_mac = false;
+    c.devices
+        .push(device("laptop", "192.0.2.10", Some("default")));
+    assert_eq!(ip_only_warnings(&c), Vec::<String>::new());
 }
 
 #[test]
@@ -4985,4 +5398,85 @@ fn ip_blocklist_sources_follow_the_fetcher_rule() {
         assert!(lint.is_ok() || lint == Err(true), "{url}: {lint:?}");
     }
     assert!(verdict(false, "http://lists.example/x").is_ok());
+}
+
+// ── [[api.credentials]] ──────────────────────────────────────────
+
+const CREDENTIAL_HASH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+fn load_with_credentials(entries: &str) -> (Result<ConfigV1, Vec<ConfigError>>, Vec<String>) {
+    let src = format!(
+        "schema_version = 4\n\n[upstream]\nservers = [\"192.0.2.1:53\"]\n\n\
+         [server]\ndefault_profile = \"default\"\n\n\
+         [profiles.default]\ndisplay_name = \"Default\"\n{entries}"
+    );
+    let mut warns = AuditWarnings::silent();
+    let result =
+        super::super::load::load_from_str_collect(&src, None, now(), &mut warns, None, None);
+    (result, warns.into_messages())
+}
+
+fn credential_entry(name: &str, id: &str, extra: &str) -> String {
+    format!(
+        "\n[[api.credentials]]\nname = \"{name}\"\nid = \"{id}\"\n\
+         hash = \"{CREDENTIAL_HASH}\"\nlevel = \"read-only\"\n{extra}\n"
+    )
+}
+
+#[test]
+fn agent_credentials_load_with_and_without_the_table() {
+    let (without, warns) = load_with_credentials("");
+    assert!(without.unwrap().api.credentials.is_empty());
+    assert!(!warns.iter().any(|w| w.contains("api.credentials")));
+
+    let (with, warns) = load_with_credentials(&credential_entry("laptop", "a1b2c3d4e5f6", ""));
+    assert_eq!(with.unwrap().api.credentials.len(), 1);
+    assert!(
+        !warns.iter().any(|w| w.contains("api.credentials")),
+        "{warns:?}"
+    );
+}
+
+/// A bad entry disables that credential with a lint warning; it never
+/// refuses the config, so a typo cannot take DNS down at the next reload.
+#[test]
+fn a_bad_agent_credential_warns_and_the_config_still_loads() {
+    let entries = format!(
+        "{}{}{}",
+        credential_entry("laptop", "a1b2c3d4e5f6", "expire = 2027-01-01"),
+        credential_entry("desk", "NOT-AN-ID", ""),
+        credential_entry("old", "b1b2c3d4e5f6", "preset = \"manage\""),
+    );
+    let (config, warns) = load_with_credentials(&entries);
+    let config = config.expect("a bad credential never fails the load");
+    assert_eq!(
+        config.api.credentials.len(),
+        3,
+        "raw entries stay as written"
+    );
+    let credential_warns: Vec<&String> = warns
+        .iter()
+        .filter(|w| w.starts_with("api.credentials["))
+        .collect();
+    assert_eq!(credential_warns.len(), 3, "{warns:?}");
+    assert!(credential_warns[0].contains("unknown key `expire`"));
+    assert!(credential_warns[1].contains("`id` must be"));
+    assert!(credential_warns[2].contains(
+        "`preset` and `mode` are replaced by `level` (read-only, ask-for-approval or automatic)"
+    ));
+}
+
+/// Writers that round-trip the typed config must not drop a key this
+/// binary does not know: a newer binary may have written it.
+#[test]
+fn unknown_credential_keys_survive_a_serialise_round_trip() {
+    let (config, _) = load_with_credentials(&credential_entry(
+        "laptop",
+        "a1b2c3d4e5f6",
+        "future = \"kept\"",
+    ));
+    let config = config.unwrap();
+    let back: ConfigV1 = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+    assert_eq!(back.api.credentials, config.api.credentials);
+    assert_eq!(back.api.credentials[0]["future"].as_str(), Some("kept"));
 }

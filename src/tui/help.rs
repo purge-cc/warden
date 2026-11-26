@@ -180,12 +180,12 @@ fn build_blocks(active_leaf: Leaf, app: Option<&crate::tui::App>) -> Vec<HelpBlo
             #[cfg(not(feature = "cluster"))]
             HelpRow {
                 key: "Tab / Shift+Tab",
-                desc: "Cycle 12 visible leaves linearly",
+                desc: "Cycle 13 visible leaves linearly",
             },
             #[cfg(feature = "cluster")]
             HelpRow {
                 key: "Tab / Shift+Tab",
-                desc: "Cycle up to 13 visible leaves linearly",
+                desc: "Cycle up to 14 visible leaves linearly",
             },
             HelpRow {
                 key: "g <letter>",
@@ -275,8 +275,8 @@ fn build_blocks(active_leaf: Leaf, app: Option<&crate::tui::App>) -> Vec<HelpBlo
                 desc: "Labels / Settings   (Configuration)",
             },
             HelpRow {
-                key: "g m",
-                desc: "Log Messages   (Configuration)",
+                key: "g a / g m",
+                desc: "Agents / Log Messages   (Configuration)",
             },
             #[cfg(feature = "cluster")]
             HelpRow {
@@ -413,6 +413,7 @@ fn per_leaf_header(leaf: Leaf) -> &'static str {
         Leaf::Settings => " Settings Keybindings",
         Leaf::File => " File Keybindings",
         Leaf::Logs => " Log Messages Keybindings",
+        Leaf::Agents => " Agents Keybindings",
         #[cfg(feature = "cluster")]
         Leaf::Nodes => " Nodes Keybindings",
     }
@@ -895,8 +896,92 @@ pub(crate) fn per_leaf_rows(leaf: Leaf) -> Vec<HelpRow> {
                 desc: "Restore config from a backup",
             },
             HelpRow {
+                key: "a / A",
+                desc: "Go to Configuration \u{203a} Agents, where agent access moved; A \
+                       goes to the approvals of the first agent with a plan waiting",
+            },
+            HelpRow {
                 key: "Ctrl+r",
                 desc: "Reload daemon config",
+            },
+        ],
+        // Every binding `tabs::agents::handle_key`, its approvals section and
+        // its Agent access card answer to has a row here.
+        Leaf::Agents => vec![
+            HelpRow {
+                key: "Up/Down",
+                desc: "Select an agent; in the details, scroll, and Down past the end \
+                       goes on into the approvals; there, a plan or a journal entry, and \
+                       Up past the first goes back",
+            },
+            HelpRow {
+                key: "Home/End",
+                desc: "First or last agent, plan or journal entry",
+            },
+            HelpRow {
+                key: "PgUp/PgDn",
+                desc: "Page through the agents, or the details once they have focus",
+            },
+            HelpRow {
+                key: "Right / Left",
+                desc: "Go to the details of the selected agent, then its approvals; Left \
+                       goes back one column",
+            },
+            HelpRow {
+                key: "i",
+                desc: "The details of the selected agent on their own",
+            },
+            HelpRow {
+                key: "w",
+                desc: "The approvals of the selected agent: its plans that wait",
+            },
+            HelpRow {
+                key: "a",
+                desc: "Add an agent with its own key, access and query log",
+            },
+            HelpRow {
+                key: "Enter / e",
+                desc: "Change the level of the selected agent",
+            },
+            HelpRow {
+                key: "d / Delete",
+                desc: "Revoke the selected agent (asks first)",
+            },
+            HelpRow {
+                key: "t",
+                desc: "Regenerate the selected agent's token (asks first): use it if the \
+                       token leaked",
+            },
+            HelpRow {
+                key: "A",
+                desc: "Select the first agent with a plan waiting and go to its approvals",
+            },
+            HelpRow {
+                key: "o",
+                desc: "Open Agent access: address, certificate and their actions; set it \
+                       up when it is off",
+            },
+            HelpRow {
+                key: "o · l · c · x",
+                desc: "In Agent access: turn on or off (asks first), address, new \
+                       certificate (asks first), off when the state is unknown",
+            },
+            HelpRow {
+                key: "Enter",
+                desc: "In Approvals: open the selected plan to read and approve it",
+            },
+            HelpRow {
+                key: "d / Delete",
+                desc: "In Approvals: reject the selected plan (asks first)",
+            },
+            HelpRow {
+                key: "j · n",
+                desc: "In Approvals: the agent's plans or its journal; older journal \
+                       entries",
+            },
+            HelpRow {
+                key: "Esc",
+                desc: "Close the open card; in the details or approvals, back to the list",
             },
         ],
         #[cfg(feature = "cluster")]
@@ -1381,6 +1466,52 @@ mod tests {
             lower.contains("tracking"),
             "Settings [t] row must mention Tracking form; got:\n{blob}"
         );
+    }
+
+    /// Settings help says where the agent screens went, and the Agents
+    /// help names the keys of both parts; the rows paint whole.
+    #[test]
+    fn agents_help_names_the_keys_of_both_parts() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let settings = per_leaf_rows(Leaf::Settings);
+        assert!(
+            settings
+                .iter()
+                .any(|row| row.key == "a / A" && row.desc.contains("Configuration \u{203a} Agents")),
+            "Settings help does not send a / A to the Agents leaf"
+        );
+        let rows = per_leaf_rows(Leaf::Agents);
+        for (key, want) in [
+            ("Home/End", "First or last"),
+            ("PgUp/PgDn", "Page through the agents"),
+            (
+                "Right / Left",
+                "then its approvals; Left goes back one column",
+            ),
+            ("a", "Add an agent"),
+            ("Enter / e", "Change the level"),
+            ("d / Delete", "Revoke"),
+            ("t", "Regenerate the selected agent's token"),
+            ("A", "first agent with a plan waiting"),
+            ("w", "approvals of the selected agent"),
+            ("o", "Open Agent access"),
+            ("o · l · c · x", "In Agent access"),
+            ("Enter", "In Approvals: open"),
+            ("d / Delete", "In Approvals: reject"),
+            ("j · n", "journal"),
+            ("Esc", "Close the open card"),
+        ] {
+            assert!(
+                rows.iter()
+                    .any(|row| row.key == key && row.desc.contains(want)),
+                "Agents help has no [{key}] row with {want:?}"
+            );
+        }
+        let mut term = Terminal::new(TestBackend::new(100, 60)).unwrap();
+        term.draw(|f| render(f, Leaf::Agents)).unwrap();
+        let buf = term.backend().buffer().clone();
+        assert!(buffer_contains(&buf, "Add an agent"));
     }
 
     /// The navigation-block leaf count must match `Leaf::ALL.len()`.

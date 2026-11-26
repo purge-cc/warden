@@ -27,6 +27,25 @@ use crate::config::schema::BlocklistFormat;
 
 const DEFAULT_CATALOG_URL: &str = "https://lists.purge.cc/index.json";
 
+/// Whether `url` is a list URL on the catalog's own origin (scheme, host
+/// and port of [`DEFAULT_CATALOG_URL`]). A tier-1 subscription needs it:
+/// a catalog entry carries its own URL, so the host is checked, not trusted.
+///
+/// Fails closed. The text must be in canonical form, so a URL that parses
+/// to the right origin but is written differently (upper case, an explicit
+/// default port, a leading space, a bare origin) is refused. User info is
+/// refused too. A string prefix test would pass `lists.purge.cc@host`.
+pub(crate) fn is_catalog_origin(url: &str) -> bool {
+    use reqwest::Url;
+    let (Ok(index), Ok(parsed)) = (Url::parse(DEFAULT_CATALOG_URL), Url::parse(url)) else {
+        return false;
+    };
+    parsed.as_str() == url
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.origin() == index.origin()
+}
+
 /// Per-channel timeout for [`Catalog::fetch_unified`]. Picked tight on
 /// purpose: the catalog picker pauses opening until the fetch lands, so a
 /// stuck purge.cc would otherwise freeze the TUI for the full reqwest
@@ -537,6 +556,36 @@ mod tests {
     fn load_census() -> Census {
         serde_json::from_str(include_str!("../../tests/fixtures/catalog_census.json"))
             .expect("tests/fixtures/catalog_census.json must parse — re-run the catalog census")
+    }
+
+    #[test]
+    fn every_built_in_catalog_url_is_on_the_catalog_origin() {
+        for (id, url) in FALLBACK_ENTRIES {
+            assert!(is_catalog_origin(url), "{id}: {url}");
+        }
+    }
+
+    #[test]
+    fn a_url_off_the_catalog_origin_is_not_the_catalog() {
+        assert!(is_catalog_origin("https://lists.purge.cc/ads.txt"));
+        for url in [
+            "http://lists.purge.cc/ads.txt",
+            "https://lists.purge.cc:8443/ads.txt",
+            "https://lists.purge.cc:443/ads.txt",
+            "https://lists.purge.cc.example.org/ads.txt",
+            "https://user@lists.purge.cc/ads.txt",
+            "https://user:pass@lists.purge.cc/ads.txt",
+            "https://lists.purge.cc@example.com/ads.txt",
+            "https://lists.purge.cc./ads.txt",
+            "HTTPS://LISTS.PURGE.CC/ads.txt",
+            " https://lists.purge.cc/ads.txt",
+            "https://lists.purge.cc",
+            "privacy/ads",
+            "not a url",
+            "",
+        ] {
+            assert!(!is_catalog_origin(url), "{url:?}");
+        }
     }
 
     #[test]

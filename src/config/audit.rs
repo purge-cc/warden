@@ -1,9 +1,14 @@
 //! Append-only audit log.
 //!
 //! Every reload / boot / shutdown event writes one JSON object on a single
-//! line to `/var/lib/purge-warden/audit/audit.log`. The file is never
-//! truncated, only appended, so the log is a permanent integrity record of
-//! every change the daemon saw at runtime.
+//! line to `/var/lib/purge-warden/audit/audit.log`. Lines are never
+//! rewritten, only appended. When an append would take the file past
+//! [`AUDIT_ROTATE_BYTES`] (16 MiB), the writer renames it to
+//! `audit.log.SECS` (the unix seconds of the rotation; `.1`, `.2` on a
+//! clash) and starts a new file. A rotated file is deleted once the time in
+//! its name is more than [`AUDIT_RETENTION_SECS`] (8 days) old, so the log
+//! keeps at least the last 8 days of every change the daemon saw at runtime.
+//! No external logrotate rule may be set on this file.
 //!
 //! # Schema
 //!
@@ -40,7 +45,8 @@
 //! file lock through boundary repair, append, and synchronization. Short writes
 //! cannot interleave with another writer. If an append fails midway, the next
 //! append preserves the incomplete bytes and adds a newline before its record.
-//! The per-record `errors` list is capped at [`MAX_AUDIT_RECORD_ERRORS`].
+//! The per-record `errors` list is capped at [`MAX_AUDIT_RECORD_ERRORS`], and
+//! one line at [`MAX_AUDIT_LINE_BYTES`].
 //!
 //! # Permissions
 //!
@@ -53,7 +59,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -80,9 +86,33 @@ pub const AUDIT_FILE_NAME: &str = "audit.log";
 /// the first N and append a synthetic "… and M more" marker.
 pub const MAX_AUDIT_RECORD_ERRORS: usize = 32;
 
+/// Max bytes of one serialised audit line, newline included. It stays below
+/// the 128 KiB line limit of the operator-rules recovery scan, which older
+/// binaries also apply. A longer record gets its free-text fields cut.
+pub const MAX_AUDIT_LINE_BYTES: usize = 120 * 1024;
+const MAX_CUT_AUDIT_ERROR_BYTES: usize = 1024;
+const MAX_CUT_AUDIT_FIELD_BYTES: usize = 8 * 1024;
+
+/// Size past which an append rotates the audit log before it writes.
+pub const AUDIT_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Age, by the time in its name, past which a rotated audit file is deleted.
+pub const AUDIT_RETENTION_SECS: u64 = 8 * 24 * 60 * 60;
+
 /// Default audit directory name. Paired with the daemon's `/var/lib`
 /// parent to produce `/var/lib/purge-warden/audit/audit.log`.
 pub const AUDIT_DIR_NAME: &str = "audit";
+
+/// The audit log of the config master at `master`. The master is resolved
+/// through every link first, so a run through an alias records into the log
+/// the daemon writes; a master that does not resolve is taken as given.
+pub(crate) fn audit_log_path_of_master(master: &Path) -> PathBuf {
+    let master = fs::canonicalize(master).unwrap_or_else(|_| master.to_path_buf());
+    let parent = master.parent().unwrap_or_else(|| Path::new("."));
+    super::state_dir::for_config_parent(parent)
+        .join(AUDIT_DIR_NAME)
+        .join(AUDIT_FILE_NAME)
+}
 
 /// Maximum serialized size of one operator-rules audit event.
 pub const MAX_UOR_AUDIT_EVENT_BYTES: usize = 64 * 1024;
@@ -133,8 +163,10 @@ pub enum AuditEvent {
     /// CLI state, not daemon state); `files` may carry the touched
     /// master/entity paths.
     CliMutation,
-    /// Runtime CNAME chain block. Emitted when
-    /// `filter::cname::walk_response` returns `Verdict::Block` on a
+    /// Runtime CNAME chain block, kept so lines older binaries wrote still
+    /// parse: the daemon no longer writes it, the query log keeps CNAME
+    /// blocks. Older binaries emitted it when
+    /// `filter::cname::walk_response` returned `Verdict::Block` on a
     /// CNAME chain post-upstream-fetch or on cache-hit re-check. `action`
     /// carries the static `"cname_block"` verb; `domain` carries the
     /// original qname; `cname_target` carries the offending hop; and
@@ -144,6 +176,15 @@ pub enum AuditEvent {
     /// `uor_operation` field carries bounded metadata and state; raw rules,
     /// pack bodies, tokens and secrets have no representation in this event.
     OperatorRulesOperation,
+    /// One line of the policy journal, in `policy_journal`: an intent the
+    /// policy write engine records before it prepares an apply, or a refused
+    /// record. See [`crate::config::journal`].
+    PolicyJournal,
+    /// A read by an agent credential over `/mcp` that the operator must be
+    /// able to trace. `actor` is `mcp:` plus the credential id, `action`
+    /// names the read (`agent.log_read` for query-log rows) and `rows`
+    /// counts the rows sent to the agent.
+    AgentAccess,
 }
 
 impl AuditEvent {
@@ -157,6 +198,8 @@ impl AuditEvent {
             Self::CliMutation => "cli_mutation",
             Self::CnameBlock => "cname_block",
             Self::OperatorRulesOperation => "operator_rules_operation",
+            Self::PolicyJournal => "policy_journal",
+            Self::AgentAccess => "agent_access",
         }
     }
 }
@@ -185,6 +228,7 @@ pub enum UorAuditOrigin {
     Cli,
     Ipc,
     Rest,
+    Mcp,
     Replica,
     Migration,
     External,
@@ -385,8 +429,8 @@ pub struct AuditRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u32>,
 
-    /// Offending hop in a CNAME chain block. Set when
-    /// [`AuditRecord::event`] is [`AuditEvent::CnameBlock`]; carries the
+    /// Offending hop in a CNAME chain block, on lines older binaries wrote.
+    /// Set when [`AuditRecord::event`] is [`AuditEvent::CnameBlock`]; carries the
     /// fully-qualified domain that triggered the block in the chain
     /// reached from [`AuditRecord::domain`] (the original qname).
     /// `None` outside CNAME-block records.
@@ -395,8 +439,8 @@ pub struct AuditRecord {
     /// Block-source classifier. One of `"list"` / `"rule"` /
     /// `"admin_block"` / `"cname_loop"` / `"cname_depth_exceeded"`
     /// (frozen via `BlockSource::label()` in
-    /// `tests/frozen_strings_s45_p1.rs`). `None` outside CNAME-block
-    /// records.
+    /// `tests/frozen_strings_s45_p1.rs`), on CNAME-block lines older
+    /// binaries wrote. `None` outside those records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cname_source: Option<String>,
 
@@ -412,11 +456,12 @@ pub struct AuditRecord {
     pub rewrite_to: Option<String>,
 
     /// Original (pre-rewrite) qname when a per-profile domain rewrite
-    /// fired on the *resolved query* that produced this CNAME-block
-    /// audit record. [`AuditRecord::domain`] carries the effective
-    /// (rewritten) name that was actually filtered; this carries what
-    /// the client typed. `None` when no rewrite fired (the common
-    /// case) and on every non-CNAME-block record.
+    /// fired on the *resolved query* behind a CNAME-block line an older
+    /// binary wrote; kept so those lines parse. The query log carries its
+    /// own `rewrote_from` for live queries. [`AuditRecord::domain`]
+    /// carries the effective (rewritten) name that was actually filtered;
+    /// this carries what the client typed. `None` when no rewrite fired
+    /// (the common case) and on every non-CNAME-block record.
     ///
     /// Distinct from [`AuditRecord::rewrite_from`] above: that is the
     /// operator-typed `from` side of a `rewrite.add` / `rewrite.remove`
@@ -441,6 +486,33 @@ pub struct AuditRecord {
     /// Absent when the caller did not supply a trusted receipt creation time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uor_index_time_floor_unix_seconds: Option<u64>,
+
+    // Caller identity, set through `with_caller`.
+    /// Who asked for the change: `uid:N`, `api-admin`, or `mcp:` plus a
+    /// credential id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// The surface the request came through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<UorAuditOrigin>,
+    /// The caller's request id; for IPC, the one [`ipc_request_id`] gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Process id of the IPC peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_pid: Option<u32>,
+    /// Login uid of the IPC peer, read after accept, so a reused pid can make
+    /// it wrong: a hint, never the actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_uid: Option<u32>,
+
+    /// The journal line of a [`AuditEvent::PolicyJournal`] record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_journal: Option<crate::config::journal::JournalLine>,
+
+    /// Rows an [`AuditEvent::AgentAccess`] read sent to the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u32>,
 }
 
 impl AuditRecord {
@@ -482,6 +554,13 @@ impl AuditRecord {
             uor_operation: None,
             uor_event_hash: None,
             uor_index_time_floor_unix_seconds: None,
+            actor: None,
+            origin: None,
+            request_id: None,
+            peer_pid: None,
+            login_uid: None,
+            policy_journal: None,
+            rows: None,
         }
     }
 
@@ -490,6 +569,9 @@ impl AuditRecord {
         self
     }
 
+    /// The files a change wrote. Each path is daemon-built and kept as
+    /// written for the log reader, so a caller that puts peer-sent text in
+    /// one must pass it through `terminal_safe` first.
     pub fn with_files<I, P>(mut self, files: I) -> Self
     where
         I: IntoIterator<Item = P>,
@@ -515,40 +597,69 @@ impl AuditRecord {
         self
     }
 
+    /// The diagnostics of a failure. They are daemon-built and kept as
+    /// written, line breaks included, for the log reader, so a caller that
+    /// puts peer-sent text in one must pass it through `terminal_safe` first.
     pub fn with_errors<I: IntoIterator<Item = String>>(mut self, errs: I) -> Self {
         self.errors = errs.into_iter().collect();
+        self
+    }
+
+    /// Attach the caller's identity. The strings are stored with their
+    /// terminal-unsafe characters replaced, because a reader such as an
+    /// older `warden audit tail` prints them as they are. An unset login uid
+    /// (`u32::MAX`) is left out.
+    pub fn with_caller(
+        mut self,
+        actor: &str,
+        origin: UorAuditOrigin,
+        request_id: Option<&str>,
+        peer_pid: Option<u32>,
+        login_uid: Option<u32>,
+    ) -> Self {
+        self.actor = Some(safe(actor));
+        self.origin = Some(origin);
+        self.request_id = request_id.map(safe);
+        self.peer_pid = peer_pid;
+        self.login_uid = login_uid.filter(|&uid| uid != u32::MAX);
+        self
+    }
+
+    /// The rows an agent read sent, on an [`AuditEvent::AgentAccess`] record.
+    pub fn with_rows(mut self, rows: u32) -> Self {
+        self.rows = Some(rows);
         self
     }
 
     // ── CLI-mutation builders ────────────────────────────────────────
 
     pub fn with_action(mut self, action: impl Into<String>) -> Self {
-        self.action = Some(action.into());
+        self.action = Some(safe(action));
         self
     }
 
     pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
-        self.scope = Some(scope.into());
+        self.scope = Some(safe(scope));
         self
     }
 
     pub fn with_target_id(mut self, target_id: impl Into<String>) -> Self {
-        self.target_id = Some(target_id.into());
+        self.target_id = Some(safe(target_id));
         self
     }
 
     pub fn with_rule_id(mut self, rule_id: impl Into<String>) -> Self {
-        self.rule_id = Some(rule_id.into());
+        self.rule_id = Some(safe(rule_id));
         self
     }
 
     pub fn with_rule_action(mut self, rule_action: impl Into<String>) -> Self {
-        self.rule_action = Some(rule_action.into());
+        self.rule_action = Some(safe(rule_action));
         self
     }
 
     pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
-        self.domain = Some(domain.into());
+        self.domain = Some(safe(domain));
         self
     }
 
@@ -560,19 +671,19 @@ impl AuditRecord {
     // ── single-field-mutation builders ───────────────────────────────
 
     pub fn with_fields_before(mut self, before: impl Into<String>) -> Self {
-        self.fields_before = Some(before.into());
+        self.fields_before = Some(safe(before));
         self
     }
 
     pub fn with_fields_after(mut self, after: impl Into<String>) -> Self {
-        self.fields_after = Some(after.into());
+        self.fields_after = Some(safe(after));
         self
     }
 
     // ── Local-DNS-mutation builders ──────────────────────────────────
 
     pub fn with_record_value(mut self, value: impl Into<String>) -> Self {
-        self.record_value = Some(value.into());
+        self.record_value = Some(safe(value));
         self
     }
 
@@ -589,47 +700,70 @@ impl AuditRecord {
     // ── domain-rewrite-rule builders ─────────────────────────────────
 
     pub fn with_rewrite_from(mut self, from: impl Into<String>) -> Self {
-        self.rewrite_from = Some(from.into());
+        self.rewrite_from = Some(safe(from));
         self
     }
 
     pub fn with_rewrite_to(mut self, to: impl Into<String>) -> Self {
-        self.rewrite_to = Some(to.into());
+        self.rewrite_to = Some(safe(to));
         self
     }
 
     // ── CNAME-chain-block builders ───────────────────────────────────
 
     pub fn with_cname_target(mut self, target: impl Into<String>) -> Self {
-        self.cname_target = Some(target.into());
+        self.cname_target = Some(safe(target));
         self
     }
 
     pub fn with_cname_source(mut self, source: impl Into<String>) -> Self {
-        self.cname_source = Some(source.into());
+        self.cname_source = Some(safe(source));
         self
     }
 
-    /// Attach the original (pre-rewrite) qname when a per-profile
-    /// rewrite fired on the query being audited. `None` is a no-op so
-    /// call sites can pass `decision.rewrote_from` straight through
-    /// without branching.
+    /// Attach the original (pre-rewrite) qname to a CNAME-block record,
+    /// the shape older binaries wrote. `None` is a no-op. The daemon no
+    /// longer writes these records: the query log carries `rewrote_from`.
     pub fn with_rewrote_from(mut self, original: Option<&str>) -> Self {
         if let Some(orig) = original {
-            self.rewrote_from = Some(orig.to_string());
+            self.rewrote_from = Some(safe(orig));
         }
         self
     }
 }
 
+/// `value` with its terminal-unsafe characters replaced, for the reason
+/// [`AuditRecord::with_caller`] gives. Clean text is kept without a copy.
+fn safe(value: impl Into<String>) -> String {
+    let value = value.into();
+    if let std::borrow::Cow::Owned(clean) = crate::tui::text::terminal_safe(&value) {
+        return clean;
+    }
+    value
+}
+
+/// A request id for one IPC request: the daemon instance id plus a counter,
+/// so ids differ across requests and across daemon restarts.
+pub fn ipc_request_id(daemon_instance_id: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{daemon_instance_id}-{n}")
+}
+
 /// Handle for appending audit records. Cheap to clone — the underlying
-/// file is reopened per write to keep the inode consistent across log
-/// rotations (`logrotate copytruncate` or similar).
+/// file is reopened per write, and again when another writer rotated the
+/// path while this one waited for the lock, so every line lands in the
+/// active file. The writer rotates the file itself; no external logrotate
+/// rule may be set on it.
 #[derive(Debug, Clone)]
 pub struct AuditWriter {
     path: PathBuf,
     #[cfg(test)]
     fail_after_bytes: Arc<Mutex<Option<usize>>>,
+    #[cfg(test)]
+    rotate_after_bytes: Option<u64>,
+    #[cfg(test)]
+    euid: Option<u32>,
 }
 
 impl AuditWriter {
@@ -699,6 +833,10 @@ impl AuditWriter {
             path,
             #[cfg(test)]
             fail_after_bytes: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            rotate_after_bytes: None,
+            #[cfg(test)]
+            euid: None,
         })
     }
 
@@ -708,8 +846,13 @@ impl AuditWriter {
         &self.path
     }
 
-    /// Serialise + append one record. Fails only on IO errors (disk full,
-    /// permissions revoked). A serialisation error is effectively
+    /// Serialise + append one record. Fails on IO errors (disk full,
+    /// permissions revoked), and with `InvalidInput`, writing nothing, when
+    /// the line stays over [`MAX_AUDIT_LINE_BYTES`] after its free-text
+    /// fields are cut. Rotates the file first when the line would take it
+    /// past [`AUDIT_ROTATE_BYTES`] and this process owns it; a failed
+    /// rotation only logs a warning and the line goes to the current file.
+    /// A serialisation error is effectively
     /// impossible for this struct (every field is a primitive or typed
     /// enum), but the (unreachable) case is folded into the returned
     /// `io::Result` rather than panicking — a panic on the append-only
@@ -731,23 +874,147 @@ impl AuditWriter {
         } else {
             record
         };
-        let mut line = serde_json::to_string(record).map_err(std::io::Error::other)?;
-        line.push('\n');
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(AUDIT_FILE_MODE)
-            .open(&self.path)?;
-        let _advisory = AdvisoryFileLock::exclusive(&file)?;
-        restore_audit_line_boundary(&file)?;
-        #[cfg(test)]
-        if let Some(bytes) = lock_unpoisoned(&self.fail_after_bytes).take() {
-            (&file).write_all(&line.as_bytes()[..bytes.min(line.len() - 1)])?;
-            return Err(std::io::Error::other("injected partial audit write"));
+        let encode = |record: &AuditRecord| {
+            let mut line = serde_json::to_string(record).map_err(std::io::Error::other)?;
+            line.push('\n');
+            Ok::<_, std::io::Error>(line)
+        };
+        let mut line = encode(record)?;
+        if line.len() > MAX_AUDIT_LINE_BYTES {
+            // `uor_operation` is hash-bound and already bounded; never cut it.
+            let mut cut = record.clone();
+            for error in &mut cut.errors {
+                cut_audit_text(error, MAX_CUT_AUDIT_ERROR_BYTES);
+            }
+            for field in [
+                &mut cut.fields_before,
+                &mut cut.fields_after,
+                &mut cut.record_value,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                cut_audit_text(field, MAX_CUT_AUDIT_FIELD_BYTES);
+            }
+            line = encode(&cut)?;
+            if line.len() > MAX_AUDIT_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "audit record exceeds the audit line size limit",
+                ));
+            }
         }
-        (&file).write_all(line.as_bytes())?;
-        file.sync_data()?;
+        loop {
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .mode(AUDIT_FILE_MODE)
+                .open(&self.path)?;
+            let _advisory = AdvisoryFileLock::exclusive(&file)?;
+            // Checked after the lock: another writer may have rotated the
+            // path while this one waited, and a line must not land in a
+            // rotated file.
+            let opened = file.metadata()?;
+            if !is_at_path(&opened, &self.path)? {
+                continue;
+            }
+            restore_audit_line_boundary(&file)?;
+            let len = file.metadata()?.len();
+            if len != 0
+                && len + line.len() as u64 > self.rotate_limit()
+                && opened.uid() == self.euid()
+            {
+                match self.rotate() {
+                    Ok(()) => continue,
+                    Err(error) => tracing::warn!(
+                        error = %error,
+                        path = %self.path.display(),
+                        "audit log rotation failed; appending to the current file"
+                    ),
+                }
+            }
+            #[cfg(test)]
+            if let Some(bytes) = lock_unpoisoned(&self.fail_after_bytes).take() {
+                (&file).write_all(&line.as_bytes()[..bytes.min(line.len() - 1)])?;
+                return Err(std::io::Error::other("injected partial audit write"));
+            }
+            (&file).write_all(line.as_bytes())?;
+            file.sync_data()?;
+            return Ok(());
+        }
+    }
+
+    fn rotate_limit(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(limit) = self.rotate_after_bytes {
+            return limit;
+        }
+        AUDIT_ROTATE_BYTES
+    }
+
+    fn euid(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(euid) = self.euid {
+            return euid;
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// Move the active file to `<path>.SECS` (`.SECS.N` on a clash), put a
+    /// new one in its place, then prune. The path never goes missing, so a
+    /// writer that does not own the log never creates it under its own uid:
+    /// the active file is linked to the rotated name, and the new file is
+    /// renamed over the path. Runs under the lock of the active file. An
+    /// error means the active file is still in place and not rotated.
+    fn rotate(&self) -> std::io::Result<()> {
+        let now = unix_seconds();
+        let mut rotated = suffixed_path(&self.path, &format!(".{now}"));
+        let mut clash = 0u32;
+        while let Err(error) = fs::hard_link(&self.path, &rotated) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+            clash += 1;
+            rotated = suffixed_path(&self.path, &format!(".{now}.{clash}"));
+        }
+        // A crash may have left this name; no reader takes it for a log file.
+        let fresh = suffixed_path(&self.path, ".rotating");
+        let _ = fs::remove_file(&fresh);
+        // The daemon umask would narrow the create mode, so set it again.
+        let replaced = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(AUDIT_FILE_MODE)
+            .open(&fresh)
+            .and_then(|file| file.set_permissions(fs::Permissions::from_mode(AUDIT_FILE_MODE)))
+            .and_then(|()| fs::rename(&fresh, &self.path));
+        if let Err(error) = replaced {
+            let _ = fs::remove_file(&fresh);
+            let _ = fs::remove_file(&rotated);
+            return Err(error);
+        }
+        // Make the link and the rename durable before a line lands in the
+        // new file.
+        let dir = match self.path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if let Err(error) = File::open(dir).and_then(|dir| dir.sync_all()) {
+            tracing::warn!(
+                error = %error,
+                path = %dir.display(),
+                "audit log directory sync failed"
+            );
+        }
+        if let Err(error) = prune_rotated_audit_files(&self.path, now) {
+            tracing::warn!(
+                error = %error,
+                path = %self.path.display(),
+                "rotated audit log prune failed"
+            );
+        }
         Ok(())
     }
 
@@ -937,6 +1204,7 @@ impl UorAuditSink {
         // A backward clock step must not age the index before its receipt.
         let updated = now.max(created_unix_seconds.unwrap_or(now));
         let event = normalize_uor_event(event.clone())?;
+        validate_terminal_safe_identity(&event.identity)?;
         let event_bytes = serde_json::to_vec(&event).map_err(|_| UorAuditSinkError::Invalid {
             field: "event encoding",
         })?;
@@ -946,6 +1214,9 @@ impl UorAuditSink {
             });
         }
         let event_hash = uor_event_hash(&event_bytes);
+        let legacy_hash = legacy_event_hash(&event).map_err(|_| UorAuditSinkError::Invalid {
+            field: "event encoding",
+        })?;
         let operation_id = event.identity.operation_id.clone();
         let pending = |detail: String| UorAuditSinkError::Pending {
             operation_id: operation_id.clone(),
@@ -960,7 +1231,7 @@ impl UorAuditSink {
             .map_err(|error| pending(error.to_string()))?;
 
         if let Some(entry) = index.entries.get(&operation_id) {
-            if entry.event_hash != event_hash {
+            if entry.event_hash != event_hash && entry.event_hash != legacy_hash {
                 return Err(UorAuditSinkError::Conflict { operation_id });
             }
             if entry.state == UorAuditIndexState::Recorded {
@@ -976,7 +1247,7 @@ impl UorAuditSink {
             });
         if needs_recovery {
             match self
-                .find_existing_event(&operation_id, &event_hash)
+                .find_existing_event(&operation_id, &event_hash, &legacy_hash)
                 .map_err(|error| pending(error.to_string()))?
             {
                 ExistingAuditEvent::Matching => {
@@ -1123,6 +1394,7 @@ impl UorAuditSink {
 
     fn rebuild_index_at(&self, now: u64) -> std::io::Result<UorAuditIndex> {
         let mut index = UorAuditIndex::default();
+        let mut legacy_hashes = BTreeMap::new();
         scan_uor_audit_lines(self.writer.path(), |probe, event, event_hash| {
             let updated = match probe.uor_index_time_floor_unix_seconds {
                 Some(floor) => floor,
@@ -1144,11 +1416,17 @@ impl UorAuditSink {
                 return Ok(());
             }
             let operation_id = event.identity.operation_id.clone();
+            let legacy_hash = legacy_event_hash(event).map_err(std::io::Error::other)?;
             match index.entries.get(&operation_id) {
-                Some(existing) if existing.event_hash != event_hash => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "conflicting operator-rules events in audit log",
-                )),
+                Some(existing)
+                    if existing.event_hash != event_hash
+                        && legacy_hashes.get(&operation_id) != Some(&legacy_hash) =>
+                {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "conflicting operator-rules events in audit log",
+                    ))
+                }
                 Some(_) => Ok(()),
                 None if index.entries.len() >= MAX_UOR_AUDIT_DEDUP_ENTRIES => {
                     Err(std::io::Error::new(
@@ -1157,6 +1435,7 @@ impl UorAuditSink {
                     ))
                 }
                 None => {
+                    legacy_hashes.insert(operation_id.clone(), legacy_hash);
                     index.entries.insert(
                         operation_id,
                         UorAuditIndexEntry {
@@ -1176,11 +1455,15 @@ impl UorAuditSink {
         &self,
         operation_id: &str,
         expected_hash: &str,
+        expected_legacy_hash: &str,
     ) -> std::io::Result<ExistingAuditEvent> {
         let mut found = ExistingAuditEvent::Absent;
         scan_uor_audit_lines(self.writer.path(), |_, event, event_hash| {
             if event.identity.operation_id == operation_id {
-                if event_hash != expected_hash {
+                if event_hash != expected_hash
+                    && legacy_event_hash(event).map_err(std::io::Error::other)?
+                        != expected_legacy_hash
+                {
                     found = ExistingAuditEvent::Conflicting;
                 } else if !matches!(found, ExistingAuditEvent::Conflicting) {
                     found = ExistingAuditEvent::Matching;
@@ -1203,7 +1486,7 @@ impl UorAuditSink {
     }
 }
 
-fn normalize_uor_event(
+pub(crate) fn normalize_uor_event(
     mut event: UorOperationAuditEvent,
 ) -> Result<UorOperationAuditEvent, UorAuditSinkError> {
     validate_bounded_text(
@@ -1284,6 +1567,23 @@ fn validate_bounded_text(
     }
 }
 
+/// Refuses the bidirectional marks that the control-character check of
+/// [`validate_bounded_text`] lets through. Only new events are checked: the
+/// recovery scan must still read lines older binaries wrote with such marks.
+fn validate_terminal_safe_identity(identity: &UorAuditIdentity) -> Result<(), UorAuditSinkError> {
+    for (value, field) in [
+        (&identity.operation_id, "identity.operation_id"),
+        (&identity.request_id, "identity.request_id"),
+        (&identity.actor, "identity.actor"),
+        (&identity.operation, "identity.operation"),
+    ] {
+        if crate::tui::text::terminal_safe(value) != value.as_str() {
+            return Err(UorAuditSinkError::Invalid { field });
+        }
+    }
+    Ok(())
+}
+
 fn validate_entity_id(value: &str, field: &'static str) -> Result<(), UorAuditSinkError> {
     if value.is_empty()
         || value.len() > 64
@@ -1312,7 +1612,7 @@ fn validate_digest(value: &str, field: &'static str) -> Result<(), UorAuditSinkE
     }
 }
 
-fn uor_event_hash(bytes: &[u8]) -> String {
+pub(crate) fn uor_event_hash(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"purge-warden/uor-audit-event/v1\0");
     hasher.update((bytes.len() as u64).to_be_bytes());
@@ -1320,21 +1620,103 @@ fn uor_event_hash(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// The normalized `event` of an operator-rules line and its hash, when
+/// `stored_hash` is that hash. The recovery scan and the journal read both
+/// take a line only through this check.
+pub(crate) fn verify_uor_event(
+    event: &UorOperationAuditEvent,
+    stored_hash: Option<&str>,
+) -> std::io::Result<(UorOperationAuditEvent, String)> {
+    let stored_hash = stored_hash.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "operator-rules audit line is missing its event hash",
+        )
+    })?;
+    let normalized = normalize_uor_event(event.clone())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let bytes = serde_json::to_vec(&normalized).map_err(std::io::Error::other)?;
+    let calculated_hash = uor_event_hash(&bytes);
+    if calculated_hash != stored_hash {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "operator-rules audit event hash mismatch",
+        ));
+    }
+    Ok((normalized, calculated_hash))
+}
+
+/// Hash of a normalized event as older binaries recorded it: replication
+/// state `NotConfigured`, the constant they wrote, and origin `Unknown` for
+/// `Mcp`, which they do not know. Two events for one operation that differ
+/// only in those share this hash.
+fn legacy_event_hash(event: &UorOperationAuditEvent) -> serde_json::Result<String> {
+    let mut legacy = event.clone();
+    legacy.outcome.replication = UorAuditReplication::NotConfigured;
+    if legacy.identity.origin == UorAuditOrigin::Mcp {
+        legacy.identity.origin = UorAuditOrigin::Unknown;
+    }
+    Ok(uor_event_hash(&serde_json::to_vec(&legacy)?))
+}
+
+/// Visit the operator-rules events of the audit log at `path` across its
+/// rotated files, oldest first. Rotated files never change, so they are read
+/// without a lock. The active file is read under its lock, after any file
+/// rotated while the scan waited for that lock.
 fn scan_uor_audit_lines(
     path: &Path,
     mut visit: impl FnMut(&UorAuditProbe, &UorOperationAuditEvent, &str) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let _advisory = AdvisoryFileLock::exclusive(&file)?;
+    let mut scanned = Vec::new();
+    for rotated in audit_files(path)? {
+        if rotated != path {
+            scan_rotated_uor_audit_file(&rotated, &mut visit)?;
+            scanned.push(rotated);
+        }
+    }
+    loop {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let _advisory = AdvisoryFileLock::exclusive(&file)?;
+        if !is_at_path(&file.metadata()?, path)? {
+            continue;
+        }
+        for rotated in audit_files(path)? {
+            if rotated != path && !scanned.contains(&rotated) {
+                scan_rotated_uor_audit_file(&rotated, &mut visit)?;
+            }
+        }
+        return scan_uor_audit_file(&file, &mut visit);
+    }
+}
+
+fn scan_rotated_uor_audit_file(
+    path: &Path,
+    visit: &mut impl FnMut(&UorAuditProbe, &UorOperationAuditEvent, &str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match File::open(path) {
+        Ok(file) => scan_uor_audit_file(&file, visit),
+        // Pruned since it was listed.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn scan_uor_audit_file(
+    file: &File,
+    visit: &mut impl FnMut(&UorAuditProbe, &UorOperationAuditEvent, &str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     // Bound memory per line and scan only the file length seen on entry.
-    // Oversized evidence fails closed instead of silently losing an identity.
-    let mut reader = BufReader::new((&file).take(file.metadata()?.len()));
+    // An oversized line whose prefix names an operator-rules event fails
+    // closed instead of silently losing an identity: the writer bounds those
+    // events, so such a line means damage. Any other oversized line is skipped.
+    let mut reader = BufReader::new(file.take(file.metadata()?.len()));
     let mut line = Vec::new();
     const MAX_LINE_BYTES: usize = MAX_UOR_AUDIT_EVENT_BYTES * 2;
+    const UOR_EVENT_TAG: &[u8] = br#""event":"operator_rules_operation""#;
     loop {
         line.clear();
         let read = reader
@@ -1345,10 +1727,19 @@ fn scan_uor_audit_lines(
             break;
         }
         if read > MAX_LINE_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "audit line exceeds operator-rules recovery limit",
-            ));
+            if line
+                .windows(UOR_EVENT_TAG.len())
+                .any(|window| window == UOR_EVENT_TAG)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "audit line exceeds operator-rules recovery limit",
+                ));
+            }
+            if line.last() != Some(&b'\n') {
+                reader.skip_until(b'\n')?;
+            }
+            continue;
         }
         let Ok(probe) = serde_json::from_slice::<UorAuditProbe>(&line) else {
             continue;
@@ -1362,23 +1753,92 @@ fn scan_uor_audit_lines(
                 "operator-rules audit line is missing its event data",
             )
         })?;
-        let stored_hash = probe.uor_event_hash.as_deref().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "operator-rules audit line is missing its event hash",
-            )
-        })?;
-        let normalized = normalize_uor_event(event.clone())
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        let bytes = serde_json::to_vec(&normalized).map_err(std::io::Error::other)?;
-        let calculated_hash = uor_event_hash(&bytes);
-        if calculated_hash != stored_hash {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "operator-rules audit event hash mismatch",
-            ));
-        }
+        let (normalized, calculated_hash) =
+            verify_uor_event(event, probe.uor_event_hash.as_deref())?;
         visit(&probe, &normalized, &calculated_hash)?;
+    }
+    Ok(())
+}
+
+/// The files of the audit log at `path`, oldest first: its rotated files,
+/// then `path` itself, which may not exist yet.
+pub(crate) fn audit_files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = rotated_audit_files(path)?
+        .into_iter()
+        .map(|(_, rotated)| rotated)
+        .collect();
+    files.push(path.to_path_buf());
+    Ok(files)
+}
+
+/// Whether the file opened as `opened` is still the one at `path`: another
+/// writer may rotate the path between an open and its lock.
+fn is_at_path(opened: &fs::Metadata, path: &Path) -> std::io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(current) => Ok(current.dev() == opened.dev() && current.ino() == opened.ino()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Rotated files of the audit log at `path`, oldest first, with the time in
+/// their name. Only regular files named `<file>.SECS` or `<file>.SECS.N`
+/// count, so the `.uor-index` and `.uor-lock` sidecars never match.
+fn rotated_audit_files(path: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(Vec::new());
+    };
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let digits = |value: &str| -> Option<u64> {
+        if value.bytes().all(|byte| byte.is_ascii_digit()) {
+            value.parse().ok()
+        } else {
+            None
+        }
+    };
+    let mut rotated = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(stamp) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(file_name)?.strip_prefix('.'))
+        else {
+            continue;
+        };
+        let (secs, clash) = match stamp.split_once('.') {
+            Some((secs, clash)) => (digits(secs), digits(clash)),
+            None => (digits(stamp), Some(0)),
+        };
+        if let (Some(secs), Some(clash)) = (secs, clash) {
+            rotated.push((secs, clash, entry.path()));
+        }
+    }
+    rotated.sort();
+    Ok(rotated
+        .into_iter()
+        .map(|(secs, _, path)| (secs, path))
+        .collect())
+}
+
+/// Delete the rotated files of the audit log at `path` whose name time is
+/// more than [`AUDIT_RETENTION_SECS`] before `now`. No size or count cap.
+fn prune_rotated_audit_files(path: &Path, now: u64) -> std::io::Result<()> {
+    for (secs, rotated) in rotated_audit_files(path)? {
+        if now.saturating_sub(secs) > AUDIT_RETENTION_SECS {
+            fs::remove_file(rotated)?;
+        }
     }
     Ok(())
 }
@@ -1393,6 +1853,33 @@ fn restore_audit_line_boundary(mut file: &File) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Cut `value` to at most `max` bytes at [`cut_point`] and mark the cut
+/// with the original length.
+pub(super) fn cut_audit_text(value: &mut String, max: usize) {
+    if value.len() > max {
+        let end = cut_point(value, max);
+        *value = format!("{}… (truncated, {} bytes)", &value[..end], value.len());
+    }
+}
+
+/// Where a text over `max` bytes is cut: before the whitespace that ends
+/// its last whole word, when one ends in the last 64 bytes, so a word such
+/// as a MAC is kept or dropped whole and a reader can still recognise it;
+/// else at the last char boundary.
+pub(crate) fn cut_point(text: &str, max: usize) -> usize {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if text[end..].starts_with(char::is_whitespace) {
+        return end;
+    }
+    match text[..end].rfind(char::is_whitespace) {
+        Some(space) if end - space <= 64 => space,
+        _ => end,
+    }
 }
 
 fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
@@ -1489,12 +1976,56 @@ where
     }
 }
 
-/// Read the last `n` records from an audit log. Used by `warden audit tail`.
-/// Returns each record as `(raw_json_line, parsed)`; raw is kept so the CLI
+/// Read the last `n` records from an audit log, across its rotated files.
+/// Used by `warden audit tail`. Returns each record as `(raw_json_line, parsed)`; raw is kept so the CLI
 /// can display the exact bytes on disk even if the parser struct has drifted.
 /// Errors on IO failure; malformed lines are reported as `Err` inside the
 /// parsed side.
 pub fn tail(path: &Path, n: usize) -> std::io::Result<Vec<(String, Result<AuditRecord, String>)>> {
+    // A rotation during the read moves the active file out of the listing,
+    // so list and read once more; after a second rotation keep that read.
+    let mut lines: Vec<String> = Vec::new();
+    for _ in 0..2 {
+        let active = fs::metadata(path).ok();
+        let files = audit_files(path)?;
+        #[cfg(test)]
+        if let Some(hook) = TAIL_AFTER_LISTING.take() {
+            hook(path);
+        }
+        // Newest file first, until `n` lines are found.
+        lines.clear();
+        for file in files.iter().rev() {
+            if lines.len() >= n {
+                break;
+            }
+            let mut older = tail_lines(file, n - lines.len())?;
+            older.append(&mut lines);
+            lines = older;
+        }
+        match active {
+            Some(active) if !is_at_path(&active, path)? => continue,
+            _ => break,
+        }
+    }
+
+    let mut out = Vec::with_capacity(lines.len());
+    for raw in lines {
+        let parsed: Result<AuditRecord, String> =
+            serde_json::from_str::<AuditRecord>(&raw).map_err(|e| e.to_string());
+        out.push((raw, parsed));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once after [`tail`] lists the files, so a test can rotate there.
+    static TAIL_AFTER_LISTING: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The last `n` non-empty lines of one audit file; none when it is missing.
+fn tail_lines(path: &Path, n: usize) -> std::io::Result<Vec<String>> {
     // Bounded back-scan. Read the file's tail in chunks from the
     // END until we've seen enough lines (or reached the start), rather than
     // slurping a possibly-large audit.log whole for a small `tail`. Bytes
@@ -1522,21 +2053,13 @@ pub fn tail(path: &Path, n: usize) -> std::io::Result<Vec<(String, Result<AuditR
         bytes = chunk;
     }
 
-    let lines: Vec<String> = bytes
+    let mut lines: Vec<String> = bytes
         .split(|&b| b == b'\n')
         .map(|l| String::from_utf8_lossy(l).into_owned())
         .filter(|l| !l.trim().is_empty())
         .collect();
     let start = lines.len().saturating_sub(n);
-    let tail = &lines[start..];
-
-    let mut out = Vec::with_capacity(tail.len());
-    for raw in tail {
-        let parsed: Result<AuditRecord, String> =
-            serde_json::from_str::<AuditRecord>(raw).map_err(|e| e.to_string());
-        out.push((raw.clone(), parsed));
-    }
-    Ok(out)
+    Ok(lines.split_off(start))
 }
 
 // serde Deserialize wiring for replay. Kept as a separate impl block so
@@ -1555,6 +2078,8 @@ impl<'de> serde::Deserialize<'de> for AuditEvent {
             "cli_mutation" => Ok(Self::CliMutation),
             "cname_block" => Ok(Self::CnameBlock),
             "operator_rules_operation" => Ok(Self::OperatorRulesOperation),
+            "policy_journal" => Ok(Self::PolicyJournal),
+            "agent_access" => Ok(Self::AgentAccess),
             other => Err(serde::de::Error::custom(format!(
                 "unknown audit event: {other}"
             ))),
@@ -1581,7 +2106,26 @@ impl<'de> serde::Deserialize<'de> for AuditResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    /// A cut keeps or drops a word whole when a word ends near it, so a MAC
+    /// is never cut in two; a text with no whitespace near the cut is cut
+    /// at a char boundary.
+    #[test]
+    fn a_cut_falls_before_the_word_it_would_split() {
+        let mac = "02:00:5e:00:53:af";
+        let text = format!("{} claims MAC {mac} already", "a".repeat(100));
+        for max in 100..text.len() {
+            let mut cut = text.clone();
+            cut_audit_text(&mut cut, max);
+            let kept = cut.split('…').next().unwrap();
+            assert!(kept.len() <= max, "{max}: {cut}");
+            assert!(kept.contains(mac) || !kept.contains("02:"), "{max}: {cut}");
+        }
+        let mut solid = "é".repeat(100);
+        cut_audit_text(&mut solid, 51);
+        assert!(solid.starts_with(&"é".repeat(25)), "{solid}");
+    }
 
     fn tmp_dir(tag: &str) -> PathBuf {
         static CTR: AtomicU64 = AtomicU64::new(0);
@@ -1631,6 +2175,47 @@ mod tests {
             },
             changed: true,
         }
+    }
+
+    /// The event hash and the legacy hash of `event`.
+    fn uor_hashes(event: &UorOperationAuditEvent) -> (String, String) {
+        let event = normalize_uor_event(event.clone()).unwrap();
+        (
+            uor_event_hash(&serde_json::to_vec(&event).unwrap()),
+            legacy_event_hash(&event).unwrap(),
+        )
+    }
+
+    /// A complete operator-rules line for `event`, as a writer of any version
+    /// produces it.
+    fn uor_record(event: &UorOperationAuditEvent) -> AuditRecord {
+        let mut record = AuditRecord::new(AuditEvent::OperatorRulesOperation, AuditResult::Ok);
+        record.uor_event_hash = Some(uor_hashes(event).0);
+        record.uor_operation = Some(normalize_uor_event(event.clone()).unwrap());
+        record.uor_index_time_floor_unix_seconds = Some(unix_seconds());
+        record
+    }
+
+    /// `event` as this binary reports it on a primary that reserved a
+    /// publication; older binaries always recorded `NotConfigured`.
+    fn with_pending_replication(event: &UorOperationAuditEvent) -> UorOperationAuditEvent {
+        let mut event = event.clone();
+        event.outcome.replication = UorAuditReplication::Pending;
+        event
+    }
+
+    /// Append one record of about 200 KiB, past the recovery scan limit,
+    /// without the writer's line bound.
+    fn append_oversized_record(path: &Path, event: AuditEvent) {
+        let record = AuditRecord::new(event, AuditResult::Ok).with_errors(["x".repeat(200 * 1024)]);
+        let mut line = serde_json::to_vec(&record).unwrap();
+        line.push(b'\n');
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(&line)
+            .unwrap();
     }
 
     fn uor_line_count(path: &Path) -> usize {
@@ -1897,10 +2482,7 @@ mod tests {
         assert_eq!(uor_line_count(&path), 2);
 
         // A genuinely new operation beyond the watermark still skips history.
-        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(&vec![b'x'; MAX_UOR_AUDIT_EVENT_BYTES * 2 + 1])
-            .unwrap();
-        file.write_all(b"\n").unwrap();
+        append_oversized_record(&path, AuditEvent::OperatorRulesOperation);
         assert_eq!(
             reopened
                 .record_at(&uor_event("operation-after-rollback"), 150, Some(150))
@@ -2070,10 +2652,7 @@ mod tests {
             .operator_rules_sink()
             .unwrap();
         // This oversized line makes recovery fail closed if history is scanned.
-        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(&vec![b'x'; MAX_UOR_AUDIT_EVENT_BYTES * 2 + 1])
-            .unwrap();
-        file.write_all(b"\n").unwrap();
+        append_oversized_record(&path, AuditEvent::OperatorRulesOperation);
         let event = uor_event("operation-clock-rollback");
         let created = 100;
         assert_eq!(
@@ -2151,6 +2730,274 @@ mod tests {
     }
 
     #[test]
+    fn uor_scan_skips_oversized_non_uor_line() {
+        let root = tmp_dir("uor-scan-skip");
+        let path = root.join("audit.log");
+        let sink = AuditWriter::open(path.clone())
+            .unwrap()
+            .operator_rules_sink()
+            .unwrap();
+        sink.record(&uor_event("operation-before")).unwrap();
+        append_oversized_record(&path, AuditEvent::CliMutation);
+        // Exactly one byte over the limit with its newline: the skip must not
+        // consume the next line.
+        let mut boundary = vec![b'x'; MAX_UOR_AUDIT_EVENT_BYTES * 2];
+        boundary.push(b'\n');
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&boundary)
+            .unwrap();
+        assert_eq!(
+            sink.record(&uor_event("operation-after")).unwrap(),
+            UorAuditDelivery::Recorded
+        );
+
+        let mut seen = Vec::new();
+        scan_uor_audit_lines(&path, |_, event, _| {
+            seen.push(event.identity.operation_id.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, ["operation-before", "operation-after"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uor_index_rebuilds_after_oversized_non_uor_line() {
+        let root = tmp_dir("uor-rebuild-skip");
+        let path = root.join("audit.log");
+        let writer = AuditWriter::open(path.clone()).unwrap();
+        append_oversized_record(&path, AuditEvent::CliMutation);
+        let sink = writer.operator_rules_sink().unwrap();
+        let event = uor_event("operation-after-oversized");
+        assert_eq!(sink.record(&event).unwrap(), UorAuditDelivery::Recorded);
+        fs::remove_file(&sink.index_path).unwrap();
+        drop(sink);
+
+        let reopened = writer.operator_rules_sink().unwrap();
+        assert!(reopened
+            .read_index()
+            .unwrap()
+            .entries
+            .contains_key(&event.identity.operation_id));
+        let (hash, legacy) = uor_hashes(&event);
+        assert!(matches!(
+            reopened
+                .find_existing_event(&event.identity.operation_id, &hash, &legacy)
+                .unwrap(),
+            ExistingAuditEvent::Matching
+        ));
+        assert_eq!(
+            reopened.record(&event).unwrap(),
+            UorAuditDelivery::AlreadyRecorded
+        );
+        assert_eq!(uor_line_count(&path), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uor_scan_fails_closed_on_oversized_uor_tagged_line() {
+        let root = tmp_dir("uor-scan-tagged");
+        let path = root.join("audit.log");
+        let sink = AuditWriter::open(path.clone())
+            .unwrap()
+            .operator_rules_sink()
+            .unwrap();
+        append_oversized_record(&path, AuditEvent::OperatorRulesOperation);
+
+        let error = scan_uor_audit_lines(&path, |_, _, _| Ok(())).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(sink.rebuild_index().is_err());
+        assert!(matches!(
+            sink.record(&uor_event("operation-after-tagged")),
+            Err(UorAuditSinkError::Pending { .. })
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uor_legacy_replication_hash_does_not_conflict() {
+        // An older binary indexed the operation with `NotConfigured`; this
+        // binary delivers the same receipt with `Pending`.
+        let root = tmp_dir("uor-legacy-replication");
+        let path = root.join("audit.log");
+        let sink = AuditWriter::open(path.clone())
+            .unwrap()
+            .operator_rules_sink()
+            .unwrap();
+        let recorded = uor_event("operation-legacy-recorded");
+        sink.record(&recorded).unwrap();
+        assert_eq!(
+            sink.record(&with_pending_replication(&recorded)).unwrap(),
+            UorAuditDelivery::AlreadyRecorded
+        );
+
+        // Audit-pending in the older binary: the line is complete but for its
+        // newline, or only a fragment was written.
+        for (cut, delivery) in [
+            (usize::MAX, UorAuditDelivery::AlreadyRecorded),
+            (37, UorAuditDelivery::Recorded),
+        ] {
+            let event = uor_event(&format!("operation-legacy-pending-{cut}"));
+            *lock_unpoisoned(&sink.writer.fail_after_bytes) = Some(cut);
+            assert!(matches!(
+                sink.record(&event),
+                Err(UorAuditSinkError::Pending { .. })
+            ));
+            assert_eq!(
+                sink.record(&with_pending_replication(&event)).unwrap(),
+                delivery
+            );
+        }
+        assert_eq!(uor_line_count(&path), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uor_rebuild_index_accepts_lines_differing_only_in_replication() {
+        let root = tmp_dir("uor-rebuild-replication");
+        let path = root.join("audit.log");
+        let writer = AuditWriter::open(path.clone()).unwrap();
+        let older = uor_event("operation-older-first");
+        let newer = with_pending_replication(&uor_event("operation-newer-first"));
+        for event in [&older, &newer] {
+            writer.append(&uor_record(event)).unwrap();
+        }
+        for event in [
+            with_pending_replication(&older),
+            uor_event("operation-newer-first"),
+        ] {
+            writer.append(&uor_record(&event)).unwrap();
+        }
+        let sink = writer.operator_rules_sink().unwrap();
+        let index = sink.rebuild_index().unwrap();
+        assert_eq!(index.entries.len(), 2);
+        assert_eq!(
+            index.entries[&older.identity.operation_id].event_hash,
+            uor_hashes(&older).0
+        );
+        assert_eq!(
+            index.entries[&newer.identity.operation_id].event_hash,
+            uor_hashes(&newer).0
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uor_find_existing_event_matches_legacy_replication_line() {
+        let root = tmp_dir("uor-find-replication");
+        let path = root.join("audit.log");
+        let sink = AuditWriter::open(path.clone())
+            .unwrap()
+            .operator_rules_sink()
+            .unwrap();
+        let event = uor_event("operation-legacy-line");
+        let created = 100;
+        sink.record_at(&event, created, Some(created)).unwrap();
+        let pending = with_pending_replication(&event);
+        let (hash, legacy) = uor_hashes(&pending);
+        assert!(matches!(
+            sink.find_existing_event(&event.identity.operation_id, &hash, &legacy)
+                .unwrap(),
+            ExistingAuditEvent::Matching
+        ));
+
+        // The index entry is pruned, so delivery takes the log scan.
+        let later = created + UOR_AUDIT_DEDUP_RETENTION_SECS + 1;
+        sink.record_at(&uor_event("operation-pruning-trigger"), later, Some(later))
+            .unwrap();
+        assert!(!sink
+            .read_index()
+            .unwrap()
+            .entries
+            .contains_key(&event.identity.operation_id));
+        assert_eq!(
+            sink.record_at(&pending, later, Some(created)).unwrap(),
+            UorAuditDelivery::AlreadyRecorded
+        );
+        assert_eq!(uor_line_count(&path), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uor_mcp_event_matches_the_unknown_origin_line_of_an_older_binary() {
+        // An older binary skips a line with origin `mcp` and records the same
+        // receipt with origin `unknown` and `not_configured` replication.
+        let root = tmp_dir("uor-legacy-mcp");
+        let path = root.join("audit.log");
+        let writer = AuditWriter::open(path.clone()).unwrap();
+        let older = |id: &str| {
+            let mut event = uor_event(id);
+            event.identity.origin = UorAuditOrigin::Unknown;
+            event
+        };
+        let mcp = |id: &str| {
+            let mut event = with_pending_replication(&uor_event(id));
+            event.identity.origin = UorAuditOrigin::Mcp;
+            event
+        };
+        for event in [
+            mcp("operation-mcp-first"),
+            older("operation-mcp-first"),
+            older("operation-older-first"),
+        ] {
+            writer.append(&uor_record(&event)).unwrap();
+        }
+        let sink = writer.operator_rules_sink().unwrap();
+        assert_eq!(sink.rebuild_index().unwrap().entries.len(), 2);
+        let (hash, legacy) = uor_hashes(&mcp("operation-mcp-first"));
+        assert!(matches!(
+            sink.find_existing_event("operation-mcp-first", &hash, &legacy)
+                .unwrap(),
+            ExistingAuditEvent::Matching
+        ));
+        assert_eq!(
+            sink.record(&mcp("operation-older-first")).unwrap(),
+            UorAuditDelivery::AlreadyRecorded
+        );
+
+        // Only `mcp` reads as `unknown`: another origin still conflicts.
+        let mut cli = mcp("operation-mcp-first");
+        cli.identity.origin = UorAuditOrigin::Cli;
+        let (hash, legacy) = uor_hashes(&cli);
+        assert!(matches!(
+            sink.find_existing_event("operation-mcp-first", &hash, &legacy)
+                .unwrap(),
+            ExistingAuditEvent::Conflicting
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uor_other_field_difference_still_conflicts() {
+        let root = tmp_dir("uor-replication-conflict");
+        let path = root.join("audit.log");
+        let writer = AuditWriter::open(path.clone()).unwrap();
+        let sink = writer.operator_rules_sink().unwrap();
+        let event = uor_event("operation-other-field");
+        sink.record(&event).unwrap();
+        let mut changed = with_pending_replication(&event);
+        changed.counts.rules_added += 1;
+
+        assert!(matches!(
+            sink.record(&changed),
+            Err(UorAuditSinkError::Conflict { .. })
+        ));
+        let (hash, legacy) = uor_hashes(&changed);
+        assert!(matches!(
+            sink.find_existing_event(&event.identity.operation_id, &hash, &legacy)
+                .unwrap(),
+            ExistingAuditEvent::Conflicting
+        ));
+        writer.append(&uor_record(&changed)).unwrap();
+        let error = sink.rebuild_index().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn uor_model_rejects_sensitive_extensions_and_bounds_entity_ids() {
         let event = uor_event("operation-redaction");
         let mut encoded = serde_json::to_value(&event).unwrap();
@@ -2176,6 +3023,59 @@ mod tests {
             })
         ));
         assert_eq!(uor_line_count(&path), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn uor_record_refuses_bidi_marks_in_identity() {
+        let root = tmp_dir("uor-bidi-refused");
+        let path = root.join("audit.log");
+        let sink = AuditWriter::open(path.clone())
+            .unwrap()
+            .operator_rules_sink()
+            .unwrap();
+        let mut flipped = uor_event("operation-bidi-request");
+        flipped.identity.request_id = "request-\u{202E}1".into();
+        assert_eq!(
+            sink.record(&flipped),
+            Err(UorAuditSinkError::Invalid {
+                field: "identity.request_id"
+            })
+        );
+        let mut isolated = uor_event("operation-bidi-actor");
+        isolated.identity.actor = "mcp:\u{2066}cred".into();
+        assert_eq!(
+            sink.record(&isolated),
+            Err(UorAuditSinkError::Invalid {
+                field: "identity.actor"
+            })
+        );
+        assert_eq!(uor_line_count(&path), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn uor_scan_reads_bidi_identity_an_older_binary_wrote() {
+        let root = tmp_dir("uor-bidi-legacy");
+        let path = root.join("audit.log");
+        let writer = AuditWriter::open(path.clone()).unwrap();
+        let mut event = uor_event("operation-bidi-legacy");
+        event.identity.request_id = "request-\u{202E}1".into();
+        writer.append(&uor_record(&event)).unwrap();
+
+        let mut seen = Vec::new();
+        scan_uor_audit_lines(&path, |_, event, _| {
+            seen.push(event.identity.request_id.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, ["request-\u{202E}1"]);
+        let sink = writer.operator_rules_sink().unwrap();
+        assert!(sink
+            .read_index()
+            .unwrap()
+            .entries
+            .contains_key("operation-bidi-legacy"));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2436,6 +3336,401 @@ mod tests {
             "errors capped to N + marker"
         );
         assert!(parsed.errors.last().unwrap().contains("more error(s)"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn append_truncates_long_fields_below_line_cap() {
+        let root = tmp_dir("line-cap");
+        let path = root.join("audit.log");
+        let w = AuditWriter::open(path.clone()).unwrap();
+
+        // Under the cap: written byte for byte.
+        let intact = "a".repeat(50 * 1024);
+        w.append(
+            &AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+                .with_fields_before(intact.clone()),
+        )
+        .unwrap();
+
+        // "€" is 3 bytes, so the 8 KiB cut lands inside a char.
+        let mut rec = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Rejected)
+            .with_action("blocklist.set_kind")
+            .with_fields_before("b".repeat(64 * 1024))
+            .with_fields_after("€".repeat(30_000))
+            .with_record_value("c".repeat(64 * 1024));
+        rec.errors = (0..MAX_AUDIT_RECORD_ERRORS)
+            .map(|_| "e".repeat(4096))
+            .collect();
+        w.append(&rec).unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first: AuditRecord = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first.fields_before.as_deref(), Some(intact.as_str()));
+        assert!(lines[1].len() < MAX_AUDIT_LINE_BYTES);
+        let cut: AuditRecord = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(cut.action.as_deref(), Some("blocklist.set_kind"));
+        assert_eq!(cut.errors.len(), MAX_AUDIT_RECORD_ERRORS);
+        for error in &cut.errors {
+            assert!(error.starts_with(&"e".repeat(MAX_CUT_AUDIT_ERROR_BYTES)));
+            assert!(error.ends_with("… (truncated, 4096 bytes)"));
+        }
+        let before = cut.fields_before.unwrap();
+        assert!(before.starts_with(&"b".repeat(MAX_CUT_AUDIT_FIELD_BYTES)));
+        assert!(before.ends_with("… (truncated, 65536 bytes)"));
+        let after = cut.fields_after.unwrap();
+        assert!(after.starts_with(&"€".repeat(MAX_CUT_AUDIT_FIELD_BYTES / 3)));
+        assert!(after.ends_with("… (truncated, 90000 bytes)"));
+        assert!(cut
+            .record_value
+            .unwrap()
+            .ends_with("… (truncated, 65536 bytes)"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn append_refuses_line_still_over_cap() {
+        let root = tmp_dir("line-cap-refused");
+        let path = root.join("audit.log");
+        let w = AuditWriter::open(path.clone()).unwrap();
+        // `files` is never cut: 1000 paths of 200 bytes stay over the cap.
+        let files: Vec<PathBuf> = (0..1000)
+            .map(|i| PathBuf::from(format!("/etc/purge-warden/{i:04}-{}", "f".repeat(180))))
+            .collect();
+        let rec = AuditRecord::new(AuditEvent::Restore, AuditResult::Ok).with_files(files);
+
+        let error = w.append(&rec).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(fs::read(&path).unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn line_count(path: &Path) -> usize {
+        fs::read_to_string(path).unwrap().lines().count()
+    }
+
+    #[test]
+    fn append_rotates_at_threshold() {
+        let root = tmp_dir("rotate");
+        let path = root.join("audit.log");
+        let mut w = AuditWriter::open(path.clone()).unwrap();
+        let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Ok);
+        let line_len = serde_json::to_string(&rec).unwrap().len() as u64 + 1;
+        w.rotate_after_bytes = Some(2 * line_len);
+
+        let before = unix_seconds();
+        for _ in 0..3 {
+            w.append(&rec).unwrap();
+        }
+
+        let rotated = rotated_audit_files(&path).unwrap();
+        assert_eq!(rotated.len(), 1);
+        let (secs, rotated_path) = &rotated[0];
+        assert!(*secs >= before && *secs <= unix_seconds());
+        assert_eq!(
+            rotated_path.file_name().unwrap().to_str().unwrap(),
+            format!("audit.log.{secs}")
+        );
+        assert_eq!(line_count(rotated_path), 2);
+        assert_eq!(line_count(&path), 1);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, AUDIT_FILE_MODE);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn append_follows_rotation_by_another_writer() {
+        const PER_WRITER: usize = 100;
+        const LIMIT: u64 = 1024;
+        let root = tmp_dir("rotate-race");
+        let path = root.join("audit.log");
+        let writers: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|tag| {
+                let mut w = AuditWriter::open(path.clone()).unwrap();
+                w.rotate_after_bytes = Some(LIMIT);
+                std::thread::spawn(move || {
+                    for i in 0..PER_WRITER {
+                        let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Ok)
+                            .with_pre_hash(Some(format!("{tag}-{i}")));
+                        w.append(&rec).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+
+        let files = audit_files(&path).unwrap();
+        assert!(files.len() > 2, "the writers must have rotated");
+        let mut seen = std::collections::BTreeSet::new();
+        for file in &files {
+            // A line written into an already rotated file would push it
+            // past the limit.
+            assert!(
+                fs::metadata(file).unwrap().len() <= LIMIT,
+                "{}",
+                file.display()
+            );
+            for line in fs::read_to_string(file).unwrap().lines() {
+                let record: AuditRecord = serde_json::from_str(line).unwrap();
+                assert!(seen.insert(record.pre_hash.unwrap()));
+            }
+        }
+        assert_eq!(seen.len(), 2 * PER_WRITER);
+
+        // Deterministic case: a writer blocked on the lock of a file that is
+        // rotated before it gets the lock writes to the new active file.
+        let rotated = suffixed_path(&path, ".1");
+        let held = File::open(&path).unwrap();
+        let lock = AdvisoryFileLock::exclusive(&held).unwrap();
+        let w = AuditWriter::open(path.clone()).unwrap();
+        let blocked = std::thread::spawn(move || {
+            let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Ok)
+                .with_pre_hash(Some("after-rotation".into()));
+            w.append(&rec).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let before = fs::read(&path).unwrap();
+        fs::rename(&path, &rotated).unwrap();
+        fs::write(&path, b"").unwrap();
+        drop(lock);
+        blocked.join().unwrap();
+        assert_eq!(fs::read(&rotated).unwrap(), before);
+        let active = fs::read_to_string(&path).unwrap();
+        assert_eq!(active.lines().count(), 1);
+        assert!(active.contains("after-rotation"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rotation_never_leaves_the_path_missing() {
+        const ROTATIONS: usize = 300;
+        let root = tmp_dir("rotate-path-kept");
+        let path = root.join("audit.log");
+        let mut w = AuditWriter::open(path.clone()).unwrap();
+        w.rotate_after_bytes = Some(1);
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (path, done) = (path.clone(), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut missing = 0;
+                while !done.load(Ordering::Relaxed) {
+                    if fs::symlink_metadata(&path).is_err() {
+                        missing += 1;
+                    }
+                }
+                missing
+            })
+        };
+        let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Ok);
+        for _ in 0..=ROTATIONS {
+            w.append(&rec).unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+
+        assert_eq!(watcher.join().unwrap(), 0);
+        let rotated = rotated_audit_files(&path).unwrap();
+        assert_eq!(rotated.len(), ROTATIONS);
+        for (_, file) in &rotated {
+            assert_eq!(fs::metadata(file).unwrap().nlink(), 1);
+            assert_eq!(line_count(file), 1);
+        }
+        assert_eq!(line_count(&path), 1);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, AUDIT_FILE_MODE);
+        assert!(!suffixed_path(&path, ".rotating").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn append_skips_rotation_when_not_file_owner() {
+        let root = tmp_dir("rotate-not-owner");
+        let path = root.join("audit.log");
+        let mut w = AuditWriter::open(path.clone()).unwrap();
+        w.rotate_after_bytes = Some(1);
+        w.euid = Some(fs::metadata(&path).unwrap().uid().wrapping_add(1));
+        let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Ok);
+
+        for _ in 0..3 {
+            w.append(&rec).unwrap();
+        }
+
+        assert!(rotated_audit_files(&path).unwrap().is_empty());
+        assert_eq!(line_count(&path), 3);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prune_keeps_rotated_files_younger_than_retention() {
+        let root = tmp_dir("rotate-prune");
+        let path = root.join("audit.log");
+        fs::write(&path, b"").unwrap();
+        let now = 2_000_000_000;
+        let expired = now - AUDIT_RETENTION_SECS - 1;
+        let edge = now - AUDIT_RETENTION_SECS;
+        let young = now - 60;
+        let future = now + 60;
+        let name = |stamp: String| root.join(format!("audit.log.{stamp}"));
+        for stamp in [
+            expired.to_string(),
+            format!("{expired}.1"),
+            edge.to_string(),
+            young.to_string(),
+            format!("{young}.2"),
+            future.to_string(),
+        ] {
+            fs::write(name(stamp), b"{}\n").unwrap();
+        }
+
+        prune_rotated_audit_files(&path, now).unwrap();
+
+        assert!(!name(expired.to_string()).exists());
+        assert!(!name(format!("{expired}.1")).exists());
+        let kept: Vec<u64> = rotated_audit_files(&path)
+            .unwrap()
+            .into_iter()
+            .map(|(secs, _)| secs)
+            .collect();
+        assert_eq!(kept, vec![edge, young, young, future]);
+        assert!(path.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prune_ignores_uor_sidecars() {
+        let root = tmp_dir("rotate-sidecars");
+        let path = root.join("audit.log");
+        let writer = AuditWriter::open(path.clone()).unwrap();
+        let sink = writer.operator_rules_sink().unwrap();
+        sink.record(&uor_event("operation-sidecars")).unwrap();
+        let sidecars = [
+            suffixed_path(&path, ".uor-index"),
+            suffixed_path(&path, ".uor-lock"),
+        ];
+        let others = [
+            root.join("audit.log.12x"),
+            root.join("audit.log.1.uor-index"),
+        ];
+        for other in &others {
+            fs::write(other, b"").unwrap();
+        }
+        let old = root.join("audit.log.100");
+        fs::write(&old, b"").unwrap();
+
+        prune_rotated_audit_files(&path, u64::MAX).unwrap();
+
+        assert!(!old.exists());
+        for kept in sidecars.iter().chain(&others).chain([&path]) {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rotation_failure_still_appends() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root renames inside a read-only directory.
+            return;
+        }
+        let root = tmp_dir("rotate-fails");
+        let dir = root.join("audit");
+        let path = dir.join("audit.log");
+        let mut w = AuditWriter::open(path.clone()).unwrap();
+        w.rotate_after_bytes = Some(1);
+        let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Ok);
+        w.append(&rec).unwrap();
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = w.append(&rec);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        result.unwrap();
+        assert!(rotated_audit_files(&path).unwrap().is_empty());
+        assert_eq!(line_count(&path), 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A sink whose first event ends up in a rotated file: every append
+    /// after the first rotates.
+    fn sink_with_rotated_event(path: &Path) -> (UorAuditSink, UorOperationAuditEvent) {
+        let mut writer = AuditWriter::open(path.to_path_buf()).unwrap();
+        writer.rotate_after_bytes = Some(1);
+        let sink = writer.operator_rules_sink().unwrap();
+        let event = uor_event("operation-rotated");
+        sink.record(&event).unwrap();
+        sink.record(&uor_event("operation-after-rotation")).unwrap();
+        assert!(!rotated_audit_files(path).unwrap().is_empty());
+        assert!(!fs::read_to_string(path)
+            .unwrap()
+            .contains("operation-rotated"));
+        (sink, event)
+    }
+
+    #[test]
+    fn uor_find_existing_event_reads_rotated_files() {
+        let root = tmp_dir("uor-find-rotated");
+        let path = root.join("audit.log");
+        let (sink, event) = sink_with_rotated_event(&path);
+
+        let (hash, legacy) = uor_hashes(&event);
+        assert!(matches!(
+            sink.find_existing_event(&event.identity.operation_id, &hash, &legacy)
+                .unwrap(),
+            ExistingAuditEvent::Matching
+        ));
+        let missing = uor_event("operation-missing");
+        let (hash, legacy) = uor_hashes(&missing);
+        assert!(matches!(
+            sink.find_existing_event(&missing.identity.operation_id, &hash, &legacy)
+                .unwrap(),
+            ExistingAuditEvent::Absent
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uor_rebuild_index_reads_rotated_files() {
+        let root = tmp_dir("uor-rebuild-rotated");
+        let path = root.join("audit.log");
+        let (sink, event) = sink_with_rotated_event(&path);
+
+        let index = sink.rebuild_index_at(unix_seconds()).unwrap();
+        assert!(index.entries.contains_key(&event.identity.operation_id));
+        assert!(index.entries.contains_key("operation-after-rotation"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tail_spans_rotation() {
+        let root = tmp_dir("tail-rotated");
+        let path = root.join("audit.log");
+        let mut w = AuditWriter::open(path.clone()).unwrap();
+        w.rotate_after_bytes = Some(1);
+        for i in 0..5 {
+            let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Ok)
+                .with_pre_hash(Some(format!("line-{i}")));
+            w.append(&rec).unwrap();
+        }
+        assert_eq!(audit_files(&path).unwrap().len(), 5);
+
+        let hashes = |n: usize| -> Vec<String> {
+            tail(&path, n)
+                .unwrap()
+                .into_iter()
+                .map(|(_, parsed)| parsed.unwrap().pre_hash.unwrap())
+                .collect()
+        };
+        assert_eq!(hashes(3), ["line-2", "line-3", "line-4"]);
+        assert_eq!(
+            hashes(100),
+            ["line-0", "line-1", "line-2", "line-3", "line-4"]
+        );
+        assert!(hashes(0).is_empty());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2782,5 +4077,328 @@ mod tests {
         assert_eq!(roundtrip.result, AuditResult::Rejected);
         assert_eq!(roundtrip.errors.len(), 1);
         assert_eq!(roundtrip.pre_hash, roundtrip.post_hash);
+    }
+
+    const CALLER_KEYS: [&str; 5] = [
+        "\"actor\"",
+        "\"origin\"",
+        "\"request_id\"",
+        "\"peer_pid\"",
+        "\"login_uid\"",
+    ];
+
+    #[test]
+    fn caller_fields_round_trip_and_are_absent_when_unset() {
+        let root = tmp_dir("caller-fields");
+        let path = root.join("audit.log");
+        let writer = AuditWriter::open(path.clone()).unwrap();
+        let record = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+            .with_action("device.add")
+            .with_caller(
+                "uid:1000",
+                UorAuditOrigin::Ipc,
+                Some("d-7"),
+                Some(42),
+                Some(1000),
+            );
+        writer.append_cli_mutation(&record).unwrap();
+        writer
+            .append(&AuditRecord::new(AuditEvent::Reload, AuditResult::Ok))
+            .unwrap();
+
+        let rows = tail(&path, 2).unwrap();
+        let caller = rows[0].1.as_ref().unwrap();
+        assert_eq!(caller.actor.as_deref(), Some("uid:1000"));
+        assert_eq!(caller.origin, Some(UorAuditOrigin::Ipc));
+        assert_eq!(caller.request_id.as_deref(), Some("d-7"));
+        assert_eq!(caller.peer_pid, Some(42));
+        assert_eq!(caller.login_uid, Some(1000));
+        assert!(rows[0].0.contains("\"origin\":\"ipc\""), "{}", rows[0].0);
+        for key in CALLER_KEYS {
+            assert!(!rows[1].0.contains(key), "{key} in {}", rows[1].0);
+        }
+
+        let mcp = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok).with_caller(
+            "mcp:cred-1",
+            UorAuditOrigin::Mcp,
+            None,
+            None,
+            Some(u32::MAX),
+        );
+        let json = serde_json::to_string(&mcp).unwrap();
+        assert!(json.contains("\"origin\":\"mcp\""), "{json}");
+        for key in ["\"request_id\"", "\"peer_pid\"", "\"login_uid\""] {
+            assert!(!json.contains(key), "{key} in {json}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn old_line_without_caller_fields_parses() {
+        let raw = r#"{"ts":"2026-04-22T16:09:55Z","event":"cli_mutation","uid":1000,"files":[],"pre_hash":null,"post_hash":null,"result":"ok","errors":[],"action":"rule.add","scope":"device","target_id":"pc","domain":"x.example"}"#;
+        let parsed: AuditRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.action.as_deref(), Some("rule.add"));
+        assert_eq!(parsed.actor, None);
+        assert_eq!(parsed.origin, None);
+        assert_eq!(parsed.request_id, None);
+        assert_eq!(parsed.peer_pid, None);
+        assert_eq!(parsed.login_uid, None);
+    }
+
+    #[test]
+    fn an_agent_read_round_trips_with_its_rows() {
+        let root = tmp_dir("agent-access");
+        let path = root.join("audit.log");
+        let writer = AuditWriter::open(path.clone()).unwrap();
+        let record = AuditRecord::new(AuditEvent::AgentAccess, AuditResult::Ok)
+            .with_caller("mcp:cred-1", UorAuditOrigin::Mcp, None, None, None)
+            .with_action("agent.log_read")
+            .with_rows(0);
+        writer.append(&record).unwrap();
+        writer
+            .append(&AuditRecord::new(AuditEvent::Reload, AuditResult::Ok))
+            .unwrap();
+
+        let rows = tail(&path, 2).unwrap();
+        assert!(
+            rows[0].0.contains(r#""event":"agent_access""#),
+            "{}",
+            rows[0].0
+        );
+        assert!(rows[0].0.contains(r#""rows":0"#), "{}", rows[0].0);
+        let read = rows[0].1.as_ref().unwrap();
+        assert_eq!(read.event, AuditEvent::AgentAccess);
+        assert_eq!(read.event.as_tag(), "agent_access");
+        assert_eq!(read.actor.as_deref(), Some("mcp:cred-1"));
+        assert_eq!(read.origin, Some(UorAuditOrigin::Mcp));
+        assert_eq!(read.action.as_deref(), Some("agent.log_read"));
+        assert_eq!(read.rows, Some(0));
+        assert!(!rows[1].0.contains("\"rows\""), "{}", rows[1].0);
+        assert_eq!(rows[1].1.as_ref().unwrap().rows, None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_old_line_without_rows_parses() {
+        let raw = r#"{"ts":"2026-04-22T16:09:55Z","event":"reload","uid":null,"files":[],"pre_hash":null,"post_hash":"abc","result":"ok","errors":[]}"#;
+        let parsed: AuditRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.event, AuditEvent::Reload);
+        assert_eq!(parsed.rows, None);
+    }
+
+    #[test]
+    fn with_caller_scrubs_terminal_unsafe_strings() {
+        let record = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok).with_caller(
+            "mcp:\x1b[2Kcred\u{202E}",
+            UorAuditOrigin::Mcp,
+            Some("req\x1b]8;;http://link.invalid\x1b\\\u{2066}"),
+            None,
+            None,
+        );
+        assert_eq!(record.actor.as_deref(), Some("mcp:\u{FFFD}[2Kcred\u{FFFD}"));
+        assert_eq!(
+            record.request_id.as_deref(),
+            Some("req\u{FFFD}]8;;http://link.invalid\u{FFFD}\\\u{FFFD}")
+        );
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(
+            !json.contains("\\u001b") && !json.contains('\u{202E}'),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn string_builders_scrub_terminal_unsafe_strings() {
+        let text = "a\x1b[2Kb\x1b]8;;http://link.invalid\x1b\\c\u{202E}";
+        let record = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+            .with_target_id(text)
+            .with_scope(text)
+            .with_fields_after(text);
+        let clean = "a\u{FFFD}[2Kb\u{FFFD}]8;;http://link.invalid\u{FFFD}\\c\u{FFFD}";
+        assert_eq!(record.target_id.as_deref(), Some(clean));
+        assert_eq!(record.scope.as_deref(), Some(clean));
+        assert_eq!(record.fields_after.as_deref(), Some(clean));
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(
+            !json.contains("\\u001b") && !json.contains('\u{202E}'),
+            "{json}"
+        );
+
+        let record = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+            .with_target_id("kids-tablet")
+            .with_scope("nodes");
+        assert_eq!(record.target_id.as_deref(), Some("kids-tablet"));
+        assert_eq!(record.scope.as_deref(), Some("nodes"));
+    }
+
+    #[test]
+    fn ipc_request_ids_carry_the_instance_id_and_never_repeat() {
+        let instance = "d".repeat(32);
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..64)
+                            .map(|_| ipc_request_id(&instance))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        let distinct: std::collections::BTreeSet<&String> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len());
+        for id in &ids {
+            let counter = id.strip_prefix(&format!("{instance}-")).unwrap();
+            assert!(counter.parse::<u64>().is_ok(), "{id}");
+        }
+        assert_ne!(
+            ipc_request_id("first-daemon"),
+            ipc_request_id("second-daemon")
+        );
+    }
+
+    #[test]
+    fn uor_scan_skips_policy_journal_lines() {
+        use crate::config::journal::{
+            append_journal_intent, append_journal_refused, JournalIntent,
+        };
+        let root = tmp_dir("uor-journal-skip");
+        let path = root.join("audit.log");
+        let writer = AuditWriter::open(path.clone()).unwrap();
+        let sink = writer.operator_rules_sink().unwrap();
+        sink.record(&uor_event("operation-before-journal")).unwrap();
+        let intent = JournalIntent {
+            actor: "mcp:cred-1".into(),
+            request_id: "req-1".into(),
+            credential_id: Some("cred-1".into()),
+            tier: 1,
+            approved_by: None,
+            level: None,
+            created_unix_seconds: unix_seconds(),
+            // An operation that quotes the event tag must not read as one.
+            operations: (0..200)
+                .map(|i| {
+                    format!(
+                        r#"list.add l{i} "event":"operator_rules_operation" {}"#,
+                        "d".repeat(600)
+                    )
+                })
+                .collect(),
+            inverse: Vec::new(),
+            payload_hash: "b".repeat(64),
+        };
+        append_journal_intent(&writer, &intent).unwrap();
+        append_journal_refused(&writer, &intent, "stale revision").unwrap();
+        sink.record(&uor_event("operation-after-journal")).unwrap();
+
+        let mut seen = Vec::new();
+        scan_uor_audit_lines(&path, |_, event, _| {
+            seen.push(event.identity.operation_id.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            ["operation-before-journal", "operation-after-journal"]
+        );
+        // An older binary probes every line the same way.
+        let raw = fs::read_to_string(&path).unwrap();
+        let journal: Vec<&str> = raw
+            .lines()
+            .filter(|line| line.contains(r#""event":"policy_journal""#))
+            .collect();
+        assert!(journal.len() >= 3, "{}", journal.len());
+        for line in journal {
+            assert!(line.len() < MAX_UOR_AUDIT_EVENT_BYTES * 2);
+            let probe: UorAuditProbe = serde_json::from_str(line).unwrap();
+            assert_eq!(probe.event.as_deref(), Some("policy_journal"));
+            assert!(probe.uor_operation.is_none());
+        }
+        let index = sink.rebuild_index().unwrap();
+        assert!(index.entries.contains_key("operation-before-journal"));
+        assert!(index.entries.contains_key("operation-after-journal"));
+        assert_eq!(uor_line_count(&path), 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn audit_log_path_follows_a_leaf_alias() {
+        let root = fs::canonicalize(tmp_dir("leaf-alias")).unwrap();
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::create_dir_all(root.join("alias")).unwrap();
+        let master = root.join("real/config.toml");
+        fs::write(&master, "").unwrap();
+        let alias = root.join("alias/config.toml");
+        std::os::unix::fs::symlink(&master, &alias).unwrap();
+        assert_eq!(
+            audit_log_path_of_master(&alias),
+            root.join("real/audit/audit.log")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn audit_log_path_follows_a_directory_alias() {
+        let root = fs::canonicalize(tmp_dir("dir-alias")).unwrap();
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/config.toml"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        assert_eq!(
+            audit_log_path_of_master(&root.join("alias/config.toml")),
+            root.join("real/audit/audit.log")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Rotate the log at `path` and append `line-N`, N the number of lines
+    /// already in it: each file holds one.
+    fn rotate_and_append(path: &Path) {
+        let written = rotated_audit_files(path).unwrap().len() + usize::from(path.exists());
+        let line = format!("line-{written}");
+        let mut writer = AuditWriter::open(path.to_path_buf()).unwrap();
+        writer.rotate_after_bytes = Some(1);
+        let record =
+            AuditRecord::new(AuditEvent::Reload, AuditResult::Ok).with_pre_hash(Some(line));
+        writer.append(&record).unwrap();
+    }
+
+    fn rotate_at_every_listing(path: &Path) {
+        rotate_and_append(path);
+        TAIL_AFTER_LISTING.set(Some(rotate_at_every_listing));
+    }
+
+    #[test]
+    fn tail_lists_again_after_a_rotation_during_the_read() {
+        let root = tmp_dir("tail-rotation-race");
+        let path = root.join("audit.log");
+        for _ in 0..3 {
+            rotate_and_append(&path);
+        }
+        assert_eq!(audit_files(&path).unwrap().len(), 3);
+        let hashes = || -> Vec<String> {
+            tail(&path, 100)
+                .unwrap()
+                .into_iter()
+                .map(|(_, parsed)| parsed.unwrap().pre_hash.unwrap())
+                .collect()
+        };
+
+        // The listing holds line-2 in the active file; the rotation moves it
+        // to a file the listing does not have.
+        TAIL_AFTER_LISTING.set(Some(rotate_and_append));
+        assert_eq!(hashes(), ["line-0", "line-1", "line-2", "line-3"]);
+        assert!(TAIL_AFTER_LISTING.take().is_none());
+
+        // A rotation after every listing still ends after the second read.
+        TAIL_AFTER_LISTING.set(Some(rotate_at_every_listing));
+        let rows = hashes();
+        TAIL_AFTER_LISTING.set(None);
+        assert_eq!(audit_files(&path).unwrap().len(), 6);
+        assert_eq!(rows.last().map(String::as_str), Some("line-5"));
+        let _ = fs::remove_dir_all(root);
     }
 }

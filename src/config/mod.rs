@@ -3,6 +3,8 @@ pub mod audit;
 pub mod cidr;
 pub mod custom_list;
 pub mod error;
+pub mod journal;
+pub(crate) mod last_good;
 pub mod list_schedule_state;
 pub mod list_state;
 pub mod loader;

@@ -305,7 +305,7 @@ mod tests {
                 assert!(
                     !out.contains(ip),
                     "generated firewall artifact carries provider address {ip} \
-                     (listen {listen}) — see CLAUDE.md §Neutrality"
+                     (listen {listen}) — see the neutrality rule"
                 );
             }
         }

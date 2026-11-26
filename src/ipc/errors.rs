@@ -49,6 +49,8 @@
 //! that no `IpcResponse::Error { message: format!` literal slips back
 //! into `src/ipc/socket_server.rs` on a future commit.
 
+use std::borrow::Cow;
+
 use super::protocol::IpcResponse;
 
 // ─────────────────────────────────────────────────────────────────────
@@ -105,6 +107,30 @@ pub const IPC_ERROR_LIST_FORGET_COMPLETION_TIMEOUT: &str =
 
 pub const IPC_ERROR_RELOAD_CHANNEL_CLOSED: &str = "reload channel closed";
 pub const IPC_ERROR_RELOAD_NOT_AVAILABLE: &str = "reload not available";
+pub const IPC_ERROR_RELOAD_OUTCOME_PENDING: &str =
+    "reload is still running after 25 seconds; it may still apply. Check `warden status` or `warden audit tail`. Do not retry automatically.";
+/// Opens the text of a refused reload; the daemon's reason follows it.
+pub const IPC_ERROR_RELOAD_REJECTED_PREFIX: &str = "reload rejected: ";
+/// Opens the reason of a reload refused for a restart-only change.
+pub const RELOAD_NEEDS_RESTART: &str = "reload requires daemon restart";
+/// The reason a stop gives for the reload it cancelled.
+pub const RELOAD_CANCELLED: &str =
+    "reload cancelled: the daemon is stopping, and its next start loads the config on disk";
+/// Ends the reason of a reload refused after the agent credentials were
+/// applied: the credential change is live though the reload was refused.
+pub const RELOAD_CREDENTIALS_APPLIED: &str = "; the agent credentials were applied";
+/// Follows [`RELOAD_CREDENTIALS_APPLIED`] when that refused reload also
+/// changed the API token, which goes live with the credentials.
+pub const RELOAD_TOKEN_LIVE: &str = "; the API token change is live";
+/// Opens the reason of a reload that applied while the API listener serves
+/// nothing, and of the success message that carries it.
+pub const RELOAD_API_NOT_STARTED: &str = "API listener not started";
+/// Opens the note of the reload that ended a boot on the last good copy,
+/// and of the success message that carries it.
+pub const RELOAD_NODES_RESTART: &str = "Nodes stay off until a restart";
+/// Opens the second half of a listener refusal: everything but the
+/// listener applied, the agent credentials included.
+pub const RELOAD_REST_APPLIED: &str = "The rest of the reload applied";
 pub const IPC_ERROR_SHUTDOWN_CHANNEL_CLOSED: &str = "shutdown channel closed";
 pub const IPC_ERROR_SHUTDOWN_NOT_AVAILABLE: &str = "shutdown not available";
 
@@ -189,6 +215,10 @@ pub const IPC_ERROR_CONCURRENT_EDIT: &str =
 pub const IPC_ERROR_TARGET_SCAN_FAILED: &str =
     "could not scan the config or its includes for the target file; see daemon log. \
      The change was NOT saved.";
+/// What a writer answers when the config write lock was refused for a reason
+/// other than a lock error, such as a migration fence. REST answers the same.
+pub const IPC_ERROR_CONFIG_UNWRITABLE: &str =
+    "the config tree cannot be written now; see the daemon log; nothing was written";
 
 pub const IPC_ERROR_INTERNAL: &str = "internal error; see daemon log";
 
@@ -198,17 +228,17 @@ pub const IPC_ERROR_INTERNAL: &str = "internal error; see daemon log";
 // per-call user-supplied value (a device name, profile id, IP, etc. —
 // never an internal filesystem path).
 pub const IPC_ERROR_DUPLICATE_DEVICE_NAME: &str =
-    "a device named \"{name}\" already exists. Pick a different name, or use \
-     `warden device set {name} ...` to update the existing one.";
+    "a device named \"{name}\" already exists. Pick a different name, or update the existing \
+     device.";
 pub const IPC_ERROR_DUPLICATE_DEVICE_IP: &str =
     "IP {ip} is already assigned to another client. Each client must have a unique IP.";
 pub const IPC_ERROR_DEVICE_NOT_FOUND: &str =
-    "no device named \"{name}\" is configured. Run `warden device list` to see what is.";
+    "no device named \"{name}\" is configured; list the devices to see which are.";
 pub const IPC_ERROR_PROFILE_NOT_FOUND: &str =
-    "no profile with id \"{id}\" is configured. Run `warden profile list` to see what is.";
+    "no profile with id \"{id}\" is configured; list the profiles to see which are.";
 pub const IPC_ERROR_DUPLICATE_PROFILE_ID: &str =
-    "a profile with id \"{id}\" already exists. Pick a different id, or use \
-     `warden profile set {id} ...` to update the existing one.";
+    "a profile with id \"{id}\" already exists. Pick a different id, or update the existing \
+     profile.";
 pub const IPC_ERROR_INVALID_PROFILE_ID: &str =
     "invalid profile id \"{id}\"; see daemon log for the validator's exact reason.";
 pub const IPC_ERROR_CONFIG_SAVED_RELOAD_CLOSED: &str =
@@ -282,6 +312,12 @@ pub enum IpcError {
 
     ReloadChannelClosed,
     ReloadNotAvailable,
+    ReloadOutcomePending,
+    /// The daemon refused the reload. The reason is the audit record's
+    /// text, cleaned on the way out by [`reload_rejected_message`].
+    ReloadRejected {
+        reason: String,
+    },
     ShutdownChannelClosed,
     ShutdownNotAvailable,
 
@@ -316,6 +352,12 @@ pub enum IpcError {
     ConcurrentEdit,
     TargetScanFailed,
     ConfigSavedReloadClosed,
+    /// The config write lock was held or refused. The text is the lock
+    /// error's fixed client text, or [`IPC_ERROR_CONFIG_UNWRITABLE`]; it
+    /// never names a path.
+    ConfigLocked {
+        text: String,
+    },
 
     /// Operator-typed value echoes back in the message (never a path
     /// or internal type name). Templates pinned in this module's
@@ -409,6 +451,8 @@ impl IpcError {
             }
             Self::ReloadChannelClosed => IPC_ERROR_RELOAD_CHANNEL_CLOSED.to_string(),
             Self::ReloadNotAvailable => IPC_ERROR_RELOAD_NOT_AVAILABLE.to_string(),
+            Self::ReloadOutcomePending => IPC_ERROR_RELOAD_OUTCOME_PENDING.to_string(),
+            Self::ReloadRejected { reason } => reload_rejected_message(reason),
             Self::ShutdownChannelClosed => IPC_ERROR_SHUTDOWN_CHANNEL_CLOSED.to_string(),
             Self::ShutdownNotAvailable => IPC_ERROR_SHUTDOWN_NOT_AVAILABLE.to_string(),
             Self::TrackingNotEnabled => IPC_ERROR_TRACKING_NOT_ENABLED.to_string(),
@@ -458,6 +502,7 @@ impl IpcError {
             Self::ConcurrentEdit => IPC_ERROR_CONCURRENT_EDIT.to_string(),
             Self::TargetScanFailed => IPC_ERROR_TARGET_SCAN_FAILED.to_string(),
             Self::ConfigSavedReloadClosed => IPC_ERROR_CONFIG_SAVED_RELOAD_CLOSED.to_string(),
+            Self::ConfigLocked { text } => text.clone(),
             Self::DuplicateDeviceName { name } => {
                 IPC_ERROR_DUPLICATE_DEVICE_NAME.replace("{name}", name)
             }
@@ -484,6 +529,65 @@ impl IpcError {
     }
 }
 
+/// Longest reason a refused reload carries on the wire, in characters.
+const RELOAD_REASON_MAX_CHARS: usize = 512;
+
+/// The wire text of a refused reload: the frozen prefix, then
+/// [`reload_wire_reason`].
+pub fn reload_rejected_message(reason: &str) -> String {
+    format!(
+        "{IPC_ERROR_RELOAD_REJECTED_PREFIX}{}",
+        reload_wire_reason(reason)
+    )
+}
+
+/// `reason` without the source lines a TOML parser quotes (its gutter, the
+/// numbered line and the caret line), which can hold a secret the operator
+/// typed. The header and the message stay, so the reader still gets the
+/// line and column. A reason with no such line comes back unchanged.
+pub(crate) fn strip_source_excerpts(reason: &str) -> Cow<'_, str> {
+    // A gutter is spaces or a line number, a space, then `|`.
+    fn is_excerpt_line(line: &str) -> bool {
+        line.split_once('|').is_some_and(|(gutter, _)| {
+            gutter.ends_with(' ') && gutter.bytes().all(|b| b == b' ' || b.is_ascii_digit())
+        })
+    }
+    if !reason.split('\n').any(is_excerpt_line) {
+        return Cow::Borrowed(reason);
+    }
+    Cow::Owned(
+        reason
+            .split('\n')
+            .filter(|line| !is_excerpt_line(line))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// `reason` for the wire: without its paths or the source lines a TOML
+/// parser quotes, with terminal-unsafe characters replaced, cut to
+/// `RELOAD_REASON_MAX_CHARS`. The audit record and the journal keep the
+/// full text.
+pub fn reload_wire_reason(reason: &str) -> String {
+    let stripped = strip_source_excerpts(reason);
+    let scrubbed = crate::mcp::errors::scrub_paths(&stripped);
+    let reason = crate::tui::text::terminal_safe(&scrubbed);
+    // The cut falls before a marker of what already applied: the CLI's
+    // advice reads it.
+    let marker = [RELOAD_CREDENTIALS_APPLIED, RELOAD_REST_APPLIED]
+        .into_iter()
+        .filter_map(|marker| reason.find(marker))
+        .min()
+        .unwrap_or(reason.len());
+    let (body, tail) = reason.split_at(marker);
+    let room = RELOAD_REASON_MAX_CHARS.saturating_sub(tail.chars().count());
+    body.chars()
+        .take(room)
+        .chain(tail.chars())
+        .take(RELOAD_REASON_MAX_CHARS)
+        .collect()
+}
+
 /// Build an [`IpcResponse::Error`] from a frozen [`IpcError`] variant.
 ///
 /// This is the only sanctioned constructor for `IpcResponse::Error` in
@@ -501,6 +605,86 @@ pub fn ipc_error(kind: IpcError) -> IpcResponse {
 mod tests {
     use super::*;
 
+    /// The reason of a refused reload loses its paths and terminal escapes
+    /// and is cut before it reaches the wire.
+    #[test]
+    fn reload_rejected_message_cleans_and_cuts_the_reason() {
+        assert_eq!(
+            reload_rejected_message("cannot read /etc/purge-warden/x.toml: denied\x1b[2J"),
+            "reload rejected: cannot read (path) denied\u{FFFD}[2J"
+        );
+        let long = reload_rejected_message(&"é".repeat(RELOAD_REASON_MAX_CHARS + 10));
+        assert_eq!(
+            long.chars().count(),
+            IPC_ERROR_RELOAD_REJECTED_PREFIX.chars().count() + RELOAD_REASON_MAX_CHARS
+        );
+    }
+
+    /// A long reason keeps the marker of what already applied; the text
+    /// before the marker is cut instead.
+    #[test]
+    fn reload_rejected_message_keeps_the_applied_marker() {
+        let long = "x".repeat(1000);
+        let credentials = format!("{long}{RELOAD_CREDENTIALS_APPLIED}");
+        let listener = format!(
+            "API listener not started: {long}. {RELOAD_REST_APPLIED}, the agent credentials included"
+        );
+        for (reason, marker) in [
+            (credentials, RELOAD_CREDENTIALS_APPLIED),
+            (listener, RELOAD_REST_APPLIED),
+        ] {
+            let wire = reload_rejected_message(&reason);
+            let body = wire.strip_prefix(IPC_ERROR_RELOAD_REJECTED_PREFIX).unwrap();
+            assert_eq!(body.chars().count(), RELOAD_REASON_MAX_CHARS, "{wire}");
+            assert!(body.contains(marker), "{wire}");
+            assert!(reason.ends_with(&body[body.len() - 30..]), "{wire}");
+        }
+    }
+
+    /// A TOML syntax error on a line that holds a value reaches the wire
+    /// with its line number but not its text. The full text stays in the
+    /// reason the audit record and the journal get. The test also pins the
+    /// gutter shape of the toml crate: it fails if an upgrade changes it.
+    #[test]
+    fn a_toml_syntax_error_reaches_the_wire_with_its_line_but_not_its_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "schema_version = 5\n\n[server]\nnote = \"marker-7f3a\" oops\n",
+        )
+        .unwrap();
+        let errors =
+            crate::config::loader::load_current_config(&path, time::OffsetDateTime::now_utc())
+                .expect_err("a syntax error must fail the load");
+        let reason = crate::cli::commands::start::format_config_errors(&errors);
+        assert!(reason.contains("marker-7f3a"), "{reason}");
+        for wire in [
+            reload_rejected_message(&reason),
+            reload_wire_reason(&reason),
+        ] {
+            assert!(!wire.contains("marker-7f3a"), "{wire}");
+            assert!(!wire.contains('|'), "{wire}");
+            assert!(wire.contains("line 4"), "{wire}");
+        }
+    }
+
+    #[test]
+    fn strip_source_excerpts_drops_only_the_quoted_lines() {
+        let reason = "toml parse error: TOML parse error at line 12, column 8\n   |\n\
+                      12 | pipe = \"a | b\" oops\n   |        ^^^\nexpected newline\n \
+                      at /x/config.toml:12";
+        assert_eq!(
+            strip_source_excerpts(reason),
+            "toml parse error: TOML parse error at line 12, column 8\nexpected newline\n \
+             at /x/config.toml:12"
+        );
+        // A bar in prose stays, and a reason with no excerpt is not copied.
+        let prose = "unknown value a | b in profile \"kids\"; 3 errors\n";
+        assert!(matches!(strip_source_excerpts(prose), Cow::Borrowed(_)));
+        assert_eq!(strip_source_excerpts(prose), prose);
+    }
+
     #[test]
     fn ipc_error_helper_constructs_response_with_frozen_message() {
         match ipc_error(IpcError::CommandTooLarge) {
@@ -509,6 +693,14 @@ mod tests {
             }
             other => panic!("expected IpcResponse::Error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_config_lock_error_answers_its_text() {
+        let text = "another warden process holds the config tree lock (waited 30s); \
+                    nothing was written";
+        let kind = IpcError::ConfigLocked { text: text.into() };
+        assert_eq!(kind.operator_message(), text);
     }
 
     #[test]

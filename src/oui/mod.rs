@@ -9,7 +9,8 @@
 //!
 //! Files are produced by the `oui-pack` build helper from the IEEE
 //! OUI registry CSV (`https://standards-oui.ieee.org/oui/oui.csv`).
-//! At install time they live at `/var/lib/purge-warden/data/`.
+//! install.sh puts them beside the binary, in
+//! `/usr/local/libexec/purge-warden/assets/oui/`.
 
 use memmap2::Mmap;
 use std::fs::File;
@@ -141,8 +142,9 @@ fn mmap_file(path: &Path) -> io::Result<Mmap> {
     // runtime. The `Mmap` keeps the underlying file open until
     // dropped. Note: if the mapped asset were ever TRUNCATED in place
     // (a careless re-deploy), reads past the new end SIGBUS — uncatchable.
-    // Deploys must rename-replace the asset (atomic swap), never
-    // truncate-and-rewrite; the install flow already does this.
+    // Deploys must replace the asset with a new file, never
+    // truncate-and-rewrite. install.sh copies it with install(1), which
+    // unlinks the old file first, so a running daemon keeps its mapping.
     unsafe { Mmap::map(&file) }
 }
 

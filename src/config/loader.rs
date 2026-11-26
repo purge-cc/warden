@@ -1477,6 +1477,37 @@ pub(crate) fn load_config_v5_executable_with_policy_overlays_under_migration_gua
     })
 }
 
+/// Run the semantic admission of a daemon load on the last-known-good copy.
+/// `copy` is rooted in the copy, and `secrets.toml` never is, so the secrets come
+/// from the live root that `guard` holds.
+pub(crate) fn load_config_v5_from_copy(
+    guard: &write_lock::ConfigReadLock,
+    copy: TreeIo<'_>,
+    now: OffsetDateTime,
+    overlay: &LoaderOverlay,
+    pack_overlay: &crate::config::custom_list::PackOverlay,
+) -> Result<LoadedConfigV5, Vec<ConfigError>> {
+    let mut warns = AuditWarnings::silent();
+    let loaded = load_config_v5_inner(
+        copy,
+        now,
+        Some(overlay),
+        Some(pack_overlay),
+        &mut warns,
+        false,
+    )?;
+    let secrets = crate::config::secrets::load_secrets_under_tree(guard.tree_io()).ok();
+    crate::config::target_v5::validate_v5_collect_with_bodies(
+        &loaded.config,
+        &loaded.pack_bodies,
+        now,
+        &mut warns,
+        secrets.as_ref(),
+    )
+    .map_err(|error| target_v5_errors(error, &loaded.provenance))?;
+    Ok(loaded)
+}
+
 /// Decode a schema-5 policy candidate through the same descriptor-guarded
 /// include and overlay merger used by runtime loads. Semantic validation and
 /// rule compilation stay with the schema-5 transaction caller.

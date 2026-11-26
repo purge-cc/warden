@@ -23,8 +23,8 @@ use super::cache::{CacheLookup, DnsCache, FetchFailure};
 use super::edns::EcsPrefix;
 use super::error::DnsError;
 use super::local::{LocalLookup, LocalRecords};
+use super::udp::QueryLoad;
 use super::validation::validate_query;
-use crate::config::audit::{AuditEvent, AuditRecord, AuditResult, AuditWriter};
 use crate::config::cidr::{any_contains, Cidr};
 use crate::config::settings::SecurityConfig;
 use crate::filter::cname::{
@@ -324,6 +324,8 @@ pub struct ForwardHandler {
     prefetch_threshold: f64,
     /// Maximum CNAME chain depth to inspect for blocked targets.
     cname_max_depth: usize,
+    /// Upstream cap and the counters of what it turned away.
+    load: Arc<QueryLoad>,
     /// Per-record hit counter for local DNS records. Bumped after each
     /// profile-scope or global probe hit. `None` skips the increment —
     /// used by tests / fixtures that don't need the counter wired.
@@ -335,7 +337,7 @@ pub struct ForwardHandler {
     ///
     /// `Arc<AtomicU32>` for the same reason `allow_from` is an
     /// `Arc<ArcSwapOption<_>>` and not a plain field: the handler is moved
-    /// into hickory's `ServerFuture` by value, so the reload path cannot
+    /// into `DnsServer::new` by value, so the reload path cannot
     /// reach it through a reference. It holds a clone of this `Arc`
     /// (handed out by [`Self::dynamic_ttl_handle`]) and stores the new
     /// value directly. A plain `u32` here would make the setting
@@ -356,12 +358,6 @@ pub struct ForwardHandler {
     /// in the same step that swaps the static table, so the whole
     /// `[local_dns]` section applies on reload.
     nodata_for_missing_types_network_name: Arc<AtomicBool>,
-    /// Append-only handle to the daemon audit log. `Some(writer)` in
-    /// production (wired by `cli::commands::start`); `None` in unit tests
-    /// that don't care about audit. Used by `emit_cname_block_audit` to
-    /// record CNAME-chain block events off-hot-path via
-    /// `tokio::task::spawn_blocking`.
-    audit_writer: Option<Arc<AuditWriter>>,
     /// Latching readiness gate: `false` until a filter generation has
     /// been installed. Defaults to **open** so every construction that
     /// does not opt in is unaffected; `start.rs` seeds it closed on the
@@ -436,9 +432,9 @@ impl ForwardHandler {
             prefetch_threshold,
             cname_max_depth,
             local_records_hits: None,
+            load: Arc::new(QueryLoad::default()),
             dynamic_ttl_secs: Arc::new(AtomicU32::new(DEFAULT_DYNAMIC_TTL_SECS)),
             nodata_for_missing_types_network_name: Arc::new(AtomicBool::new(true)),
-            audit_writer: None,
             filter_ready: ReadinessGate::new(true),
             gate_refusal_logged: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "dnssec")]
@@ -456,12 +452,10 @@ impl ForwardHandler {
         self
     }
 
-    /// Attach the daemon audit writer so the handler can append
-    /// `cname_block` records on CNAME-chain block events. Same
-    /// post-construction setter pattern as [`Self::with_local_records_hits`]
-    /// — keeps existing test fixtures that don't need audit unchanged.
-    pub fn with_audit_writer(mut self, writer: Arc<AuditWriter>) -> Self {
-        self.audit_writer = Some(writer);
+    /// Share the daemon's [`QueryLoad`], whose upstream cap and counters this
+    /// handler uses. Without it the handler has a default one of its own.
+    pub fn with_query_load(mut self, load: Arc<QueryLoad>) -> Self {
+        self.load = load;
         self
     }
 
@@ -523,7 +517,7 @@ impl ForwardHandler {
     }
 
     /// Hand out a clone of the shared source-ACL cell. The handler is
-    /// moved into hickory's `ServerFuture` by value, so the reload path can't
+    /// moved into `DnsServer::new` by value, so the reload path can't
     /// reach it through a reference — it holds this `Arc` clone instead and
     /// live-swaps the ACL by calling `.store()` on the cell directly, so a
     /// tightened `server.allow_from` applies without a daemon restart. `None`
@@ -535,7 +529,7 @@ impl ForwardHandler {
     }
 
     /// Attach the DNSSEC response-path validator. Same post-construction
-    /// setter pattern as [`Self::with_audit_writer`]. Called once at boot
+    /// setter pattern as [`Self::with_local_records_hits`]. Called once at boot
     /// only when `dnssec.mode != Off`; absent it, the handler does no
     /// DNSSEC processing.
     #[cfg(feature = "dnssec")]
@@ -612,44 +606,6 @@ impl ForwardHandler {
         }
         send_cached(request, entry, false, rewrite_target, response_handle).await
     }
-
-    /// Append a `cname_block` audit record off the hot path. The
-    /// synchronous `write_all + sync_data` in
-    /// [`AuditWriter::append`] is detached via
-    /// [`tokio::task::spawn_blocking`] so the DNS query response is not
-    /// stalled by the disk write. Failures land in `tracing::warn!` —
-    /// the operator sees them in `journalctl -u purge-warden` and the
-    /// query response still goes out.
-    fn emit_cname_block_audit(
-        &self,
-        qname: &str,
-        offending: &str,
-        source_label: &'static str,
-        rewrote_from: Option<&str>,
-    ) {
-        let Some(writer) = self.audit_writer.as_ref().cloned() else {
-            return;
-        };
-        let qname = qname.to_owned();
-        let offending = offending.to_owned();
-        let source_label = source_label.to_owned();
-        // Carry the original qname when a rewrite fired on this query, so
-        // the audit log matches the wire packet (which echoes the
-        // original qname) instead of diverging to the post-rewrite
-        // effective name in `qname`.
-        let rewrote_from = rewrote_from.map(str::to_owned);
-        tokio::task::spawn_blocking(move || {
-            let record = AuditRecord::new(AuditEvent::CnameBlock, AuditResult::Ok)
-                .with_action("cname_block")
-                .with_domain(qname)
-                .with_cname_target(offending)
-                .with_cname_source(source_label)
-                .with_rewrote_from(rewrote_from.as_deref());
-            if let Err(e) = writer.append(&record) {
-                tracing::warn!(error = %e, "audit append failed for cname_block");
-            }
-        });
-    }
 }
 
 #[async_trait::async_trait]
@@ -714,7 +670,7 @@ struct QueryDecision<'a> {
     /// Set to `Some(original_qname)` when a per-profile rewrite fired
     /// on this query. `decision.domain` carries the
     /// rewritten (effective) name. Forwarded to the query log writer
-    /// so audit can show `from=… to=…`. `None` on every query that
+    /// so the query log can show `from=… to=…`. `None` on every query that
     /// passed through without rewriting (typical case — zero cost).
     rewrote_from: Option<&'a str>,
 }
@@ -778,6 +734,8 @@ impl ForwardHandler {
         // alloc, no lock.
         if matches!(decision.outcome, "REFUSED" | "RRL_DROP") {
             stats.record_security_refusal();
+        } else if decision.outcome == "FAILED" {
+            stats.record_failed_lookup();
         }
         if decision.cache_negative_hit {
             stats.record_cache_negative_hit();
@@ -801,16 +759,14 @@ impl ForwardHandler {
 
     /// Block-dispatch helper for the CNAME-chain re-check axis.
     ///
-    /// Performs the shared "block detected → invalidate cache tuple → emit
-    /// cname_block audit → record BLOCKED outcome → send canned block
-    /// response" sequence used by the cache-hit, post-upstream, and
+    /// Performs the shared "block detected → invalidate cache tuple → record
+    /// BLOCKED outcome → send canned block response" sequence used by the
+    /// cache-hit, post-upstream, and
     /// stale-fallback CNAME-block branches. `site` rides as a structured
     /// tracing field so operators can tell which branch fired without
     /// proliferating message parentheticals.
     ///
-    /// Cold path: only entered on a block decision. May allocate (the
-    /// audit emit hands off to a spawn_blocking task that owns its own
-    /// `String`s).
+    /// Cold path: only entered on a block decision.
     async fn dispatch_cname_block(
         &self,
         ctx: BlockDispatchCtx<'_>,
@@ -843,7 +799,6 @@ impl ForwardHandler {
             "BLOCKED via CNAME chain"
         );
         invalidate_current_bucket(cache, domain, record_type, dns_class, ecs_cache_prefix).await;
-        self.emit_cname_block_audit(domain, offending, source.label(), rewrote_from);
         // Pin the Tier 1 bit when the CNAME-block source is an
         // attributable list hit.
         let block_list_bit = match source {
@@ -880,8 +835,8 @@ impl ForwardHandler {
     /// Block-dispatch helper for the IP-blocklist re-check axis.
     ///
     /// Mirror of [`ForwardHandler::dispatch_cname_block`] but for
-    /// IP-blocklist hits: no audit emit, `cname_chain_via: None`,
-    /// `block_list_bit: None`. Cold path.
+    /// IP-blocklist hits: `cname_chain_via: None`, `block_list_bit: None`.
+    /// Cold path.
     async fn dispatch_ip_block(
         &self,
         ctx: BlockDispatchCtx<'_>,
@@ -1770,10 +1725,11 @@ impl ForwardHandler {
             // most one CNAME walk + one IP HashSet probe per cache hit
             // (typically 1-3 records × O(1) lookups, sub-µs).
             //
-            // `walk_response` returns a typed `Verdict` so the audit log +
-            // Query Log enrichment can name `BlockSource` (list / rule /
-            // admin_block / cname_loop / cname_depth_exceeded) without a
-            // second filter probe at log time. By construction (the
+            // `walk_response` returns a typed `Verdict` so the block
+            // dispatch gets the offending hop for the Query Log and the
+            // `BlockSource` (list / rule / admin_block / cname_loop /
+            // cname_depth_exceeded) for the per-list counter and the debug
+            // trace, without a second filter probe. By construction (the
             // `(None, _) | (Some(_), None)` REFUSED arms above) we only
             // reach this site with `resolved_profile = Some(profile)`;
             // the `if let` is defensive.
@@ -2121,63 +2077,77 @@ impl ForwardHandler {
             CacheLookup::Stale(entry) => Some(entry),
             _ => None,
         };
-        let lookup_result = cache
-            // ECS-bucket cache key dimension. The singleflight fetcher
-            // closure also gets the per-query ECS option so the upstream
-            // sees the right `OPT` record.
-            .fetch_with_keyed_state(cache_key, stale_prior, move || async move {
-                match upstream_for_closure
-                    .lookup_domain(
-                        domain_for_closure.as_str(),
-                        &fwd_name_for_closure,
-                        record_type,
-                        ecs_for_fetch,
-                    )
-                    .await
-                {
-                    Ok(resp) => {
-                        // SERVFAIL/Refused must NOT cache — return Err
-                        // so try_get_with skips the insert and the
-                        // handler can forward the response_code.
-                        if matches!(
-                            resp.response_code,
-                            ResponseCode::ServFail | ResponseCode::Refused
-                        ) {
-                            Err(DnsError::Uncacheable(resp.response_code))
-                        } else {
-                            Ok((
-                                resp.records,
-                                resp.response_code,
-                                resp.soa_minimum_ttl,
-                                resp.generation,
-                            ))
+        // Taken here and not in the resolver: waiters coalesced on one call
+        // hold a slot each, and the circuit breaker never sees the refusal.
+        let lookup_result = match self.load.upstream.try_take() {
+            Some(_slot) => {
+                cache
+                    // ECS-bucket cache key dimension. The singleflight fetcher
+                    // closure also gets the per-query ECS option so the upstream
+                    // sees the right `OPT` record.
+                    .fetch_with_keyed_state(cache_key, stale_prior, move || async move {
+                        match upstream_for_closure
+                            .lookup_domain(
+                                domain_for_closure.as_str(),
+                                &fwd_name_for_closure,
+                                record_type,
+                                ecs_for_fetch,
+                            )
+                            .await
+                        {
+                            Ok(resp) => {
+                                // SERVFAIL/Refused must NOT cache — return Err
+                                // so try_get_with skips the insert and the
+                                // handler can forward the response_code.
+                                if matches!(
+                                    resp.response_code,
+                                    ResponseCode::ServFail | ResponseCode::Refused
+                                ) {
+                                    Err(DnsError::Uncacheable(resp.response_code))
+                                } else {
+                                    Ok((
+                                        resp.records,
+                                        resp.response_code,
+                                        resp.soa_minimum_ttl,
+                                        resp.generation,
+                                    ))
+                                }
+                            }
+                            Err(e) => Err(e),
                         }
-                    }
-                    Err(e) => Err(e),
-                }
-            })
-            .await;
+                    })
+                    .await
+            }
+            None => Err(FetchFailure {
+                stale: stale_prior,
+                error: Arc::new(DnsError::UpstreamCapped),
+            }),
+        };
 
-        // Stats: count the upstream attempt as ALLOWED. If the post-fetch
-        // CNAME / IP filter trips below we ALSO record a BLOCKED outcome —
-        // the double-count for forwards-attempted vs forwards-blocked is
-        // deliberate.
-        self.record_outcome(&QueryDecision {
-            client_ip,
-            domain,
-            client_name: client_name.as_deref(),
-            client_profile,
-            record_type,
-            record_type_str: record_type_str(record_type),
-            outcome: "ALLOWED",
-            elapsed_micros: start.elapsed().as_micros() as u64,
-            blocked: false,
-            cached: false,
-            cache_negative_hit: false,
-            cname_chain_via: None,
-            rewrote_from: rewrote_from.as_deref(),
-            block_list_bit: None,
-        });
+        // A failed lookup has three exits below and serves no entry: an
+        // upstream error answer never falls back to stale. Every other
+        // result records itself once its post-fetch checks have run, so one
+        // query writes one record.
+        if lookup_result.as_ref().is_err_and(|failure| {
+            failure.stale.is_none() || matches!(failure.error.as_ref(), DnsError::Uncacheable(_))
+        }) {
+            self.record_outcome(&QueryDecision {
+                client_ip,
+                domain,
+                client_name: client_name.as_deref(),
+                client_profile,
+                record_type,
+                record_type_str: record_type_str(record_type),
+                outcome: "FAILED",
+                elapsed_micros: start.elapsed().as_micros() as u64,
+                blocked: false,
+                cached: false,
+                cache_negative_hit: false,
+                cname_chain_via: None,
+                rewrote_from: rewrote_from.as_deref(),
+                block_list_bit: None,
+            });
+        }
 
         match lookup_result {
             Ok(entry) => {
@@ -2270,6 +2240,22 @@ impl ForwardHandler {
                     }
                 }
 
+                self.record_outcome(&QueryDecision {
+                    client_ip,
+                    domain,
+                    client_name: client_name.as_deref(),
+                    client_profile,
+                    record_type,
+                    record_type_str: record_type_str(record_type),
+                    outcome: "ALLOWED",
+                    elapsed_micros: start.elapsed().as_micros() as u64,
+                    blocked: false,
+                    cached: false,
+                    cache_negative_hit: false,
+                    cname_chain_via: None,
+                    rewrote_from: rewrote_from.as_deref(),
+                    block_list_bit: None,
+                });
                 Ok(self
                     .send_cached_validated(
                         request,
@@ -2303,6 +2289,7 @@ impl ForwardHandler {
                     // Clone the typed variant out of the Arc, so we wrap
                     // into UpstreamRequestFailed for downstream
                     // classification.
+                    let capped = matches!(error.as_ref(), DnsError::UpstreamCapped);
                     if let Some(entry) = stale {
                         // Re-run the same CNAME-chain + IP-blocklist
                         // guards the fresh-cache-hit and post-upstream paths
@@ -2311,7 +2298,7 @@ impl ForwardHandler {
                         // for any pre-existing cached entry until this fix.
                         // Cold path (only entered on upstream failure with a
                         // stale entry present); helper handles invalidate +
-                        // audit + record + canned-block dispatch. `entry`
+                        // record + canned-block dispatch. `entry`
                         // stays owned here so `entry.records()` borrow lives
                         // across both guards; no clone.
                         let qname = Name::from(name.clone());
@@ -2385,12 +2372,19 @@ impl ForwardHandler {
                                     .await);
                             }
                         }
-                        tracing::warn!(
-                            domain,
-                            ?record_type,
-                            error = %error,
-                            "upstream failed, serving stale cache"
-                        );
+                        // Counted, not logged: a flood reaches this per query.
+                        if capped {
+                            self.load
+                                .upstream_capped_stale
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            tracing::warn!(
+                                domain,
+                                ?record_type,
+                                error = %error,
+                                "upstream failed, serving stale cache"
+                            );
+                        }
                         self.record_outcome(&QueryDecision {
                             client_ip,
                             domain,
@@ -2415,6 +2409,12 @@ impl ForwardHandler {
                                 response_handle,
                             )
                             .await);
+                    }
+                    if capped {
+                        self.load
+                            .upstream_capped_servfail
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(send_servfail(request, response_handle).await);
                     }
                     Err(DnsError::UpstreamRequestFailed(error.to_string()))
                 }
@@ -2916,7 +2916,7 @@ fn blocked_soa(ttl: u32) -> Record {
 ///   (We treat empty as "no ACL" because the validator already refuses
 ///   the dangerous combination of `0.0.0.0` listen + empty `allow_from`.)
 /// - `Some(non-empty)`   → accept iff at least one CIDR contains the source.
-fn source_allowed(client_ip: IpAddr, allow_from: Option<&[Cidr]>) -> bool {
+pub(crate) fn source_allowed(client_ip: IpAddr, allow_from: Option<&[Cidr]>) -> bool {
     match allow_from {
         None | Some([]) => true,
         Some(acl) => any_contains(acl, client_ip),

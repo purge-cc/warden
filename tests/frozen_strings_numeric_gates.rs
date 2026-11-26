@@ -1,4 +1,4 @@
-//! rev-2606 `validator-numeric-gates` — frozen-strings test.
+//! an internal review `validator-numeric-gates` — frozen-strings test.
 //!
 //! Pins byte-for-byte the operator-facing validator errors coined by the
 //! numeric/scalar range-gate sprint (settings-02/-03/-11/-12/-13,

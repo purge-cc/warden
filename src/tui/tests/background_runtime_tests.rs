@@ -368,6 +368,43 @@ fn failed_write_keeps_primary_error_alongside_each_reload_failure() {
 }
 
 #[test]
+fn a_reload_without_the_api_shows_its_reason_as_an_error() {
+    use crate::cli::commands::ipc_reload::ReloadOutcome;
+    let reason = || "API listener not started: port in use".to_string();
+    let mut app = App::new();
+    actions::report(
+        &mut app,
+        actions::WriteResult {
+            details: Some(()),
+            result: Ok("added old.home".into()),
+            config: None,
+            reload: Some(ReloadOutcome::ReloadedWithoutApi(reason())),
+        },
+        "record",
+    );
+    let status = app.last_status.as_ref().unwrap();
+    assert_eq!(status.severity, app::StatusSeverity::Error);
+    assert!(status.text.contains("added old.home"));
+    assert!(status.text.contains(&reason()), "{}", status.text);
+
+    for refresh_error in [None, Some("TUI refresh failed".to_string())] {
+        let mut app = App::new();
+        report_edit_reload(
+            &mut app,
+            refresh_error.clone(),
+            ReloadOutcome::ReloadedWithoutApi(reason()),
+        );
+        let status = app.last_status.as_ref().unwrap();
+        assert_eq!(status.severity, app::StatusSeverity::Error);
+        assert!(status.text.contains("config reloaded"));
+        assert!(status.text.contains(&reason()), "{}", status.text);
+        if let Some(error) = refresh_error {
+            assert!(status.text.contains(&error), "{}", status.text);
+        }
+    }
+}
+
+#[test]
 fn successful_write_is_still_reported_as_saved_when_reload_fails() {
     use crate::cli::commands::ipc_reload::ReloadOutcome;
     for reload in [

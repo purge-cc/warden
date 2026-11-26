@@ -92,6 +92,12 @@ pub(crate) struct CorpusAuxSource {
     pub fetched_at: i64,
 }
 
+/// True when the auxiliary bodies are exactly the configured IP list URLs, in
+/// order. A secondary refuses a corpus for which this is false.
+pub(crate) fn auxiliary_matches(auxiliary: &[CorpusAuxSource], urls: &[String]) -> bool {
+    auxiliary.iter().map(|source| &source.url).eq(urls.iter())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CorpusManifest {
@@ -199,12 +205,25 @@ impl CorpusManifest {
             .chain(self.auxiliary.iter().map(|s| &s.body))
     }
 
+    /// The same parser inputs. A revalidation that rewrites only `fetched_at`,
+    /// or a policy edit that keeps every source, still matches.
+    pub(crate) fn same_bodies(&self, other: &Self) -> bool {
+        self.source_plan_hash == other.source_plan_hash
+            && self
+                .sources
+                .iter()
+                .map(|item| (&item.source, &item.body))
+                .eq(other.sources.iter().map(|item| (&item.source, &item.body)))
+            && self
+                .auxiliary
+                .iter()
+                .map(|item| (&item.url, &item.body))
+                .eq(other.auxiliary.iter().map(|item| (&item.url, &item.body)))
+    }
+
     pub(crate) fn verify_auxiliary(&self, urls: &[String]) -> anyhow::Result<()> {
         ensure!(
-            self.auxiliary
-                .iter()
-                .map(|source| &source.url)
-                .eq(urls.iter()),
+            auxiliary_matches(&self.auxiliary, urls),
             "CorpusAuxiliaryInventoryMismatch"
         );
         Ok(())
@@ -354,8 +373,15 @@ impl CorpusStore {
         Ok(DirectoryLock(file))
     }
 
+    /// The file naming the selected parser cache.
+    pub(crate) fn primary_cache_record(&self) -> PathBuf {
+        self.root.join("primary-cache.json")
+    }
+
+    /// An error here keeps every parser cache: `collect_retired_caches` must
+    /// not read an unusable record as "none selected".
     pub(crate) fn primary_cache_dir(&self) -> anyhow::Result<Option<PathBuf>> {
-        let path = self.root.join("primary-cache.json");
+        let path = self.primary_cache_record();
         if !path.try_exists()? {
             return Ok(None);
         }
@@ -387,13 +413,20 @@ impl CorpusStore {
     pub(crate) fn set_primary_cache_dir(&self, directory: &Path) -> anyhow::Result<()> {
         let _guard = self.write_lock()?;
         self.record_owned_cache(directory)?;
-        if let Some(previous) = self.primary_cache_dir()? {
-            self.record_owned_cache(&previous)?;
+        match self.primary_cache_dir() {
+            Ok(Some(previous)) => self.record_owned_cache(&previous)?,
+            Ok(None) => {}
+            // This publication is what repairs an unusable record.
+            Err(error) => tracing::warn!(
+                path = %self.primary_cache_record().display(),
+                error = %format_args!("{error:#}"),
+                "replacing an unusable primary parser cache record"
+            ),
         }
         let name = directory
             .file_name()
             .context("CorpusInvalidCacheDirectory")?;
-        self.write_json(&self.root.join("primary-cache.json"), &name.to_str())?;
+        self.write_json(&self.primary_cache_record(), &name.to_str())?;
         if let Err(error) = self.collect_retired_caches() {
             tracing::warn!(%error, "cannot retire unused primary parser caches");
         }
@@ -602,7 +635,18 @@ impl CorpusStore {
     pub(crate) fn manifest_for_artifact(&self, artifact: &str) -> anyhow::Result<CorpusManifest> {
         ensure!(is_hash(artifact), "CorpusInvalidArtifactHash");
         let generation: String = read_json(&self.root.join(format!("policy-{artifact}")))?;
-        let manifest = self.manifest(&generation)?;
+        // Only a missing pointer means "not published": a pointer to a
+        // missing manifest is damage, so it must not read as NotFound.
+        let manifest = self.manifest(&generation).map_err(|error| {
+            if is_not_found(&error) {
+                anyhow::anyhow!(
+                    "CorpusDanglingPolicyPointer: policy-{artifact} names generation \
+                     {generation}, which has no manifest: {error:#}"
+                )
+            } else {
+                error
+            }
+        })?;
         ensure!(
             manifest.artifact.artifact_hash == artifact,
             "CorpusArtifactMismatch"
@@ -763,13 +807,21 @@ impl CorpusStore {
             );
             self.write_json(&path, manifest)?;
         }
-        self.write_json(
-            &self
-                .root
-                .join(format!("policy-{}", manifest.artifact.artifact_hash)),
-            &manifest.generation,
-        )?;
+        let pointer = self
+            .root
+            .join(format!("policy-{}", manifest.artifact.artifact_hash));
         let mut state = self.pair_state()?;
+        // Readers find an artifact's corpus through this pointer, and a
+        // prepared generation has passed no preflight yet, so it leaves a
+        // committed pair in place. Any other pointer names a generation that
+        // never committed or an old visit to this artifact: the apply path
+        // must preflight and install the newest one.
+        let names_committed_pair = state.persisted.as_ref().is_some_and(|committed| {
+            read_json::<String>(&pointer).is_ok_and(|named| named == *committed)
+        });
+        if persisted || !names_committed_pair {
+            self.write_json(&pointer, &manifest.generation)?;
+        }
         state.desired = Some(manifest.generation.clone());
         if persisted {
             state.persisted = Some(manifest.generation.clone());

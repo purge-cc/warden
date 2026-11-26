@@ -358,3 +358,172 @@ lists = {}
     let error: serde_json::Value = serde_json::from_slice(&conflicting_add.stderr).unwrap();
     assert_eq!(error["code"], "idempotency_conflict");
 }
+
+/// A list name or description that a hand edit left with an escape
+/// sequence or a bidi override reaches the terminal as U+FFFD.
+#[test]
+fn list_and_show_print_hand_edited_list_text_terminal_safe() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        r#"schema_version = 5
+[upstream]
+servers = ["192.0.2.1:53"]
+[server]
+default_profile = "household"
+[profiles.household]
+display_name = "Whole household"
+lists = {}
+
+[[custom_lists]]
+id = "local"
+display_name = "name\u001B[2J\u202Eman"
+description = "about\u001B]0;title\u0007\u202Etxt"
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(temp.path().join("packs")).unwrap();
+    std::fs::write(temp.path().join("packs/local.txt"), "||ads.example^\n").unwrap();
+
+    for (args, shown) in [
+        (&["list"][..], &["name\u{FFFD}[2J\u{FFFD}man"][..]),
+        (
+            &["show", "local"],
+            &[
+                "name: name\u{FFFD}[2J\u{FFFD}man",
+                "description: about\u{FFFD}]0;title\u{FFFD}\u{FFFD}txt",
+            ],
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_warden"))
+            .arg("--config")
+            .arg(&config)
+            .args(["custom-list", "--offline"])
+            .args(args)
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!stream.contains(&0x1b), "{args:?}: {stream:?}");
+        }
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            !stdout.contains(['\u{7}', '\u{202E}']),
+            "{args:?}: {stdout:?}"
+        );
+        for text in shown {
+            assert!(stdout.contains(text), "{args:?}: {stdout:?}");
+        }
+    }
+}
+
+/// A rule with no registrable domain gets a warning on stderr that names
+/// its suffix, from an add or a replace, on a dry run and once committed,
+/// and the rule still applies. A rule under a registrable domain, or JSON
+/// mode, prints none.
+#[test]
+fn custom_list_add_warns_on_a_rule_with_no_registrable_domain() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        r#"schema_version = 5
+[upstream]
+servers = ["192.0.2.1:53"]
+[server]
+default_profile = "household"
+[profiles.household]
+display_name = "Whole household"
+lists = {}
+custom_lists = ["local"]
+
+[[custom_lists]]
+id = "local"
+display_name = "Local"
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(temp.path().join("packs")).unwrap();
+    let pack = temp.path().join("packs/local.txt");
+    std::fs::write(&pack, "||ads.example^\n").unwrap();
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_warden"))
+            .arg("--config")
+            .arg(&config)
+            .args(["custom-list", "--offline"])
+            .args(args)
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        (output.status.code(), stderr)
+    };
+    let warning = |rule: &str, suffix: &str| {
+        format!(
+            "warning: custom list local: rule {rule} names {suffix}, which has no registrable \
+             domain under the Public Suffix List, so it matches every site under {suffix}. \
+             The rule still applies.\n"
+        )
+    };
+
+    for (rule, suffix) in [
+        ("||com^", Some("com")),
+        ("||co.uk^", Some("co.uk")),
+        ("*.co.uk", Some("co.uk")),
+        ("||co.za^", Some("co.za")),
+        ("||com.ar^", Some("com.ar")),
+        ("||example.co.uk^", None),
+    ] {
+        let want = suffix.map(|suffix| warning(rule, suffix));
+        let got = run(&["add-rule", "local", "--rule", rule, "--dry-run"]);
+        assert_eq!(got, (Some(0), want.unwrap_or_default()), "{rule}");
+    }
+    for (domain, want) in [
+        ("co.uk", warning("||co.uk^", "co.uk")),
+        ("example.co.uk", String::new()),
+    ] {
+        let got = run(&["add", "local", domain, "--deny", "--dry-run"]);
+        assert_eq!(got, (Some(0), want), "{domain}");
+    }
+    // Committed offline with no daemon, the activation stays pending.
+    for (domain, json) in [("co.uk", false), ("co.za", true)] {
+        let mut args = vec!["add", "local", domain, "--deny"];
+        if json {
+            args.push("--json");
+        }
+        let (code, stderr) = run(&args);
+        assert_eq!(code, Some(5), "{domain}: {stderr}");
+        let shown = stderr.contains(&warning(&format!("||{domain}^"), domain));
+        assert_eq!(shown, !json, "{domain}: {stderr}");
+    }
+    let committed = std::fs::read_to_string(&pack).unwrap();
+    assert_eq!(committed, "||ads.example^\n||co.uk^\n||co.za^\n");
+
+    let rules = std::process::Command::new(env!("CARGO_BIN_EXE_warden"))
+        .arg("--config")
+        .arg(&config)
+        .args(["custom-list", "--offline", "rules", "local"])
+        .output()
+        .unwrap();
+    let rules = String::from_utf8(rules.stdout).unwrap();
+    let row = rules
+        .lines()
+        .find(|row| row.ends_with("\t||ads.example^"))
+        .unwrap_or_else(|| panic!("no ads.example row: {rules}"));
+    let row_ref = row.split('\t').nth(1).unwrap();
+    let (code, stderr) = run(&[
+        "replace-rule",
+        "local",
+        "--row-ref",
+        row_ref,
+        "--rule",
+        "||com.ar^",
+    ]);
+    assert_eq!(code, Some(5), "{stderr}");
+    assert!(stderr.contains(&warning("||com.ar^", "com.ar")), "{stderr}");
+    let committed = std::fs::read_to_string(&pack).unwrap();
+    assert_eq!(committed, "||com.ar^\n||co.uk^\n||co.za^\n");
+}

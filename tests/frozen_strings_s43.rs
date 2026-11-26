@@ -1,7 +1,7 @@
-//! Sprint 43 (Lists Management) — SN3 frozen-strings test (R3).
+//! an earlier release (Lists Management) — SN3 frozen-strings test (R3).
 //!
 //! Pins every operator-facing string declared in
-//! `_docs/features/lists_management.md` §2 SN3 byte-for-byte. The test
+//! the design notes §2 SN3 byte-for-byte. The test
 //! BLOCKS the `v0.4.6-lists-management` tag: if any const drifts from
 //! the table, the tag step refuses to cut.
 //!

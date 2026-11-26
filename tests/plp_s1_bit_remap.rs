@@ -1,4 +1,4 @@
-//! **Adversarial bit remapping** — `_docs/features/profile_list_policy.md`
+//! **Adversarial bit remapping** — the design notes
 //! §2.4, "il modo di fallire da testare per primo", test 1.
 //!
 //! A list's bit is **positional, not identitary**: `source_key.rs` assigns

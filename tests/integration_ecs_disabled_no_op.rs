@@ -1,4 +1,4 @@
-//! §4.8 Sprint 1/2 regression net: with ECS disabled, the daemon emits
+//! §4.8 an earlier release regression net: with ECS disabled, the daemon emits
 //! ZERO ECS-related bytes on every outbound transport.
 //!
 //! This test is the LAN-only deploy guard — it asserts that the entire

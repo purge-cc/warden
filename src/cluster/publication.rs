@@ -131,6 +131,20 @@ pub(crate) fn relocate_settled(guard: &MigrationWriteLock) -> anyhow::Result<()>
     Ok(())
 }
 
+/// The revision of the newest committed publication. Unlike
+/// [`PublicationStore::open`], a node that never published gets no store.
+pub(crate) fn committed_revision(guard: &MigrationWriteLock) -> anyhow::Result<Option<String>> {
+    let Some(files) = PrivateStore::open_existing(guard, STORE_DIR)? else {
+        return Ok(None);
+    };
+    if files.read(STATE, MAX_STATE_BYTES)?.is_none() {
+        return Ok(None);
+    }
+    drop(files); // Each open takes the store's lock.
+    let current = PublicationStore::open(guard)?.current()?;
+    Ok(current.map(|published| published.reservation.config_revision))
+}
+
 pub(crate) struct PublicationStore<'g> {
     files: PrivateStore<'g>,
     state: State,
@@ -1033,6 +1047,29 @@ mod tests {
             "source_config_revision": reservation.config_revision,
             "expected_after_revision": reservation.config_revision,
         })
+    }
+
+    #[test]
+    fn the_committed_revision_needs_a_commit_and_creates_no_store() {
+        let root = tempfile::tempdir().unwrap();
+        let guard = acquire_for_migration(&root.path().join("config.toml")).unwrap();
+        assert_eq!(committed_revision(&guard).unwrap(), None);
+        assert!(PrivateStore::open_existing(&guard, STORE_DIR)
+            .unwrap()
+            .is_none());
+
+        let mut store = PublicationStore::open(&guard).unwrap();
+        reserve(&mut store, b"reserved only");
+        drop(store);
+        assert_eq!(committed_revision(&guard).unwrap(), None);
+        let mut store = PublicationStore::open(&guard).unwrap();
+        let published = publish(&mut store, b"published", 100);
+        reserve(&mut store, b"reserved after");
+        drop(store);
+        assert_eq!(
+            committed_revision(&guard).unwrap(),
+            Some(published.config_revision)
+        );
     }
 
     #[test]

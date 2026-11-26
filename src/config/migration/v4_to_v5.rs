@@ -3160,6 +3160,28 @@ servers = ["192.0.2.1:53"]
         )));
     }
 
+    /// A copy of the migrated tree must not outlive the rollback: a later boot
+    /// that cannot load the restored tree would serve what was rolled back.
+    #[test]
+    fn a_rollback_discards_the_copy_and_a_refused_one_keeps_it() {
+        let (root, master) = fixture(simple());
+        mark_lease_aware(&master);
+        let planned = plan(&master, None).unwrap();
+        let receipt = apply(&master, &planned, &planned.plan_hash).unwrap();
+        let copy = root.path().join("last-good/current");
+        fs::create_dir_all(&copy).unwrap();
+        assert!(rollback(&master, &receipt.receipt_id, "wrong-revision").is_err());
+        assert!(copy.exists());
+        let restored = rollback(
+            &master,
+            &receipt.receipt_id,
+            &receipt.candidate_config_revision,
+        )
+        .unwrap();
+        assert!(matches!(restored, RollbackResultV1::Restored { .. }));
+        assert!(!root.path().join("last-good").exists());
+    }
+
     #[test]
     fn apply_rollback_and_finalize_are_receipt_scoped() {
         let (root, master) = fixture(simple());

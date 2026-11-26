@@ -756,14 +756,44 @@ pub(super) async fn device(app: &mut App, mut form: DeviceFormState, poller: &Ip
         Ok(parsed) => parsed,
         Err(error) => {
             form.error_message = Some(error);
+            form.error_is_local = true;
             app.devices.modal = Some(DeviceModal::Form(form));
             return;
         }
     };
+    let update = if form.mode == DeviceFormMode::Edit {
+        let patch = match edit_patch(&form, &parsed) {
+            Ok(patch) => patch,
+            Err(error) => {
+                form.error_message = Some(error);
+                form.error_is_local = true;
+                app.devices.modal = Some(DeviceModal::Form(form));
+                return;
+            }
+        };
+        // The IPC key for Update is the device's STABLE v1 id
+        // CAPTURED AT MODAL-OPEN (`original_id`), NOT a
+        // re-resolution from the live cursor. A 5s poll can reshuffle
+        // the row set under the open modal, so re-deriving the target
+        // here could patch a different device than the one the form
+        // was opened on. Fall back to slug(parsed.name) only for an
+        // Edit form built without `with_original_id`.
+        let id = form.original_id.clone().unwrap_or_else(|| {
+            crate::cli::commands::target::slug_id(&parsed.name).unwrap_or(parsed.name.clone())
+        });
+        if patch == DevicePatch::default() {
+            app.devices.modal = None;
+            app.status_info(format!("device {id} unchanged"));
+            return;
+        }
+        Some((id, patch))
+    } else {
+        None
+    };
     let mode = form.mode;
-    let original_id = form.original_id.clone();
     form.submitting = true;
     form.error_message = None;
+    form.error_is_local = false;
     app.devices.modal = Some(DeviceModal::Form(form));
     let socket = poller.socket_path().to_owned();
     actions::dispatch(
@@ -772,53 +802,52 @@ pub(super) async fn device(app: &mut App, mut form: DeviceFormState, poller: &Ip
         "Saving device",
         async move {
             let poller = IpcPoller::new(&socket);
+            // `parse_form` gives an address on every Add and Promote form,
+            // and `update` is set on every Edit form; the `None` arms only
+            // keep a missed case from panicking.
             let result = match mode {
-                DeviceFormMode::Add => {
-                    let client = ClientConfig {
-                        name: parsed.name.clone(),
-                        ip: parsed.ip,
-                        mac: parsed.mac.clone(),
-                        mac_aliases: parsed.mac_aliases.clone(),
-                        profile: parsed.profile.clone(),
-                        // Singular by wire shape, not by choice — see the
-                        // len() > 1 refusal in `parse_form`. `first()` is safe
-                        // only because that gate ran.
-                        group: parsed.groups.first().cloned(),
-                        owner: parsed.owner.clone(),
-                        device_type: parsed.device_type.clone(),
-                        department: parsed.department.clone(),
-                        notes: parsed.notes.clone(),
-                    };
-                    poller.send_device_add(client).await
-                }
-                DeviceFormMode::Promote => {
-                    poller
-                        .send_device_promote(crate::tui::ipc_poller::PromoteFields {
-                            ip: parsed.ip,
+                DeviceFormMode::Add => match parsed.ip {
+                    Some(ip) => {
+                        let client = ClientConfig {
                             name: parsed.name.clone(),
+                            ip,
+                            mac: parsed.mac.clone(),
+                            mac_aliases: parsed.mac_aliases.clone(),
                             profile: parsed.profile.clone(),
+                            // Singular by wire shape, not by choice — see the
+                            // len() > 1 refusal in `parse_form`. `first()` is safe
+                            // only because that gate ran.
+                            group: parsed.groups.first().cloned(),
                             owner: parsed.owner.clone(),
                             device_type: parsed.device_type.clone(),
                             department: parsed.department.clone(),
-                        })
-                        .await
-                }
-                DeviceFormMode::Edit => {
-                    let patch = edit_patch_from(&parsed);
-                    // The IPC key for Update is the device's STABLE v1 id
-                    // CAPTURED AT MODAL-OPEN (`original_id`), NOT a
-                    // re-resolution from the live cursor. A 5s poll can reshuffle
-                    // the row set under the open modal, so re-deriving the target
-                    // here could patch a different device than the one the form
-                    // was opened on. Fall back to slug(parsed.name) only for a
-                    // form with no captured id (Add-converted-to-Edit edge; the
-                    // id-less case is already handled at capture time).
-                    let original_id = original_id.clone().unwrap_or_else(|| {
-                        crate::cli::commands::target::slug_id(&parsed.name)
-                            .unwrap_or(parsed.name.clone())
-                    });
-                    poller.send_device_update(original_id, patch).await
-                }
+                            notes: parsed.notes.clone(),
+                        };
+                        poller.send_device_add(client).await
+                    }
+                    None => Err(anyhow::anyhow!("ip is required")),
+                },
+                DeviceFormMode::Promote => match parsed.ip {
+                    Some(ip) => {
+                        poller
+                            .send_device_promote(crate::tui::ipc_poller::PromoteFields {
+                                ip,
+                                name: parsed.name.clone(),
+                                profile: parsed.profile.clone(),
+                                owner: parsed.owner.clone(),
+                                device_type: parsed.device_type.clone(),
+                                department: parsed.department.clone(),
+                            })
+                            .await
+                    }
+                    None => Err(anyhow::anyhow!("ip is required")),
+                },
+                DeviceFormMode::Edit => match update {
+                    Some((id, patch)) => poller.send_device_update(id, patch).await,
+                    None => Err(anyhow::anyhow!(
+                        "internal error: edit form has no patch to send"
+                    )),
+                },
             };
 
             result.map_err(|error| {
@@ -838,6 +867,7 @@ pub(super) async fn device(app: &mut App, mut form: DeviceFormState, poller: &Ip
                     if let Some(DeviceModal::Form(form)) = app.devices.modal.as_mut() {
                         form.submitting = false;
                         form.error_message = Some(error.clone());
+                        form.error_is_local = false;
                     }
                 }
                 app.status_err(error);

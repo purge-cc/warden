@@ -43,6 +43,15 @@ schema_version = 5
 # Clients use TCP for large responses (DNSSEC, DKIM TXT records).
 # tcp_timeout_secs = 10
 
+# Hard bound on UDP queries received whose answer is not queued yet. Over it
+# Warden stops reading: queries wait in the socket buffer and the kernel drops
+# what does not fit. Half of it caps the queries waiting on the upstream, so
+# raising it raises that cap, and blocked and cached names keep answering when
+# the upstream is slow.
+# Each query in flight costs memory: lower it on a small host.
+# Local to this node. Applies at restart. Must be at least 1.
+# max_in_flight_queries = 256
+
 # Verify configured device MAC addresses against the local ARP snapshot.
 # A mismatch falls back to subnet/default policy; this is not user authentication.
 # enforce_device_mac = true

@@ -457,7 +457,8 @@ fn error_response(error: OperatorRulesError) -> Response {
         ErrorCode::AdmissionRejected => StatusCode::TOO_MANY_REQUESTS,
         ErrorCode::StorageUnavailable
         | ErrorCode::RecoveryConflict
-        | ErrorCode::RecoveryRequired => StatusCode::SERVICE_UNAVAILABLE,
+        | ErrorCode::RecoveryRequired
+        | ErrorCode::OutcomeUnknown => StatusCode::SERVICE_UNAVAILABLE,
     };
     bounded_json(
         status,
@@ -723,6 +724,37 @@ lists = {}
         fixture.supervisor.await.unwrap();
     }
 
+    /// A broken config answers 422 with the line number of its syntax error
+    /// but not the config line the error quotes.
+    #[tokio::test]
+    async fn a_config_syntax_error_reaches_a_rest_client_without_the_quoted_line() {
+        let fixture = fixture().await;
+        std::fs::write(
+            fixture._temp.path().join("config.toml"),
+            "schema_version = 5\n\n[server]\nnote = \"marker-7f3a\" oops\n",
+        )
+        .unwrap();
+
+        let response = fixture
+            .router
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/v1/operator-rules/custom-lists",
+                Body::empty(),
+                true,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = json_body(response).await.to_string();
+        assert!(!body.contains("marker-7f3a"), "{body}");
+        assert!(body.contains("line 4"), "{body}");
+        let _ = fixture.shutdown.send(());
+        fixture.supervisor.await.unwrap();
+    }
+
     #[test]
     fn preintent_operator_errors_have_stable_http_statuses() {
         let cases = [
@@ -745,6 +777,7 @@ lists = {}
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
             (ErrorCode::RecoveryRequired, StatusCode::SERVICE_UNAVAILABLE),
+            (ErrorCode::OutcomeUnknown, StatusCode::SERVICE_UNAVAILABLE),
         ];
         for (code, expected) in cases {
             let response = error_response(OperatorRulesError::new(code, "test"));

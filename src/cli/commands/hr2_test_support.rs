@@ -1,4 +1,4 @@
-//! Sprint 36 HR2 — shared test fixtures for hot-reload wiring tests.
+//! an earlier release HR2 — shared test fixtures for hot-reload wiring tests.
 //!
 //! Not used in the production build. Exposed only under `#[cfg(test)]`
 //! so the five per-module HR2 tests (devices, groups, subnets,

@@ -61,7 +61,7 @@ use crate::config::tree_io::{
     for_each_dir_name, inspect_at, plan_external_directory_from, rename_noreplace_at, same_inode,
     unlink_at, CappedRead, ExternalDirectoryPlan, PinnedDirectory, TreeIo,
 };
-use crate::config::write_lock::{self, reserved_component, ConfigReadLock};
+use crate::config::write_lock::{self, reserved_component, ConfigReadLock, MigrationWriteLock};
 
 use super::TIMESTAMP_FORMAT;
 
@@ -489,7 +489,9 @@ fn plan_output_from(
 ) -> anyhow::Result<OutputPlan> {
     let cwd = cwd.to_path_buf();
     let requested = absolute_from_cwd(requested, &cwd);
-    let mut excluded_roots = Vec::new();
+    // A self-contained root is also the state directory, so the config copy
+    // sits beside the master. It is node state, not config.
+    let mut excluded_roots = vec![crate::config::last_good::DIR_NAME.to_owned()];
     let source_root = tree.backup_root_fd()?;
     let external = plan_external_directory_from(&requested, &cwd)?;
     push_unique(
@@ -544,10 +546,27 @@ fn prepare_output(
 }
 
 fn archive_name() -> anyhow::Result<String> {
-    let ts = time::OffsetDateTime::now_utc()
+    archive_name_at(time::OffsetDateTime::now_utc())
+}
+
+fn archive_name_at(at: time::OffsetDateTime) -> anyhow::Result<String> {
+    let ts = at
         .format(&TIMESTAMP_FORMAT)
         .map_err(|e| anyhow::anyhow!("failed to format timestamp: {e}"))?;
     Ok(format!("config-{ts}.tar.gz"))
+}
+
+/// The first free name from `now`. Names have one-second resolution, and a
+/// backup taken just before a restore must not refuse that restore. A later
+/// second keeps the copy sorted as the newest archive.
+fn free_archive_name(dir: &std::fs::File, now: time::OffsetDateTime) -> anyhow::Result<String> {
+    for ahead in 0..16 {
+        let name = archive_name_at(now + time::Duration::seconds(ahead))?;
+        if inspect_at(dir, OsStr::new(&name))?.is_none() {
+            return Ok(name);
+        }
+    }
+    anyhow::bail!("no free backup archive name near {now}");
 }
 
 static PRIVATE_ARCHIVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -646,7 +665,7 @@ fn inventory_directory(
                 name
             )
         })?;
-        if !reserved_component(name) && !is_restore_residue(name) {
+        if !reserved_component(name) {
             names.push(utf8.to_owned());
         }
         Ok(())
@@ -681,30 +700,6 @@ fn inventory_directory(
     Ok(())
 }
 
-fn is_restore_residue(name: &OsStr) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    let Some(name) = name.strip_prefix('.') else {
-        return false;
-    };
-    [".incoming-", ".pre-restore-"].iter().any(|marker| {
-        name.rfind(marker).is_some_and(|index| {
-            let (base, suffix) = name.split_at(index);
-            let suffix = &suffix[marker.len()..];
-            let mut parts = suffix.split('-');
-            !base.is_empty()
-                && parts
-                    .next()
-                    .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
-                && parts
-                    .next()
-                    .is_some_and(|seq| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
-                && parts.next().is_none()
-        })
-    })
-}
-
 fn inventory_members(
     tree: TreeIo<'_>,
     master_name: &str,
@@ -727,7 +722,6 @@ fn inventory_members(
         })?;
         if name != master_name
             && !reserved_component(OsStr::new(name))
-            && !is_restore_residue(OsStr::new(name))
             && !output_roots.iter().any(|output| output == name)
         {
             roots.push(name.to_owned());
@@ -738,10 +732,7 @@ fn inventory_members(
         if output_roots.iter().any(|output| output == name) {
             anyhow::bail!("backup output is re-added by the declared include graph: {name}");
         }
-        if !reserved_component(OsStr::new(name))
-            && !is_restore_residue(OsStr::new(name))
-            && !roots.contains(name)
-        {
+        if !reserved_component(OsStr::new(name)) && !roots.contains(name) {
             roots.push(name.clone());
         }
     }
@@ -1013,24 +1004,24 @@ struct PendingArchive<'o> {
 
 impl<'o> PendingArchive<'o> {
     fn prepare(
-        guard: &ConfigReadLock,
+        tree: TreeIo<'_>,
+        master: &Path,
         output: &'o OwnedOutput,
         admission: &BackupAdmission,
+        final_name: String,
     ) -> anyhow::Result<Self> {
-        let master = guard.canonical_master();
         let master_name = master
             .file_name()
             .and_then(OsStr::to_str)
             .context("canonical master filename is not valid UTF-8")?;
         let (entries, members) = inventory_members(
-            guard.tree_io(),
+            tree,
             master_name,
-            guard.tree_io().backup_master_alias(),
+            tree.backup_master_alias(),
             output.excluded_roots(),
             &admission.include_roots,
             &admission.required_members,
         )?;
-        let final_name = archive_name()?;
         require_final_absent(output.dir(), &final_name)?;
         let (private_name, private_file) = create_private_archive(output.dir())?;
         Ok(Self {
@@ -1044,9 +1035,9 @@ impl<'o> PendingArchive<'o> {
         })
     }
 
-    fn run_tar(&self, guard: &ConfigReadLock, tar_program: &OsStr) -> anyhow::Result<()> {
-        migration_journal::refuse_normal_access(guard.tree_io())?;
-        let root_fd = guard.tree_io().backup_root_fd()?;
+    fn run_tar(&self, tree: TreeIo<'_>, tar_program: &OsStr) -> anyhow::Result<()> {
+        migration_journal::refuse_normal_access(tree)?;
+        let root_fd = tree.backup_root_fd()?;
         let mut command = Command::new(tar_program);
         command
             .arg("--create")
@@ -1147,14 +1138,103 @@ fn create_backup_in_owned_output_with_tar(
     admission: &BackupAdmission,
     tar_program: &OsStr,
 ) -> anyhow::Result<BackupReport> {
-    let pending = PendingArchive::prepare(&guard, output, admission)?;
-    let tar_result = pending.run_tar(&guard, tar_program);
+    let pending = PendingArchive::prepare(
+        guard.tree_io(),
+        guard.canonical_master(),
+        output,
+        admission,
+        archive_name()?,
+    )?;
+    let tar_result = pending.run_tar(guard.tree_io(), tar_program);
     drop(guard);
     #[cfg(test)]
     backup_test_event(BackupTestEvent::SourceGuardDropped);
     match tar_result {
         Ok(()) => pending.publish(),
         Err(error) => pending.abort(error),
+    }
+}
+
+/// The archive a restore leaves of the tree it replaces. It keeps the output
+/// lock until retention has run, after the restore.
+pub(super) struct PreRestoreCopy {
+    output: OwnedOutput,
+    archive: PathBuf,
+    retention_count: Option<u32>,
+    retention_days: Option<u32>,
+}
+
+impl PreRestoreCopy {
+    /// Archive the tree held by `guard`. `live` is that tree, already loaded,
+    /// so the read-guard admission of a normal backup has nothing to add.
+    pub(super) fn take(
+        guard: &MigrationWriteLock,
+        live: &loader::LoadedConfigV5,
+        now: time::OffsetDateTime,
+    ) -> anyhow::Result<Self> {
+        let master = guard.canonical_master();
+        let root = master.parent().context("canonical master has no parent")?;
+        let admission = BackupAdmission {
+            config: live.config.backup.clone(),
+            include_roots: include_roots_from_canonical(root, &live.files_loaded)?,
+            required_members: required_members_from_canonical(root, &live.files_loaded)?,
+            config_verified: true,
+            auto_interval_error: None,
+        };
+        let prepared = prepare_output(
+            plan_output(
+                guard.tree_io(),
+                &admission.config.resolve_dir(master),
+                &admission.include_roots,
+            )?,
+            &admission.include_roots,
+        )?;
+        let output = acquire_output(prepared, now)?;
+        let name = free_archive_name(output.dir(), now)?;
+        let pending = PendingArchive::prepare(guard.tree_io(), master, &output, &admission, name)?;
+        let report = match pending.run_tar(guard.tree_io(), OsStr::new("tar")) {
+            Ok(()) => pending.publish(),
+            Err(error) => pending.abort(error),
+        }?;
+        Ok(Self {
+            output,
+            archive: report.archive,
+            retention_count: admission.config.retention_count,
+            retention_days: admission.config.retention_days,
+        })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.archive
+    }
+
+    /// Drop a copy that adds nothing: the refused restore left the live tree
+    /// as archived, and a kept copy would push a real archive out of retention.
+    pub(super) fn discard(self) {
+        if let Some(name) = self.archive.file_name() {
+            let _ = unlink_at(self.output.dir(), name);
+        }
+    }
+
+    /// Apply retention, sparing `restored` and this copy: at the limit the
+    /// first may be the oldest archive, and with the clock moved back the
+    /// second may be. Each stays until a later backup prunes it.
+    pub(super) fn prune(
+        self,
+        restored: &Path,
+        now: time::OffsetDateTime,
+    ) -> anyhow::Result<PruneReport> {
+        let keep = [
+            std::fs::metadata(restored)?,
+            std::fs::metadata(&self.archive)?,
+        ];
+        prune_archives_owned(
+            &self.output,
+            self.retention_count,
+            self.retention_days,
+            now,
+            &keep,
+        )
     }
 }
 
@@ -1849,6 +1929,17 @@ pub fn prune_archives(
     retention_days: Option<u32>,
     now: time::OffsetDateTime,
 ) -> anyhow::Result<PruneReport> {
+    prune_archives_keeping(backup_dir, retention_count, retention_days, now, &[])
+}
+
+/// [`prune_archives`], never removing a file `keep` describes.
+fn prune_archives_keeping(
+    backup_dir: &Path,
+    retention_count: Option<u32>,
+    retention_days: Option<u32>,
+    now: time::OffsetDateTime,
+    keep: &[std::fs::Metadata],
+) -> anyhow::Result<PruneReport> {
     let count_unbounded = matches!(retention_count, None | Some(0));
     let days_unbounded = matches!(retention_days, None | Some(0));
     let entries = list_backups(backup_dir);
@@ -1870,7 +1961,10 @@ pub fn prune_archives(
         let too_old = age_limit
             .map(|limit| (now - entry.timestamp) > limit)
             .unwrap_or(false);
-        if too_many || too_old {
+        let kept = keep
+            .iter()
+            .any(|keep| std::fs::metadata(&entry.path).is_ok_and(|entry| same_inode(&entry, keep)));
+        if (too_many || too_old) && !kept {
             match std::fs::remove_file(&entry.path) {
                 Ok(_) => removed.push(entry.path.clone()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1893,11 +1987,12 @@ fn prune_archives_owned(
     retention_count: Option<u32>,
     retention_days: Option<u32>,
     now: time::OffsetDateTime,
+    keep: &[std::fs::Metadata],
 ) -> anyhow::Result<PruneReport> {
     #[cfg(test)]
     backup_test_event(BackupTestEvent::BeforePrune);
     let proc_dir = output.proc_dir();
-    let mut report = prune_archives(&proc_dir, retention_count, retention_days, now)
+    let mut report = prune_archives_keeping(&proc_dir, retention_count, retention_days, now, keep)
         .map_err(|error| stable_owned_error(error, &proc_dir, output))?;
     for removed in &mut report.removed {
         let relative = removed.strip_prefix(&proc_dir).map_err(|_| {
@@ -2063,7 +2158,12 @@ pub(crate) fn run_backup_managed_to(
             if let Err(e) = save_auto_state_owned(&output, &state) {
                 let _ = writeln!(notices, "warning: {e}");
             }
-            if let Err(e) = prune_archives_owned(&output, retention_count, retention_days, now) {
+            let pruned = std::fs::metadata(&report.archive)
+                .map_err(anyhow::Error::from)
+                .and_then(|keep| {
+                    prune_archives_owned(&output, retention_count, retention_days, now, &[keep])
+                });
+            if let Err(e) = pruned {
                 let _ = writeln!(notices, "warning: retention prune: {e}");
             }
             Ok(0)
@@ -2343,7 +2443,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            crate::cli::commands::config::restore_archive(&config, &archive).unwrap(),
+            crate::cli::commands::config::restore_archive(&alias, &archive).unwrap(),
             crate::cli::commands::config::RestoreOutcome::Restored { .. }
         ));
         assert_eq!(std::fs::read_to_string(config).unwrap(), original);
@@ -3094,6 +3194,51 @@ mod tests {
     }
 
     #[test]
+    fn the_config_copy_beside_a_self_contained_master_stays_out_of_the_archive() {
+        let (dir, config) = make_single_file_config();
+        let copy = dir.path().join(crate::config::last_good::DIR_NAME);
+        std::fs::create_dir_all(copy.join("current/members")).unwrap();
+        std::fs::write(copy.join("current/manifest.json"), "{}").unwrap();
+
+        let backups = dir.path().join("backups");
+        let archive = create_backup(&config, Some(&backups)).unwrap().archive;
+        let listing = archive_listing(&archive);
+        assert!(!listing.contains("last-good"), "{listing}");
+    }
+
+    #[test]
+    fn agent_state_and_the_tui_store_stay_out_of_a_self_contained_archive() {
+        let (dir, config) = make_single_file_config();
+        let usage = dir.path().join(crate::mcp::usage::STATE_FILE);
+        std::fs::create_dir_all(usage.parent().unwrap()).unwrap();
+        std::fs::write(&usage, "usage-marker").unwrap();
+        let marker = crate::mcp::status::RESTORE_MARKER;
+        std::fs::write(dir.path().join(marker), "restore-marker").unwrap();
+        // How `hardened_atomic_write` stages the marker: a crash in the window
+        // after the tree lock drops leaves it in the root.
+        let staged = format!(".{marker}.tmp-1-2");
+        std::fs::write(dir.path().join(&staged), "restore-marker").unwrap();
+        let tui = dir.path().join(".warden-tui-uor/ns");
+        std::fs::create_dir_all(&tui).unwrap();
+        std::fs::write(tui.join("recovery.json"), "tui-marker").unwrap();
+
+        let backups = dir.path().join("backups");
+        let archive = create_backup(&config, Some(&backups)).unwrap().archive;
+        let listing = archive_listing(&archive);
+        assert!(listing.contains("config.toml"), "{listing}");
+        let usage_dir = crate::mcp::usage::STATE_FILE.split('/').next().unwrap();
+        for name in [
+            usage_dir,
+            marker,
+            staged.as_str(),
+            "credentials_state.json",
+            ".warden-tui-uor",
+        ] {
+            assert!(!listing.contains(name), "{name} archived: {listing}");
+        }
+    }
+
+    #[test]
     fn output_under_source_must_be_a_disjoint_direct_child() {
         let (dir, config) = make_single_file_config();
         let direct = dir.path().join("backups");
@@ -3214,7 +3359,7 @@ mod tests {
     }
 
     #[test]
-    fn declared_hidden_root_is_archived_but_restore_residue_is_not() {
+    fn declared_hidden_root_is_archived_whole() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         std::fs::write(
@@ -3232,7 +3377,7 @@ mod tests {
             dir.path()
                 .join(".private")
                 .join(".include.toml.incoming-123-1"),
-            "residue",
+            "# no name in a member is special\n",
         )
         .unwrap();
         std::fs::write(
@@ -3244,7 +3389,7 @@ mod tests {
         let listing = archive_listing(&archive);
         assert!(listing.contains(".private/include.toml"));
         assert!(listing.contains(".private/.policy.incoming-1.toml"));
-        assert!(!listing.contains(".include.toml.incoming-123-1"));
+        assert!(listing.contains(".include.toml.incoming-123-1"));
     }
 
     #[test]
@@ -3259,14 +3404,14 @@ mod tests {
         let archive = run_backup(&config, None).unwrap();
         assert!(!archive_listing(&archive).contains(".warden-relocate"));
         assert_eq!(
-            super::super::run_restore(&config, &archive, None).unwrap(),
+            super::super::run_restore(&config, &archive, None, true, false).unwrap(),
             0
         );
         assert!(dir.path().join(DONE).exists());
     }
 
     #[test]
-    fn a_declared_member_with_an_exact_residue_name_is_refused_not_omitted() {
+    fn a_declared_member_is_archived_whatever_its_name() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         std::fs::write(
@@ -3282,27 +3427,12 @@ mod tests {
         .unwrap();
         let output = tempfile::tempdir().unwrap();
 
-        let error = create_backup(&config, Some(output.path())).err().unwrap();
-        assert!(format!("{error:#}").contains("excludes required config member"));
-        assert_no_archive_or_private(output.path());
+        let archive = create_backup(&config, Some(output.path())).unwrap().archive;
+        assert!(archive_listing(&archive).contains("custom/.policy.incoming-123-1"));
     }
 
     #[test]
-    fn restore_residue_uses_the_final_marker_at_every_depth() {
-        for name in [
-            ".rules.incoming-old.incoming-123-1",
-            ".rules.pre-restore-old.pre-restore-123-1",
-        ] {
-            assert!(is_restore_residue(OsStr::new(name)), "{name}");
-        }
-        for name in [
-            ".rules.incoming-123-one",
-            ".rules.incoming-123-1-extra",
-            ".rules.incoming-old.incoming-123-one",
-        ] {
-            assert!(!is_restore_residue(OsStr::new(name)), "{name}");
-        }
-
+    fn reserved_names_stay_out_at_every_depth() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         std::fs::write(
@@ -3312,18 +3442,6 @@ mod tests {
         .unwrap();
         let nested = dir.path().join("nested");
         std::fs::create_dir(&nested).unwrap();
-        std::fs::write(
-            dir.path().join(".rules.incoming-old.incoming-123-1"),
-            "root",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path()
-                .join("nested/.rules.pre-restore-old.pre-restore-123-1"),
-            "nested",
-        )
-        .unwrap();
-        std::fs::write(nested.join(".rules.incoming-123-one"), "keep").unwrap();
         std::fs::create_dir(nested.join("legitimate")).unwrap();
         std::fs::write(nested.join("legitimate/keep.toml"), "keep").unwrap();
         std::fs::write(nested.join(".warden-config.lock"), "reserved").unwrap();
@@ -3338,9 +3456,6 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let listing =
             archive_listing(&create_backup(&config, Some(output.path())).unwrap().archive);
-        assert!(!listing.contains(".rules.incoming-old.incoming-123-1"));
-        assert!(!listing.contains(".rules.pre-restore-old.pre-restore-123-1"));
-        assert!(listing.contains("nested/.rules.incoming-123-one"));
         assert!(listing.contains("nested/legitimate/keep.toml"));
         for reserved in [
             "nested/.warden-config.lock",
@@ -3783,9 +3898,14 @@ mod tests {
         let newest = output.join("config-20260102T000000Z.tar.gz");
         std::fs::create_dir(&old).unwrap();
         std::fs::write(&newest, b"newest").unwrap();
-        let prune_error =
-            prune_archives_owned(&owner, Some(1), None, datetime!(2026-05-28 12:00:00 UTC))
-                .unwrap_err();
+        let prune_error = prune_archives_owned(
+            &owner,
+            Some(1),
+            None,
+            datetime!(2026-05-28 12:00:00 UTC),
+            &[],
+        )
+        .unwrap_err();
         let prune_text = format!("{prune_error:#}");
         assert!(prune_text.contains(&old.display().to_string()));
         assert!(prune_text.contains("failed to remove"));
@@ -3796,9 +3916,14 @@ mod tests {
         let owner = acquire_output_for_test(&stable, datetime!(2026-05-28 12:00:00 UTC)).unwrap();
         let removed = make_archive(&stable, "20260101T000000Z", b"old");
         make_archive(&stable, "20260102T000000Z", b"new");
-        let report =
-            prune_archives_owned(&owner, Some(1), None, datetime!(2026-05-28 12:00:00 UTC))
-                .unwrap();
+        let report = prune_archives_owned(
+            &owner,
+            Some(1),
+            None,
+            datetime!(2026-05-28 12:00:00 UTC),
+            &[],
+        )
+        .unwrap();
         assert_eq!(report.removed, vec![removed]);
         assert!(report.removed.iter().all(|path| path.starts_with(&stable)));
     }
@@ -3809,6 +3934,38 @@ mod tests {
         let p = dir.join(format!("config-{ts}.tar.gz"));
         std::fs::write(&p, contents).unwrap();
         p
+    }
+
+    /// With the clock moved back, a new archive sorts below archives dated
+    /// later, so the count limit reaches it first. The run that wrote it spares
+    /// it, and the next run removes it, so the count stays bounded.
+    #[test]
+    fn retention_spares_the_archive_a_backup_just_wrote() {
+        let (dir, config) = make_single_file_config();
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{text}\n[backup]\nretention_count = 3\n")).unwrap();
+        let backups = dir.path().join("backups");
+        std::fs::create_dir(&backups).unwrap();
+        for stamp in ["20990101T000000Z", "20990102T000000Z", "20990103T000000Z"] {
+            make_archive(&backups, stamp, b"later");
+        }
+        let now = t("2026-02-01T00:00:00Z");
+        let mut notices = Vec::new();
+
+        let code = run_backup_managed_to(&mut notices, &config, None, false, now).unwrap();
+
+        assert_eq!(code, 0);
+        let archives = list_backups(&backups);
+        assert_eq!(archives.len(), 4, "the new archive was pruned");
+
+        // Names have one-second resolution: the next archive needs a free one.
+        let spared = backups.join("config-20000101T000000Z.tar.gz");
+        std::fs::rename(&archives[3].path, &spared).unwrap();
+        let code = run_backup_managed_to(&mut notices, &config, None, false, now).unwrap();
+
+        assert_eq!(code, 0);
+        assert_eq!(list_backups(&backups).len(), 4);
+        assert!(!spared.exists(), "the next backup kept the spared archive");
     }
 
     #[test]
@@ -3909,15 +4066,12 @@ mod tests {
         make_archive(dir.path(), "20260130T000000Z", b"dropper");
         let sibling_state = dir.path().join(STATE_FILE);
         let sibling_lock = dir.path().join(LOCK_FILE);
-        let sibling_pre = dir.path().join("config.toml.pre-restore-20260101T000000Z");
         std::fs::write(&sibling_state, b"{}").unwrap();
         std::fs::write(&sibling_lock, b"123:2026-01-01T00:00:00Z").unwrap();
-        std::fs::write(&sibling_pre, b"# old master").unwrap();
         let now = t("2026-02-01T00:00:00Z");
         let _ = prune_archives(dir.path(), Some(1), None, now).unwrap();
         assert!(sibling_state.exists(), ".auto_state must survive");
         assert!(sibling_lock.exists(), ".lock must survive");
-        assert!(sibling_pre.exists(), "pre-restore-* must survive");
         // And exactly one archive remains.
         assert_eq!(list_backups(dir.path()).len(), 1);
     }

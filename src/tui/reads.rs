@@ -1,4 +1,6 @@
 //! Event-loop side of background IPC reads. Only this side edits live UI data.
+use crate::config::journal::JournalCursor;
+
 use super::jobs::{ReadCompletion, ReadReason, ReadRequest, ReadResource, ReadValue};
 use super::{app, App, Leaf};
 
@@ -26,6 +28,9 @@ pub(super) fn active_requests(app: &App) -> Vec<ReadRequest> {
             requests
         }
         Leaf::Logs => vec![logs_request(app)],
+        Leaf::Agents if super::agent_activity::journal_missing(app) => {
+            vec![ReadRequest::AgentJournal { before: None }]
+        }
         #[cfg(feature = "cluster")]
         Leaf::Nodes => vec![
             ReadRequest::NodesStatus,
@@ -61,11 +66,44 @@ pub(super) fn request_query_log_picker_metadata(app: &mut App) {
     }
 }
 
+/// Read the journal page older than `before` (the newest when `None`) for
+/// the approvals section of Configuration › Agents. Never used for a mutation.
+pub(super) fn request_agent_journal(app: &mut App, before: Option<JournalCursor>) {
+    if let Some(jobs) = app.read_jobs.as_mut() {
+        jobs.request(ReadRequest::AgentJournal { before }, ReadReason::Explicit);
+    }
+}
+
 pub(super) fn request_heartbeat(app: &mut App, reason: ReadReason) {
     #[cfg(feature = "cluster")]
     let cluster = app.cluster_visible();
+    // A mutation drops a journal read that was running; the journal on
+    // screen asks again until it has a page.
+    let journal = super::agent_activity::wants_journal(app);
+    // Each read loads the config under the read lock while a plan waits, so it
+    // runs on the heartbeat, not on the faster Dashboard poll.
+    let agent = app
+        .daemon_status
+        .as_ref()
+        .is_some_and(|status| status.agent_access.is_some());
+    let reported = reported_resources(app);
     if let Some(jobs) = app.read_jobs.as_mut() {
+        // A poll error lives as long as the failure: retest every one the
+        // toast shows, also on a leaf that has no cadence of its own.
+        for resource in reported {
+            // A failed rules page stays failed until a list, a revision or the operator asks again.
+            if resource == ReadResource::OperatorRules {
+                continue;
+            }
+            jobs.retry_failed(resource);
+        }
         jobs.request(ReadRequest::Status, reason);
+        if agent {
+            jobs.request(ReadRequest::AgentPending, reason);
+        }
+        if journal {
+            jobs.request(ReadRequest::AgentJournal { before: None }, reason);
+        }
         #[cfg(feature = "cluster")]
         jobs.request(ReadRequest::NodesStatus, reason);
         #[cfg(feature = "cluster")]
@@ -119,9 +157,25 @@ pub(super) fn apply(app: &mut App, completion: ReadCompletion) {
     };
     match reply.result {
         Ok(ReadValue::Status(status)) => {
+            let had_agent = app
+                .daemon_status
+                .as_ref()
+                .is_some_and(|status| status.agent_access.is_some());
+            let has_agent = status.agent_access.is_some();
             app.daemon_status = Some(*status);
             app.connected = true;
             app.last_status_read = Some(std::time::Instant::now());
+            if let Some(jobs) = app.read_jobs.as_mut() {
+                if !has_agent {
+                    jobs.invalidate(ReadResource::AgentPending);
+                } else if !had_agent {
+                    // Do not wait for the next heartbeat for the first read.
+                    jobs.request(ReadRequest::AgentPending, ReadReason::Dependent);
+                }
+            }
+            if !has_agent {
+                app.agent = Default::default();
+            }
         }
         Ok(ReadValue::Tracking(data)) => {
             app.tracking = *data;
@@ -182,10 +236,14 @@ pub(super) fn apply(app: &mut App, completion: ReadCompletion) {
             app.operator_catalog = Some(catalog);
             app.operator_catalog_error = None;
             app.operator_rules_error = None;
+            app.operator_rules_failed = None;
             if app.active_leaf == Leaf::CustomLists {
+                // Dependent, not Explicit: an explicit request bumps the slot
+                // generation and drops the running read for the same list,
+                // which is the read this reply is about to be followed by.
                 if let Some(request) = operator_rules_request(app) {
                     if let Some(jobs) = app.read_jobs.as_mut() {
-                        jobs.request(request, ReadReason::Explicit);
+                        jobs.request(request, ReadReason::Dependent);
                     }
                 }
                 if let Some(request) = operator_rule_counts_request(app) {
@@ -213,9 +271,16 @@ pub(super) fn apply(app: &mut App, completion: ReadCompletion) {
             app.custom_lists.selected_row_ref = selected;
             app.operator_rules = Some(rules);
             app.operator_rules_error = None;
+            app.operator_rules_failed = None;
         }
         Ok(ReadValue::OperatorRuleCounts(counts)) => {
             merge_rule_counts(app, counts);
+        }
+        Ok(ReadValue::AgentPending(page)) => app.agent.page = Some(*page),
+        Ok(ReadValue::AgentJournal(page)) => {
+            if let ReadRequest::AgentJournal { before } = &reply.request {
+                super::agent_activity::journal_read(app, before.as_ref(), *page);
+            }
         }
         #[cfg(feature = "cluster")]
         Ok(ReadValue::ClusterStatus(status)) => app.apply_cluster_poll_result(Ok(*status)),
@@ -247,12 +312,19 @@ pub(super) fn apply(app: &mut App, completion: ReadCompletion) {
                 app.operator_rules = None;
                 app.custom_lists.selected_row_ref = None;
                 app.operator_rules_error = Some(_error);
+                app.operator_rules_failed = Some(reply.request);
             }
             ReadResource::OperatorRuleCounts => {
                 if let ReadRequest::OperatorRuleCounts { lists } = &reply.request {
                     cache_count_failures(app, lists, &_error);
                 }
             }
+            // The text stays in the scheduler slot; no poll toast, because a
+            // secondary refuses this read by design.
+            ReadResource::AgentPending => app.agent.page = None,
+            // The text stays in the scheduler slot, and the approvals section
+            // shows it.
+            ReadResource::AgentJournal => {}
             #[cfg(feature = "cluster")]
             ReadResource::ClusterStatus => app.apply_cluster_poll_result(Err(_error)),
             #[cfg(feature = "cluster")]
@@ -291,7 +363,7 @@ fn logs_request(app: &App) -> ReadRequest {
     }
 }
 
-fn operator_rules_request(app: &App) -> Option<ReadRequest> {
+pub(super) fn operator_rules_request(app: &App) -> Option<ReadRequest> {
     let catalog = app.operator_catalog.as_ref()?;
     let id = app
         .custom_lists
@@ -402,7 +474,8 @@ fn merge_rule_counts(app: &mut App, counts: Vec<super::operator_policy::PolicyRu
     }
 }
 
-pub(super) fn refresh_status(app: &mut App) {
+/// The reads whose error [`refresh_status`] raises as the poll toast.
+fn reported_resources(app: &App) -> Vec<ReadResource> {
     let mut resources: Vec<_> = active_requests(app)
         .iter()
         .map(ReadRequest::resource)
@@ -422,6 +495,11 @@ pub(super) fn refresh_status(app: &mut App) {
     if !resources.contains(&ReadResource::NodeControlStatus) {
         resources.push(ReadResource::NodeControlStatus);
     }
+    resources
+}
+
+pub(super) fn refresh_status(app: &mut App) {
+    let resources = reported_resources(app);
     let error = app.read_jobs.as_ref().and_then(|jobs| {
         resources
             .into_iter()
@@ -482,7 +560,7 @@ mod rule_count_cache_tests {
     use crate::operator_rules::{Capabilities, ListDetail, Metadata, TransportLimits};
     use crate::tui::operator_policy::{PolicyCatalog, PolicyRuleCounts};
 
-    fn list(id: &str, pack_revision: &str) -> ListDetail {
+    pub(super) fn list(id: &str, pack_revision: &str) -> ListDetail {
         ListDetail {
             id: id.to_string(),
             display_name: id.to_string(),
@@ -496,7 +574,7 @@ mod rule_count_cache_tests {
         }
     }
 
-    fn catalog(lists: Vec<ListDetail>) -> PolicyCatalog {
+    pub(super) fn catalog(lists: Vec<ListDetail>) -> PolicyCatalog {
         PolicyCatalog {
             capabilities: Capabilities {
                 contract_version: crate::operator_rules::CONTRACT_VERSION,
@@ -715,6 +793,270 @@ mod rule_count_cache_tests {
     }
 }
 
+#[cfg(test)]
+mod custom_list_rules_tests {
+    use super::rule_count_cache_tests::{catalog, list};
+    use super::*;
+    use crate::operator_rules::{RuleAction, RuleRow};
+    use crate::tui::ipc_poller::IpcPoller;
+    use crate::tui::jobs::ReadScheduler;
+    use crate::tui::operator_policy::PolicyRules;
+    use crate::tui::tabs::custom_lists::{build_display_rows, display_rule_rows, CustomListRules};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn rules(id: &str) -> PolicyRules {
+        rules_at(id, &format!("{id}-r1"))
+    }
+
+    fn rules_at(id: &str, pack_revision: &str) -> PolicyRules {
+        PolicyRules {
+            id: id.to_string(),
+            config_revision: "config-r1".into(),
+            pack_revision: pack_revision.to_string(),
+            rows: vec![RuleRow {
+                line: 1,
+                raw: "||a.example^".into(),
+                row_ref: format!("{id}:r1:1"),
+                rule_key: Some("key-1".into()),
+                action: Some(RuleAction::Deny),
+                valid: true,
+                duplicate: false,
+            }],
+        }
+    }
+
+    /// Custom Lists with google and videogames in the catalog, the daemon
+    /// snapshot still on google, and the cursor on videogames.
+    fn app_on_google_snapshot() -> App {
+        let mut app = App::new();
+        app.read_jobs = Some(ReadScheduler::new(Arc::new(IpcPoller::new(Path::new(
+            "unused.sock",
+        )))));
+        app.active_leaf = Leaf::CustomLists;
+        app.operator_catalog = Some(catalog(vec![
+            list("google", "google-r1"),
+            list("videogames", "videogames-r1"),
+        ]));
+        app.operator_rules = Some(rules("google"));
+        app.custom_lists.selected_id = Some("videogames".into());
+        app
+    }
+
+    fn take_ready(app: &mut App) -> Vec<crate::tui::jobs::ReadTask> {
+        app.read_jobs.as_mut().unwrap().take_ready()
+    }
+
+    fn videogames_rules_are_ready(app: &App) -> bool {
+        let rows = build_display_rows(app);
+        let selected = rows.iter().find(|row| row.id == "videogames").unwrap();
+        matches!(display_rule_rows(app, selected), CustomListRules::Ready(_))
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        crate::tui::handle_custom_lists_key(app, KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn queued(app: &mut App) -> Vec<ReadResource> {
+        take_ready(app).iter().map(|task| task.resource()).collect()
+    }
+
+    /// Start the rules read of the selected list and fail it.
+    fn fail_rules_read(app: &mut App) {
+        crate::tui::reconcile_active_leaf_selection(app);
+        let task = take_ready(app)
+            .into_iter()
+            .find(|task| task.resource() == ReadResource::OperatorRules)
+            .expect("the rules read must start");
+        apply(app, task.complete_for_test(Err("daemon refused".into())));
+        assert!(app.operator_rules_error.is_some());
+    }
+
+    /// The catalog reply used to ask for the rules again as an explicit
+    /// read, which threw away the rules read already running for the same
+    /// list. The snapshot then stayed on the other list.
+    #[test]
+    fn the_catalog_reply_keeps_the_running_rules_read() {
+        let mut app = app_on_google_snapshot();
+        request_active(&mut app, ReadReason::Automatic);
+        let mut catalog_task = None;
+        let mut rules_task = None;
+        for task in take_ready(&mut app) {
+            match task.resource() {
+                ReadResource::OperatorCatalog => catalog_task = Some(task),
+                ReadResource::OperatorRules => rules_task = Some(task),
+                _ => {}
+            }
+        }
+        let reply = Box::new(app.operator_catalog.clone().unwrap());
+        apply(
+            &mut app,
+            catalog_task
+                .unwrap()
+                .complete_for_test(Ok(ReadValue::OperatorCatalog(reply))),
+        );
+        apply(
+            &mut app,
+            rules_task
+                .unwrap()
+                .complete_for_test(Ok(ReadValue::OperatorRules(rules("videogames")))),
+        );
+        assert_eq!(
+            app.operator_rules.as_ref().map(|rules| rules.id.as_str()),
+            Some("videogames")
+        );
+        assert!(videogames_rules_are_ready(&app));
+    }
+
+    /// Pause drops only automatic reads. A cursor move is the operator
+    /// asking, so its rules read has to start anyway.
+    #[test]
+    fn a_cursor_move_while_paused_still_reads_the_new_list() {
+        let mut app = app_on_google_snapshot();
+        app.custom_lists.selected_id = Some("google".into());
+        app.paused = true;
+        crate::tui::handle_custom_lists_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        assert_eq!(app.custom_lists.selected_id.as_deref(), Some("videogames"));
+        // What `spawn_ready` does before it starts reads while paused.
+        app.read_jobs.as_mut().unwrap().pause_automatic();
+        let task = take_ready(&mut app)
+            .into_iter()
+            .find(|task| task.resource() == ReadResource::OperatorRules)
+            .expect("the rules read of the new list must start while paused");
+        apply(
+            &mut app,
+            task.complete_for_test(Ok(ReadValue::OperatorRules(rules("videogames")))),
+        );
+        assert!(videogames_rules_are_ready(&app));
+    }
+
+    /// Every finished job marks the frame dirty and every dirty frame
+    /// reconciles this leaf. A catalog read queued from there reads again
+    /// as soon as the last one ends.
+    #[test]
+    fn reconciling_a_mismatched_snapshot_queues_only_the_rules_read() {
+        let mut app = app_on_google_snapshot();
+        crate::tui::reconcile_active_leaf_selection(&mut app);
+        let resources: Vec<_> = take_ready(&mut app)
+            .iter()
+            .map(|task| task.resource())
+            .collect();
+        assert_eq!(resources, [ReadResource::OperatorRules]);
+    }
+
+    /// A failed read leaves no snapshot, so every dirty frame sees a list
+    /// without rules. Asking again from there reads at IPC speed, and while
+    /// paused too.
+    #[test]
+    fn a_failed_rules_read_is_not_queued_again_by_the_reconcile() {
+        let mut app = app_on_google_snapshot();
+        fail_rules_read(&mut app);
+        for _ in 0..3 {
+            crate::tui::reconcile_active_leaf_selection(&mut app);
+            let resources = queued(&mut app);
+            assert!(resources.is_empty(), "queued: {resources:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_rules_read_does_not_hold_back_another_list() {
+        let mut app = app_on_google_snapshot();
+        fail_rules_read(&mut app);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.custom_lists.selected_id.as_deref(), Some("google"));
+        let task = take_ready(&mut app)
+            .into_iter()
+            .find(|task| task.resource() == ReadResource::OperatorRules)
+            .expect("the rules read of the other list must start");
+        apply(
+            &mut app,
+            task.complete_for_test(Ok(ReadValue::OperatorRules(rules("google")))),
+        );
+        assert_eq!(
+            app.operator_rules.as_ref().map(|rules| rules.id.as_str()),
+            Some("google")
+        );
+    }
+
+    /// A new pack revision is a new request, not the one that failed.
+    #[test]
+    fn a_new_pack_revision_reads_the_failed_list_again() {
+        let mut app = app_on_google_snapshot();
+        fail_rules_read(&mut app);
+        let renewed = catalog(vec![
+            list("google", "google-r1"),
+            list("videogames", "videogames-r2"),
+        ]);
+        app.operator_catalog = Some(renewed);
+        crate::tui::reconcile_active_leaf_selection(&mut app);
+        assert_eq!(queued(&mut app), [ReadResource::OperatorRules]);
+    }
+
+    /// The same, when the new revision arrives in a catalog reply.
+    #[test]
+    fn a_catalog_reply_with_a_new_pack_revision_reads_the_failed_list_again() {
+        let mut app = app_on_google_snapshot();
+        fail_rules_read(&mut app);
+        app.read_jobs
+            .as_mut()
+            .unwrap()
+            .request(ReadRequest::OperatorCatalog, ReadReason::Explicit);
+        let task = take_ready(&mut app)
+            .into_iter()
+            .find(|task| task.resource() == ReadResource::OperatorCatalog)
+            .expect("the catalog read must start");
+        let renewed = catalog(vec![
+            list("google", "google-r1"),
+            list("videogames", "videogames-r2"),
+        ]);
+        apply(
+            &mut app,
+            task.complete_for_test(Ok(ReadValue::OperatorCatalog(Box::new(renewed)))),
+        );
+        let task = take_ready(&mut app)
+            .into_iter()
+            .find(|task| task.resource() == ReadResource::OperatorRules)
+            .expect("the rules read must start again");
+        apply(
+            &mut app,
+            task.complete_for_test(Ok(ReadValue::OperatorRules(rules_at(
+                "videogames",
+                "videogames-r2",
+            )))),
+        );
+        assert!(videogames_rules_are_ready(&app));
+    }
+
+    /// The heartbeat retests failed reads the toast shows, but a failed rules
+    /// page stays failed until the operator or a new revision asks again.
+    #[test]
+    fn the_heartbeat_does_not_retry_a_failed_rules_read() {
+        let mut app = app_on_google_snapshot();
+        fail_rules_read(&mut app);
+        for _ in 0..2 {
+            request_heartbeat(&mut app, ReadReason::Automatic);
+            let resources = queued(&mut app);
+            assert!(
+                !resources.contains(&ReadResource::OperatorRules),
+                "queued: {resources:?}"
+            );
+        }
+    }
+
+    /// Focusing Rules is the operator asking again for the list they see.
+    #[test]
+    fn v_retries_a_failed_rules_read() {
+        let mut app = app_on_google_snapshot();
+        fail_rules_read(&mut app);
+        press(&mut app, KeyCode::Char('v'));
+        assert_eq!(queued(&mut app), [ReadResource::OperatorRules]);
+    }
+}
+
 #[cfg(all(test, feature = "cluster"))]
 mod cluster_poll_tests {
     use super::*;
@@ -745,6 +1087,10 @@ mod cluster_poll_tests {
             last_error: None,
             converged: true,
             roster: Vec::new(),
+            membership: false,
+            members: Vec::new(),
+            policy_epoch: 0,
+            roster_age_secs: None,
         }
     }
 
@@ -803,6 +1149,37 @@ mod cluster_poll_tests {
             assert!(app.cluster.last_poll_error.is_none());
             assert!(app.cluster.last_observed_at.unwrap() > observed);
         }
+    }
+
+    /// On Nodes with the cluster off in the loaded config only the tab
+    /// entry and an action's follow-up read ClusterStatus. One that failed
+    /// while the daemon restarted kept its error, and every pass raised it
+    /// again as the poll toast, after both nodes were back.
+    #[test]
+    fn the_heartbeat_retries_a_failed_read_the_toast_reports() {
+        let mut app = app();
+        app.active_leaf = Leaf::Nodes;
+        assert!(!app.cluster_visible());
+        accept(
+            &mut app,
+            ReadRequest::ClusterStatus,
+            Err("Connection refused (os error 111)".to_string()),
+        );
+        assert_eq!(app.status_text(), Some("Connection refused (os error 111)"));
+        request_heartbeat(&mut app, ReadReason::Automatic);
+        let task = app
+            .read_jobs
+            .as_mut()
+            .unwrap()
+            .take_ready()
+            .into_iter()
+            .find(|task| task.resource() == ReadResource::ClusterStatus)
+            .expect("the heartbeat must read the failed ClusterStatus again");
+        apply(
+            &mut app,
+            task.complete_for_test(Ok(ReadValue::ClusterStatus(Box::new(status("primary"))))),
+        );
+        assert_eq!(app.status_text(), None, "the toast ends with the failure");
     }
 
     #[test]

@@ -148,8 +148,10 @@ impl MouseState {
     /// press, within the double-click window, whose action differs, is the
     /// second half of a double click: the first press redrew what sits under
     /// the pointer (Choose became Restore, an opener became a dialog). It is
-    /// dropped while an overlay is open, and a dropped press extends the
-    /// window so the rest of the burst is dropped too.
+    /// dropped while an overlay is open, and once a press on an overlay
+    /// closed it (Close, Cancel, Done): the screen under it takes no click.
+    /// A dropped press extends the window so the rest of the burst is
+    /// dropped too.
     pub fn press_allowed(
         &mut self,
         column: u16,
@@ -159,7 +161,8 @@ impl MouseState {
         overlay_open: bool,
     ) -> bool {
         if let Some((old_column, old_row, old_action, at)) = self.last_press.as_mut() {
-            if overlay_open
+            let closed = !overlay_open && matches!(old_action, MouseAction::OverlayKey(_));
+            if (overlay_open || closed)
                 && (*old_column, *old_row) == (column, row)
                 && *old_action != action
                 && now.saturating_duration_since(*at) <= DOUBLE_CLICK
@@ -265,6 +268,14 @@ impl MouseState {
         {
             state.focused = false;
         }
+    }
+
+    pub fn detail_at_end(&self, leaf: Leaf) -> bool {
+        self.details
+            .borrow()
+            .iter()
+            .find(|state| state.leaf == leaf)
+            .is_none_or(|state| state.offset >= state.max)
     }
 
     pub fn detail_offset(&self, leaf: Leaf) -> usize {
@@ -448,6 +459,9 @@ pub fn modal_open(app: &App) -> bool {
         || app.custom_lists.mount_picker.is_some()
         || app.labels.modal.is_some()
         || app.settings.tracking_panel.is_some()
+        // Leaf-gated like its key routing: it waits behind another screen.
+        || super::tabs::agents::modal_open(app)
+        || app.agent_secret.is_some()
         || app.devices.inspect_open
         || app.groups.inspect_open
         || app.local_dns.inspect_open
@@ -909,5 +923,30 @@ mod tests {
         assert!(state.press_allowed(10, 5, choose, start, false));
         state.clear_last_press();
         assert!(state.press_allowed(10, 5, restore, start + Duration::from_millis(100), true));
+
+        // Close, Cancel or Done closed its overlay: the second press would
+        // land on the screen drawn under it.
+        let close = MouseAction::OverlayKey(KeyCode::Esc.into());
+        let under = MouseAction::DetailPanel(Leaf::Agents);
+        let mut state = MouseState::default();
+        assert!(state.press_allowed(10, 5, close, start, true));
+        assert!(
+            !state.press_allowed(10, 5, under, start + Duration::from_millis(150), false),
+            "the second half of a double click on a closing button is dropped"
+        );
+        assert!(
+            !state.press_allowed(10, 5, under, start + Duration::from_millis(500), false),
+            "and the rest of its burst"
+        );
+        assert!(
+            state.press_allowed(10, 5, under, start + Duration::from_millis(901), false),
+            "after the window"
+        );
+        let mut state = MouseState::default();
+        assert!(state.press_allowed(10, 5, close, start, true));
+        assert!(
+            state.press_allowed(11, 5, under, start + Duration::from_millis(100), false),
+            "another cell"
+        );
     }
 }

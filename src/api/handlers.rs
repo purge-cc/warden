@@ -13,6 +13,8 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use time::macros::datetime;
 
+use crate::health::{self, HealthLevel};
+use crate::tracking::engine::{cache_hit_pct, net_blocked_pct};
 use crate::tracking::query_log;
 
 use super::deprecation::deprecation_headers;
@@ -38,6 +40,10 @@ struct StatusResponse {
     uptime_secs: u64,
     queries_total: u64,
     blocked_total: u64,
+    /// The security refusals inside `blocked_total`.
+    refused_security_total: u64,
+    /// Content blocks among the queries that were not security refusals,
+    /// 0-100. `queries_total` and `blocked_total` keep the refusals.
     blocked_pct: f64,
     cache_hit_rate: f64,
     /// The standing corpus refusal, mirroring the IPC field of the same
@@ -282,7 +288,17 @@ enum ListEditError {
     Invalid(String),
     /// Read / write failure — handler maps to 500.
     Io(anyhow::Error),
+    /// The config write lock could not be taken, so nothing was written —
+    /// handler maps to 503 with this fixed text.
+    Busy(String),
 }
+
+/// Below the 30 s request timeout, so the handler answers a busy lock itself.
+const LIST_EDIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// What a client gets when the lock was refused for a reason other than a
+/// lock error, such as a migration fence.
+const LIST_EDIT_UNWRITABLE: &str =
+    "the config tree cannot be written now; see the daemon log; nothing was written";
 
 #[cfg(test)]
 struct ListEditLockBarrier {
@@ -373,17 +389,30 @@ fn pause_after_list_edit_lock(config_path: &std::path::Path) {
 ///
 /// `edit` receives the mutable `sources` array and returns `Ok(())` to
 /// commit the write or `Err(msg)` to abort with a precondition failure
-/// (no bytes hit disk).
-async fn edit_master_lists_sources<F>(
+/// (no bytes hit disk). After a write, `audit` appends its record with the
+/// master's path, once the config lock is released; a failed append only
+/// warns, since the change already stands.
+async fn edit_master_lists_sources<F, R>(
     config_path: std::path::PathBuf,
+    audit: Option<(crate::config::audit::AuditWriter, R)>,
     edit: F,
 ) -> Result<(), ListEditError>
 where
     F: FnOnce(&mut Vec<toml::Value>) -> Result<(), String> + Send + 'static,
+    R: FnOnce() -> crate::config::audit::AuditRecord + Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
-        let guard = crate::config::write_lock::acquire_for_write(&config_path)
-            .map_err(ListEditError::Io)?;
+        use crate::config::write_lock::{acquire_for_write_within, client_text};
+        let guard =
+            acquire_for_write_within(&config_path, LIST_EDIT_LOCK_WAIT).map_err(|error| {
+                tracing::warn!(
+                    error = %format_args!("{error:#}"),
+                    "list edit: config lock unavailable"
+                );
+                ListEditError::Busy(
+                    client_text(&error).unwrap_or_else(|| LIST_EDIT_UNWRITABLE.into()),
+                )
+            })?;
         #[cfg(test)]
         pause_after_list_edit_lock(&config_path);
         let master = crate::cli::commands::target::guarded_master_locked(&guard, &config_path)
@@ -418,14 +447,50 @@ where
         )
         .map_err(|error| {
             match error.downcast_ref::<crate::cli::commands::target::CandidateInvalid>() {
-                Some(invalid) => ListEditError::Invalid(invalid.0.clone()),
+                // The operator keeps the quoted config line in the CLI; the
+                // REST caller does not get it.
+                Some(invalid) => ListEditError::Invalid(
+                    crate::ipc::errors::strip_source_excerpts(&invalid.0).into_owned(),
+                ),
                 None => ListEditError::Io(error),
             }
         })?;
+        drop(guard);
+        if let Some((writer, record)) = audit {
+            if let Err(error) = writer.append_cli_mutation(&record().with_files([&master_path])) {
+                tracing::warn!(
+                    %error,
+                    "list edit audit failed (change is applied but UNAUDITED)"
+                );
+            }
+        }
         Ok(())
     })
     .await
     .map_err(|e| ListEditError::Io(anyhow::anyhow!("config edit task panicked: {e}")))?
+}
+
+/// The audit writer and record of a legacy list write, made by an API admin.
+fn list_audit(
+    state: &ApiState,
+    action: &'static str,
+    source: &str,
+) -> Option<(
+    crate::config::audit::AuditWriter,
+    impl FnOnce() -> crate::config::audit::AuditRecord + Send + 'static,
+)> {
+    use crate::config::audit::{AuditEvent, AuditRecord, AuditResult, UorAuditOrigin};
+    let source = source.to_string();
+    state.audit.clone().map(|writer| {
+        let record = move || {
+            AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+                .with_caller("api-admin", UorAuditOrigin::Rest, None, None, None)
+                .with_action(action)
+                .with_scope("global")
+                .with_record_value(source)
+        };
+        (writer, record)
+    })
 }
 
 /// Same `spawn_blocking` rationale as `read_current_config`, applied to
@@ -445,6 +510,7 @@ async fn read_log_entries_async(
     (
         Vec<crate::tracking::query_log::QueryLogEntry>,
         crate::ipc::protocol::QueryLogFileState,
+        Option<String>,
     ),
     String,
 > {
@@ -512,7 +578,7 @@ fn validate_api_domain(input: &str, field_name: &str) -> Result<String, axum::re
 fn reload_failed_response(
     target: &str,
     action: &'static str,
-    err: &tokio::sync::mpsc::error::SendError<Option<u32>>,
+    err: &dyn std::fmt::Display,
 ) -> axum::response::Response {
     tracing::error!(
         target: "api",
@@ -525,14 +591,69 @@ fn reload_failed_response(
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(ErrorResponse {
             error: format!(
-                "the change was saved to disk but the daemon couldn't be told \
-                 to reload — its in-memory state has not picked it up yet. \
-                 Reload the daemon to apply the change: \
-                 systemctl reload purge-warden (target: {target})"
+                "the change was saved to disk, but the daemon could not run the \
+                 reload and is probably stopping. Check `systemctl status \
+                 purge-warden`; a restart loads the saved change (target: {target})"
             ),
         }),
     )
         .into_response()
+}
+
+/// How long a REST writer waits for its reload. The API's own bound, not
+/// the daemon's: the edit runs first, and both must end inside the
+/// router's request timeout, or the caller reads a 408 for a change that
+/// is already on disk.
+pub(super) const REST_RELOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The 202 body. It names no wait: the reload goes on after the API stops
+/// waiting, and may still apply.
+const REST_RELOAD_STILL_RUNNING: &str = "the reload has not finished and may still apply. \
+     Check `warden status` or `warden audit tail`. Do not retry automatically.";
+
+/// Send one reload and wait for its outcome, so a 200 means the change
+/// is live. `Err` carries the answer for every other outcome: 409 with
+/// the daemon's reason, 202 while it is still running, and `not_run`'s
+/// 500 when nobody ran it. The caller builds that 500 because only a
+/// caller that wrote to disk may say the change was saved.
+async fn reload_and_wait(
+    state: &ApiState,
+    not_run: impl FnOnce(&dyn std::fmt::Display) -> axum::response::Response,
+) -> Result<(), axum::response::Response> {
+    let (batch, reply) = crate::ipc::ReloadBatch::single(None);
+    // One bound over the send and the wait. A send cut by it is dropped,
+    // which is safe: it waited behind a batch whose reload has not
+    // started, and that reload reads this edit from disk.
+    let outcome = tokio::time::timeout(REST_RELOAD_WAIT, async {
+        state.reload_tx.send(batch).await?;
+        Ok::<_, tokio::sync::mpsc::error::SendError<_>>(reply.await)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(Ok(
+            crate::ipc::ReloadReply::Applied | crate::ipc::ReloadReply::AppliedWithoutApi(_),
+        ))) => Ok(()),
+        Ok(Ok(Ok(crate::ipc::ReloadReply::Rejected(reason)))) => Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: crate::ipc::errors::reload_rejected_message(&reason),
+            }),
+        )
+            .into_response()),
+        Ok(Err(send_error)) => Err(not_run(&send_error)),
+        Ok(Ok(Ok(crate::ipc::ReloadReply::Undelivered))) => Err(not_run(
+            &"the reload worker stopped before it ran the reload",
+        )),
+        // The reload ended without an answer, or is still running: the
+        // same unknown outcome the IPC callers read as pending.
+        Ok(Ok(Err(_))) | Err(_) => Err((
+            StatusCode::ACCEPTED,
+            Json(OkResponse {
+                message: REST_RELOAD_STILL_RUNNING.into(),
+            }),
+        )
+            .into_response()),
+    }
 }
 
 // ── Handlers ────────────────────────────────────────────────────
@@ -541,25 +662,19 @@ fn reload_failed_response(
 pub async fn get_status(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
     let uptime_secs = state.started_at.elapsed().as_secs();
 
-    let (queries_total, blocked_total, blocked_pct, cache_hit_rate) = match &state.stats {
-        Some(engine) => {
-            let total = engine.global.total_queries.load(Ordering::Relaxed);
-            let blocked = engine.global.total_blocked.load(Ordering::Relaxed);
-            let hits = engine.global.total_cache_hits.load(Ordering::Relaxed);
-            let b_pct = if total > 0 {
-                (blocked as f64 / total as f64) * 100.0
-            } else {
-                0.0
-            };
-            let c_rate = if total > 0 {
-                (hits as f64 / total as f64) * 100.0
-            } else {
-                0.0
-            };
-            (total, blocked, b_pct, c_rate)
-        }
-        None => (0, 0, 0.0, 0.0),
-    };
+    let (queries_total, blocked_total, refused_security_total, blocked_pct, cache_hit_rate) =
+        match &state.stats {
+            Some(engine) => {
+                let total = engine.global.total_queries.load(Ordering::Relaxed);
+                let blocked = engine.global.total_blocked.load(Ordering::Relaxed);
+                let hits = engine.global.total_cache_hits.load(Ordering::Relaxed);
+                let refused = engine.global.total_refused_security.load(Ordering::Relaxed);
+                let b_pct = net_blocked_pct(total, blocked, refused);
+                let c_rate = cache_hit_pct(total, blocked, hits);
+                (total, blocked, refused, b_pct, c_rate)
+            }
+            None => (0, 0, 0, 0.0, 0.0),
+        };
 
     // Flush moka before reading, same reasoning and same primitive as
     // the IPC `handle_status` path — see `DnsCache::flushed_usage`.
@@ -604,6 +719,7 @@ pub async fn get_status(State(state): State<Arc<ApiState>>) -> impl IntoResponse
         uptime_secs,
         queries_total,
         blocked_total,
+        refused_security_total,
         blocked_pct,
         cache_hit_rate,
         lists_corpus_refusal,
@@ -718,7 +834,7 @@ pub async fn get_logs(
     // See `read_log_entries_async` for the spawn_blocking rationale —
     // the rotated-log walker can stream up to `retention_days`
     // siblings synchronously.
-    let (raw, _file_state) = match read_log_entries_async(
+    let (raw, _file_state, oldest_kept) = match read_log_entries_async(
         path_buf,
         params.limit.min(1000),
         params.client.clone(),
@@ -729,7 +845,7 @@ pub async fn get_logs(
     )
     .await
     {
-        Ok(pair) => pair,
+        Ok(read) => read,
         Err(msg) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -752,7 +868,7 @@ pub async fn get_logs(
         })
         .collect();
 
-    Json(serde_json::json!({"entries": entries})).into_response()
+    Json(serde_json::json!({"entries": entries, "oldest_kept": oldest_kept})).into_response()
 }
 
 /// GET /api/blocklists/:id/stats — per-list runtime stats.
@@ -894,9 +1010,10 @@ pub async fn add_list(
     // surgery. The duplicate check and commit share a filesystem guard;
     // `mutate_config` supplies the in-process ordering around that work.
     let id = body.id.clone();
+    let audit = list_audit(&state, "lists.add", &body.id);
     match state
         .mutate_config(|| {
-            edit_master_lists_sources(state.config_path.clone(), move |sources| {
+            edit_master_lists_sources(state.config_path.clone(), audit, move |sources| {
                 if sources.iter().any(|v| v.as_str() == Some(id.as_str())) {
                     return Err(format!("already subscribed: {id}"));
                 }
@@ -913,6 +1030,13 @@ pub async fn add_list(
         Err(ListEditError::Invalid(msg)) => {
             return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg })).into_response();
         }
+        Err(ListEditError::Busy(msg)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse { error: msg }),
+            )
+                .into_response();
+        }
         Err(ListEditError::Io(e)) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -925,8 +1049,10 @@ pub async fn add_list(
     }
 
     tracing::info!(target: "audit", action = "lists.add", source = %body.id, "API mutation");
-    if let Err(e) = state.reload_tx.send(None).await {
-        return reload_failed_response(&body.id, "lists.add", &e);
+    if let Err(response) =
+        reload_and_wait(&state, |e| reload_failed_response(&body.id, "lists.add", e)).await
+    {
+        return response;
     }
 
     (
@@ -947,9 +1073,10 @@ pub async fn remove_list(
     // The not-found check runs inside the same
     // `spawn_blocking` hop on the array being mutated.
     let id = body.id.clone();
+    let audit = list_audit(&state, "lists.remove", &body.id);
     match state
         .mutate_config(|| {
-            edit_master_lists_sources(state.config_path.clone(), move |sources| {
+            edit_master_lists_sources(state.config_path.clone(), audit, move |sources| {
                 let before = sources.len();
                 sources.retain(|v| v.as_str() != Some(id.as_str()));
                 if sources.len() == before {
@@ -967,6 +1094,13 @@ pub async fn remove_list(
         Err(ListEditError::Invalid(msg)) => {
             return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg })).into_response();
         }
+        Err(ListEditError::Busy(msg)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse { error: msg }),
+            )
+                .into_response();
+        }
         Err(ListEditError::Io(e)) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -979,8 +1113,12 @@ pub async fn remove_list(
     }
 
     tracing::info!(target: "audit", action = "lists.remove", source = %body.id, "API mutation");
-    if let Err(e) = state.reload_tx.send(None).await {
-        return reload_failed_response(&body.id, "lists.remove", &e);
+    if let Err(response) = reload_and_wait(&state, |e| {
+        reload_failed_response(&body.id, "lists.remove", e)
+    })
+    .await
+    {
+        return response;
     }
 
     Json(OkResponse {
@@ -992,19 +1130,22 @@ pub async fn remove_list(
 /// POST /api/update — trigger list re-download + config reload.
 pub async fn trigger_update(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
     tracing::info!(target: "audit", action = "update", "API mutation");
-    match state.reload_tx.send(None).await {
-        Ok(()) => Json(OkResponse {
-            message: "reload triggered".into(),
-        })
-        .into_response(),
-        Err(_) => (
+    let channel_closed = |_: &dyn std::fmt::Display| {
+        (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {
                 error: "reload channel closed".into(),
             }),
         )
-            .into_response(),
+            .into_response()
+    };
+    if let Err(response) = reload_and_wait(&state, channel_closed).await {
+        return response;
     }
+    Json(OkResponse {
+        message: "reload triggered".into(),
+    })
+    .into_response()
 }
 
 /// GET /api/whitelist — retired compatibility endpoint; never reads policy.
@@ -1049,7 +1190,9 @@ pub async fn query_domain(
                     .evaluate_active_operator_policy(&canonical, &profile);
                 (
                     decision.blocked,
-                    decision.source.map(|s| s.describe(&state.list_labels)),
+                    decision
+                        .source
+                        .map(|s| s.describe(&state.list_labels.load())),
                 )
             }
             // When the operator has explicitly unset `default_profile`,
@@ -1068,37 +1211,46 @@ pub async fn query_domain(
     .into_response()
 }
 
+fn health_inputs(state: &ApiState) -> health::HealthInputs {
+    health::read_inputs(
+        state.list_statuses.as_deref(),
+        &state.filter,
+        state.upstream.as_deref(),
+        state.operator_rule_jobs.as_ref(),
+        #[cfg(feature = "cluster")]
+        state.node_controller.as_deref(),
+    )
+}
+
 /// GET /healthz — unauthenticated liveness probe.
 ///
-/// Returns 200 when filter is loaded and primary upstream is not circuit-open.
-/// Returns 503 otherwise, with a JSON body explaining what's unhealthy.
+/// Returns 200 while DNS filters, with `degraded` and the reason codes when
+/// something needs the operator. Returns 503 only when DNS would not filter.
 pub async fn healthz(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
-    let filter_loaded = state.filter.domain_count() > 0;
-    let upstream_healthy = state
-        .upstream
-        .as_ref()
-        .map(|u| u.is_primary_healthy())
-        .unwrap_or(true);
-
-    let healthy = filter_loaded && upstream_healthy;
-    let status = if healthy {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
+    let inputs = health_inputs(&state);
+    let report = health::evaluate(inputs);
+    let (status, label) = match report.level {
+        HealthLevel::Ok => (StatusCode::OK, "ok"),
+        HealthLevel::Degraded => (StatusCode::OK, "degraded"),
+        HealthLevel::Failing => (StatusCode::SERVICE_UNAVAILABLE, "unhealthy"),
     };
+    let reasons: Vec<&str> = report.reasons.iter().map(|r| r.code.as_str()).collect();
 
     // `filter_loaded` is the whole liveness signal. The corpus SIZE is
     // reconnaissance — it fingerprints which lists an operator subscribes
     // to — and this route is unauthenticated, always registered, and
     // rate-limit exempt. It is one of the three data points the
     // `metrics_enabled` gate exists to withhold, and it stays on the
-    // token-gated `/api/status`, which already reports it.
+    // token-gated `/api/status`, which already reports it. For the same
+    // reason `reasons` carries codes only: a sentence is for `warden status`.
     (
         status,
         Json(serde_json::json!({
-            "status": if healthy { "ok" } else { "unhealthy" },
-            "filter_loaded": filter_loaded,
-            "upstream_healthy": upstream_healthy,
+            "status": label,
+            "degraded": report.level == HealthLevel::Degraded,
+            "filter_loaded": inputs.filter_ready,
+            "upstream_healthy": inputs.primary_upstream_healthy,
+            "reasons": reasons,
         })),
     )
         .into_response()
@@ -1133,9 +1285,11 @@ fn escape_metric_label(value: &str) -> String {
 /// - purge_warden_cache_hits_total (counter)
 /// - purge_warden_refused_acl_total (counter)
 /// - purge_warden_refused_security_total (counter)
+/// - purge_warden_failed_total (counter)
 /// - purge_warden_cache_entries (gauge)
 /// - purge_warden_domains_loaded (gauge)
 /// - purge_warden_uptime_seconds (gauge)
+/// - purge_warden_health_level (gauge: 0 ok, 1 degraded, 2 failing)
 /// - purge_warden_lists_truncated (gauge)
 /// - purge_warden_list_truncated_entries{source} (gauge)
 /// - purge_warden_lists_corpus_refused (gauge)
@@ -1145,6 +1299,14 @@ fn escape_metric_label(value: &str) -> String {
 /// - purge_warden_lists_corpus_frozen_since_seconds (gauge)
 /// - purge_warden_lists_source_coverage_incomplete (gauge)
 /// - purge_warden_lists_generation_degraded (gauge)
+/// - purge_warden_dns_in_flight (gauge)
+/// - purge_warden_dns_in_flight_limit (gauge)
+/// - purge_warden_dns_upstream_in_flight (gauge)
+/// - purge_warden_dns_upstream_limit (gauge)
+/// - purge_warden_dns_dropped_at_socket_total (counter, absent if unreadable)
+/// - purge_warden_dns_dropped_bad_source_total (counter)
+/// - purge_warden_dns_upstream_capped_stale_total (counter)
+/// - purge_warden_dns_upstream_capped_servfail_total (counter)
 pub async fn metrics(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
     let mut out = String::with_capacity(1024);
     let lists_snapshot = state
@@ -1275,6 +1437,57 @@ pub async fn metrics(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
         ));
     }
 
+    let report = health::evaluate(health_inputs(&state));
+    out.push_str("# HELP purge_warden_health_level 0 ok, 1 degraded, 2 failing\n");
+    out.push_str("# TYPE purge_warden_health_level gauge\n");
+    out.push_str(&format!(
+        "purge_warden_health_level {}\n",
+        report.level as u8
+    ));
+
+    // Query load, outside the stats block: it does not need `[tracking]`.
+    let load = state.query_load.snapshot();
+    for (series, kind, value) in [
+        ("purge_warden_dns_in_flight", "gauge", load.in_flight),
+        (
+            "purge_warden_dns_in_flight_limit",
+            "gauge",
+            load.in_flight_limit,
+        ),
+        (
+            "purge_warden_dns_upstream_in_flight",
+            "gauge",
+            load.upstream_in_flight,
+        ),
+        (
+            "purge_warden_dns_upstream_limit",
+            "gauge",
+            load.upstream_limit,
+        ),
+        (
+            "purge_warden_dns_dropped_bad_source_total",
+            "counter",
+            load.dropped_bad_source,
+        ),
+        (
+            "purge_warden_dns_upstream_capped_stale_total",
+            "counter",
+            load.upstream_capped_stale,
+        ),
+        (
+            "purge_warden_dns_upstream_capped_servfail_total",
+            "counter",
+            load.upstream_capped_servfail,
+        ),
+    ]
+    .into_iter()
+    .chain(
+        load.dropped_at_socket
+            .map(|drops| ("purge_warden_dns_dropped_at_socket_total", "counter", drops)),
+    ) {
+        out.push_str(&format!("# TYPE {series} {kind}\n{series} {value}\n"));
+    }
+
     // Stats counters (from tracking engine)
     if let Some(ref engine) = state.stats {
         let total = engine.global.total_queries.load(Ordering::Relaxed);
@@ -1282,6 +1495,7 @@ pub async fn metrics(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
         let hits = engine.global.total_cache_hits.load(Ordering::Relaxed);
         let refused = engine.global.total_refused_acl.load(Ordering::Relaxed);
         let refused_security = engine.global.total_refused_security.load(Ordering::Relaxed);
+        let failed = engine.global.total_failed.load(Ordering::Relaxed);
 
         out.push_str("# TYPE purge_warden_queries_total counter\n");
         out.push_str(&format!("purge_warden_queries_total {total}\n"));
@@ -1303,23 +1517,17 @@ pub async fn metrics(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
             "purge_warden_refused_security_total {refused_security}\n"
         ));
 
+        out.push_str("# TYPE purge_warden_failed_total counter\n");
+        out.push_str(&format!("purge_warden_failed_total {failed}\n"));
+
         // Derived rates
-        let blocked_pct = if total > 0 {
-            (blocked as f64 / total as f64) * 100.0
-        } else {
-            0.0
-        };
+        let blocked_pct = net_blocked_pct(total, blocked, refused_security);
         // Same correction as socket_server.rs's handle_tracking_stats /
         // compute_24h_stats — blocked queries are
         // decided before the cache is ever consulted and are never
         // cached, so they are a structural non-hit and must not sit in
-        // this denominator. blocked_pct above is deliberately unchanged.
-        let cacheable = total.saturating_sub(blocked);
-        let cache_hit_pct = if cacheable > 0 {
-            (hits as f64 / cacheable as f64) * 100.0
-        } else {
-            0.0
-        };
+        // this denominator. blocked_pct above keeps them in its own.
+        let cache_hit_pct = cache_hit_pct(total, blocked, hits);
         out.push_str("# TYPE purge_warden_blocked_ratio gauge\n");
         out.push_str(&format!("purge_warden_blocked_ratio {blocked_pct:.2}\n"));
         out.push_str("# TYPE purge_warden_cache_hit_ratio gauge\n");

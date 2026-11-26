@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use compact_str::CompactString;
 use dashmap::mapref::entry::Entry;
+use dashmap::try_result::TryResult;
 use dashmap::DashMap;
 
 use hickory_proto::rr::RecordType;
@@ -24,6 +25,31 @@ use super::query_log::{QueryLog, QueryLogDropSnapshot, QueryLogEntry};
 use super::query_type::{TypeBucket, TYPE_BUCKET_COUNT};
 use super::time_series::TimeSeries;
 use super::top_n::TopNSnapshot;
+
+/// Blocked share in percent, net of security refusals. A refusal counts in
+/// both totals but is no content decision, so it leaves both sides of the
+/// share. The stored totals keep it.
+#[must_use]
+pub fn net_blocked_pct(total: u64, blocked: u64, refused: u64) -> f64 {
+    let filtered = total.saturating_sub(refused);
+    if filtered > 0 {
+        (blocked.saturating_sub(refused) as f64 / filtered as f64) * 100.0
+    } else {
+        0.0
+    }
+}
+
+/// Cache hit share in percent. Blocked queries are decided before the cache
+/// and are never cached, so they leave the denominator.
+#[must_use]
+pub fn cache_hit_pct(total: u64, blocked: u64, hits: u64) -> f64 {
+    let cacheable = total.saturating_sub(blocked);
+    if cacheable > 0 {
+        (hits as f64 / cacheable as f64) * 100.0
+    } else {
+        0.0
+    }
+}
 
 /// Global counters — all-time totals, updated atomically on every query.
 pub struct GlobalStats {
@@ -43,9 +69,13 @@ pub struct GlobalStats {
     /// anti-bypass, tunneling). These carry `blocked:true` and so are
     /// also counted in `total_blocked` — refusals are visible in stats;
     /// this dedicated counter lets an operator separate security
-    /// refusals from content blocks in the block-rate signal.
-    /// Diagnostic — not persisted in snapshots, resets on restart.
+    /// refusals from content blocks in the block-rate signal. Persisted
+    /// in snapshots, as `total_blocked` is, so the two stay comparable.
     pub total_refused_security: AtomicU64,
+    /// Lookups that failed, a subset of `total_queries`: upstream gave no
+    /// usable answer, or the query was over the upstream cap, and nothing
+    /// stale could be served. Persisted in snapshots.
+    pub total_failed: AtomicU64,
     /// Per-`TypeBucket` query counter, indexed by `bucket as usize`. Sums
     /// across all clients; matches `total_queries` modulo races. Used by
     /// the TUI QTYPE distribution widget and the `qtype_distribution` IPC
@@ -68,6 +98,7 @@ impl GlobalStats {
             total_cache_negative_hits: AtomicU64::new(0),
             total_refused_acl: AtomicU64::new(0),
             total_refused_security: AtomicU64::new(0),
+            total_failed: AtomicU64::new(0),
             per_type: std::array::from_fn(|_| AtomicU64::new(0)),
             blocked_per_type: std::array::from_fn(|_| AtomicU64::new(0)),
         }
@@ -253,8 +284,8 @@ impl HourlyRing {
 /// Per-device stats, cache-line aligned to prevent false sharing.
 ///
 /// Each field that's updated on the hot path is an `AtomicU64`.
-/// The `name` and `profile` fields are set once (or on config reload)
-/// and read concurrently — they're behind the DashMap's shard lock.
+/// The `name` and `profile` fields follow the latest query that resolved a
+/// profile and are read concurrently — they're behind the DashMap's shard lock.
 ///
 /// `queries_today_baseline` + `today_day_index` enable a "today only"
 /// view of queries on the Dashboard's Top Devices card without changing
@@ -539,7 +570,8 @@ pub struct ObservedDevice {
     pub ip: IpAddr,
     /// Friendly name from `[[devices]]` if mapped, `"unknown"` otherwise.
     pub name: CompactString,
-    /// Profile name applied to the most recent query from this IP.
+    /// Profile name applied to the most recent query from this IP that
+    /// resolved one.
     pub profile: CompactString,
     pub queries: u64,
     /// Queries received from this device since the start of the current
@@ -815,6 +847,20 @@ impl StatsEngine {
             // (in steady state) one atomic add. The hour-rollover
             // branch fires once per ticked hour, not per query.
             entry.record_hourly_query(now);
+            // A query that stopped before the profile match takes its name
+            // from another source, so only a resolved query updates these.
+            let labels = client_profile
+                .map(|profile| (client_name.unwrap_or("unknown"), profile))
+                .filter(|&(name, profile)| entry.name != name || entry.profile != profile);
+            drop(entry);
+            if let Some((name, profile)) = labels {
+                // A busy shard skips the write: the next query retries, so a
+                // worker never waits here.
+                if let TryResult::Present(mut entry) = self.devices.try_get_mut(&client_ip) {
+                    entry.name = CompactString::from(name);
+                    entry.profile = CompactString::from(profile);
+                }
+            }
         } else if self.max_devices > 0 {
             // Slow path: IP not currently tracked and device tracking is
             // enabled. (`max_devices == 0` disables it — preserves the old
@@ -910,14 +956,24 @@ impl StatsEngine {
     /// Bump the security-refusal counter. Called from `record_outcome`
     /// for the `REFUSED` / `RRL_DROP` outcomes.
     /// Those also carry `blocked:true` and so are counted in
-    /// `total_blocked` as well; this keeps a content-block vs
-    /// security-refusal breakdown available without changing the
-    /// block-rate gauge. Atomic-only — safe on the hot path.
+    /// `total_blocked` as well; the stored totals keep them, and the
+    /// block share shown to the operator takes them out using this
+    /// count, global and per bucket. Atomic-only — safe on the hot path.
     #[inline]
     pub fn record_security_refusal(&self) {
         self.global
             .total_refused_security
             .fetch_add(1, Ordering::Relaxed);
+        self.time_series.record_refused();
+    }
+
+    /// Bump the failed-lookup counters, global and in the current hour and
+    /// day. Called from `record_outcome` after `record_query`, for the
+    /// `FAILED` outcome only. Atomic-only — safe on the hot path.
+    #[inline]
+    pub fn record_failed_lookup(&self) {
+        self.global.total_failed.fetch_add(1, Ordering::Relaxed);
+        self.time_series.record_failed();
     }
 
     /// Notify the prefetch tracker that `domain` was just served from the
@@ -1129,19 +1185,6 @@ impl StatsEngine {
             n += 1;
         }
         self.devices_len.store(n, Ordering::Relaxed);
-    }
-
-    /// Update a device's tracked name and profile in place.
-    ///
-    /// NOT currently wired into the reload path — no caller outside
-    /// tests (hence `#[allow(dead_code)]`). Renamed / re-profiled devices
-    /// therefore keep their stale name/profile in stats until restart.
-    #[allow(dead_code)]
-    pub fn update_device_info(&self, ip: IpAddr, name: &str, profile: &str) {
-        if let Some(mut entry) = self.devices.get_mut(&ip) {
-            entry.name = CompactString::from(name);
-            entry.profile = CompactString::from(profile);
-        }
     }
 }
 

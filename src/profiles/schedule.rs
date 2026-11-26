@@ -101,7 +101,7 @@ impl ParsedSchedule {
     /// expiry check happens FIRST so it short-circuits the day/hour
     /// math — important for the common case where most of a tablet's
     /// configured schedules are recurring and just one is a temporary
-    /// `warden client quiet` override that's about to expire.
+    /// `warden device quiet` override that's about to expire.
     pub fn is_active(&self, weekday: u8, hour: u8, minute: u8) -> bool {
         if let Some(expires_at) = self.expires_at {
             if time::OffsetDateTime::now_utc() >= expires_at {
@@ -128,7 +128,7 @@ impl ParsedSchedule {
     /// Recurring schedules (no expiry) always return false.
     ///
     /// The on-disk prune (`cli::commands::schedules::prune_expired_schedules`,
-    /// called by the 60 s schedule tick and `device quiet`) compares
+    /// called by `device quiet`; the 60 s schedule tick prunes nothing) compares
     /// `expires_at` on the schema type directly, so this engine-side
     /// helper stays test-facing only.
     #[allow(dead_code)] // mirror of the schema-side expiry comparison; kept for tests
@@ -594,7 +594,7 @@ mod tests {
     fn schedule_with_past_expiry_is_inactive_even_in_window() {
         // Expiry in the past: even though we're inside the day/hour
         // window, is_active returns false. This is the load-bearing
-        // invariant — operators expect `warden client quiet --for 1m`
+        // invariant — operators expect `warden device quiet --for 1m`
         // to STOP blocking after one minute, not at the next day
         // boundary.
         let one_hour_ago = time::OffsetDateTime::now_utc() - time::Duration::hours(1);

@@ -120,7 +120,7 @@ fn modern_heartbeat_requires_live_pair_after_restart_and_during_activation() {
     assert!(corpus_ack_ready(false, None, None, &Default::default()));
 }
 
-fn manifest(bytes: &[u8], freshness: i64) -> CorpusManifest {
+pub(super) fn manifest(bytes: &[u8], freshness: i64) -> CorpusManifest {
     CorpusManifest::new(
         ArtifactIdentity {
             primary_lineage: "a".repeat(64),

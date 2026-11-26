@@ -111,7 +111,7 @@ fn rewrite_shadowed_by_local_record_byte_for_byte() {
     );
 }
 
-// rev-2606 cfg-validator-07 + profile-02 — additive pins.
+// an internal review cfg-validator-07 + profile-02 — additive pins.
 
 #[test]
 fn rewrite_shadowed_by_global_record_byte_for_byte() {

@@ -279,10 +279,12 @@ fn list_subtitle(app: &App, rows: &[NodeRow]) -> String {
 
 fn render_table(f: &mut Frame, area: Rect, app: &mut App, rows: &[NodeRow]) {
     let constraints = [
-        Constraint::Min(11),
-        Constraint::Min(15),
+        Constraint::Min(8),
+        // `255.255.255.255:65535`, the longest IPv4 endpoint.
+        Constraint::Length(21),
         Constraint::Length(10),
-        Constraint::Length(12),
+        // `standalone`; 10, not 12, so a 46-cell list pane (120x40) shows `10.10.1.13:8053` whole.
+        Constraint::Length(10),
     ];
     let columns = crate::tui::ui::table_column_rects(area, &constraints, 1, 0);
     let active = match app.nodes.sort {
@@ -300,12 +302,14 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App, rows: &[NodeRow]) {
         Cell::from(title).style(theme::table_heading_style(column == active))
     }))
     .style(theme::table_heading_style(false));
+    let fit =
+        |value: &str, column: usize| crate::tui::text::fit(value, columns[column].width as usize);
     let table_rows = rows.iter().map(|row| {
         Row::new(vec![
-            Cell::from(row.name.clone()),
-            Cell::from(address(row.endpoint)),
-            Cell::from(row.role.map(role_label).unwrap_or("unknown")),
-            Cell::from(Span::styled(row.status.clone(), status_style(row))),
+            Cell::from(fit(&row.name, 0)),
+            Cell::from(fit(&endpoint_cell(row.endpoint), 1)),
+            Cell::from(fit(row.role.map(role_label).unwrap_or("unknown"), 2)),
+            Cell::from(Span::styled(fit(&row.status, 3), status_style(row))),
         ])
     });
     let selected = app
@@ -470,6 +474,10 @@ fn detail_lines(app: &App, row: &NodeRow, width: u16) -> Vec<Line<'static>> {
                 ),
             ));
         }
+        // The lines `warden node status` prints as "Problem:".
+        for problem in control_status_for_display(app).map_or(&[][..], |c| &c.runtime_problems) {
+            lines.push(kv("Problem", problem.clone()));
+        }
     }
     lines.push(Line::default());
     lines.push(crate::tui::modal_form::section_rule(
@@ -502,6 +510,11 @@ pub(crate) fn information(app: &App) -> crate::tui::detail_panel::Information {
         row.map(|row| detail_lines(app, row, 72))
             .unwrap_or_else(|| vec![Line::from("No matching nodes")]),
     )
+}
+
+/// The table cell: the endpoint without the scheme (the card says "Nodes HTTPS").
+fn endpoint_cell(endpoint: Option<std::net::SocketAddr>) -> String {
+    endpoint.map_or_else(|| "unavailable".into(), |endpoint| endpoint.to_string())
 }
 
 fn address(endpoint: Option<std::net::SocketAddr>) -> String {

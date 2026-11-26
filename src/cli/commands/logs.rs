@@ -70,6 +70,8 @@ pub async fn run_logs(
             file_state: _,
             next_cursor: _,
             cursor_stale: _,
+            oldest_kept: _,
+            rows_cut_before: _,
         } => entries,
         IpcResponse::Error { message } => anyhow::bail!("{message}"),
         _ => anyhow::bail!("unexpected response"),

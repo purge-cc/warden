@@ -1,18 +1,24 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Request, Response, StatusCode};
 use axum::Router;
 use tokio::sync::mpsc;
 
+use crate::cluster::corpus::{CorpusManifest, CorpusStore};
 use crate::cluster::dto::{
     ActiveArtifactAck, ArtifactIdentity, HeartbeatV2Response, ManifestResponse,
 };
 use crate::cluster::manifest::{Manifest, ObjectRef, Requirements, RuleRequirements};
+use crate::cluster::node_control::{
+    ActivePairProvider, ActivePolicyCorpus, NodeController, NodeListenerControl, NodeListenerSpec,
+};
+use crate::cluster::observe::ClusterObserve;
 use crate::config::atomic_write::{hardened_atomic_write, AtomicWriteOpts};
 
 const HEARTBEAT: &str = "/api/cluster/v2/heartbeat";
@@ -36,6 +42,7 @@ struct Replies {
     heartbeat: Vec<u8>,
     manifest: Vec<u8>,
     object: Vec<u8>,
+    stall_objects: bool,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
@@ -52,6 +59,7 @@ impl Replies {
             .unwrap(),
             manifest: manifest_delivery(manifest),
             object: POLICY.to_vec(),
+            stall_objects: false,
             requests: Arc::default(),
         }
     }
@@ -69,6 +77,9 @@ async fn respond(State(replies): State<Replies>, request: Request<Body>) -> Resp
     } else if path.ends_with("/manifest") {
         (StatusCode::OK, replies.manifest)
     } else if path.contains("/objects/") {
+        if replies.stall_objects {
+            std::future::pending::<()>().await;
+        }
         (StatusCode::OK, replies.object)
     } else {
         (StatusCode::NOT_FOUND, Vec::new())
@@ -173,6 +184,171 @@ fn candidate_runtime() -> Arc<crate::operator_rules::PolicyCandidateRuntime> {
     ))
 }
 
+/// A legacy secondary's own file: `upstream` belongs to the replicated policy.
+fn receiver_local_config() -> String {
+    MASTER.replace("[upstream]\nservers = [\"192.0.2.1:53\"]\n", "")
+}
+
+struct NoListeners;
+
+#[async_trait]
+impl NodeListenerControl for NoListeners {
+    async fn prepare(&self, _spec: NodeListenerSpec) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn retire(&self, _endpoint: std::net::SocketAddr) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+struct NoPair;
+
+#[async_trait]
+impl ActivePairProvider for NoPair {
+    fn active_pair(&self) -> Option<ActivePolicyCorpus> {
+        None
+    }
+
+    async fn enrollment_pair(&self) -> anyhow::Result<ActivePolicyCorpus> {
+        anyhow::bail!("this fixture has no published pair")
+    }
+
+    async fn verified_pair(&self) -> anyhow::Result<Option<ActivePolicyCorpus>> {
+        Ok(None)
+    }
+}
+
+const SETUP_ERROR: &str = "node replication credential or pinned TLS setup unavailable";
+
+/// Run the real poll loop for a secondary whose master cannot be read yet.
+fn spawn_unreadable_secondary(
+    master: PathBuf,
+    peer: String,
+    observe: Arc<ClusterObserve>,
+    reload_tx: mpsc::Sender<Option<u32>>,
+) -> tokio::task::JoinHandle<()> {
+    hardened_atomic_write(&master, b"schema_version =", AtomicWriteOpts::default()).unwrap();
+    let (restart, _receiver) = crate::cluster::managed_restart::channel(1);
+    let controller = NodeController::new(
+        master.clone(),
+        Arc::new(NoListeners),
+        restart,
+        Arc::new(NoPair),
+    );
+    tokio::spawn(super::run(
+        master,
+        reload_tx,
+        peer,
+        "fixture-token".into(),
+        Duration::from_millis(20),
+        None,
+        observe,
+        None,
+        None,
+        candidate_runtime(),
+        controller,
+    ))
+}
+
+async fn wait_for(what: &str, condition: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// A master that cannot be read makes `modern_membership` answer `true`, so a
+/// legacy node starts on the credential branch. The later ticks must read the
+/// membership again and sync on the legacy branch, with no restart.
+#[tokio::test]
+async fn failed_transport_setup_syncs_on_a_later_tick_without_a_restart() {
+    let (policy, objects) = applicable_artifact();
+    let mut replies = Replies::for_manifest(&policy);
+    replies.object = objects[&policy.policy_toml.sha256].to_vec();
+    let requests = Arc::clone(&replies.requests);
+    let peer = Peer::start(replies).await;
+    let (_root, master) = receiver();
+    let observe = Arc::new(ClusterObserve::new_secondary(None, peer.url.clone(), 45));
+    let (reload_tx, mut reload_rx) = mpsc::channel(1);
+    let poll = spawn_unreadable_secondary(
+        master.clone(),
+        peer.url.clone(),
+        Arc::clone(&observe),
+        reload_tx,
+    );
+
+    wait_for("the setup failure", || {
+        observe.load_sync().last_error.as_deref() == Some(SETUP_ERROR)
+    })
+    .await;
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(!poll.is_finished());
+
+    hardened_atomic_write(
+        &master,
+        receiver_local_config().as_bytes(),
+        AtomicWriteOpts::default(),
+    )
+    .unwrap();
+    let reload = tokio::time::timeout(Duration::from_secs(30), reload_rx.recv())
+        .await
+        .expect("the later tick requests a reload");
+    assert_eq!(reload, Some(None));
+    let ledger = crate::cluster::apply::load_persisted(&master)
+        .unwrap()
+        .expect("the later tick persists the artifact");
+    assert_eq!(ledger.manifest.artifact_hash, policy.artifact_hash);
+    assert!(requests
+        .lock()
+        .unwrap()
+        .contains(&format!("POST {HEARTBEAT}")));
+    wait_for("an error past setup", || {
+        observe
+            .load_sync()
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("ArtifactActivationPending"))
+    })
+    .await;
+
+    drop(reload_rx);
+    tokio::time::timeout(Duration::from_secs(30), poll)
+        .await
+        .expect("a closed reload channel stops the poll loop")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_transport_setup_stops_when_the_reload_channel_closes() {
+    let (_root, master) = receiver();
+    let observe = Arc::new(ClusterObserve::new_secondary(
+        None,
+        "http://127.0.0.1:9".into(),
+        45,
+    ));
+    let (reload_tx, reload_rx) = mpsc::channel(1);
+    let poll = spawn_unreadable_secondary(
+        master,
+        "http://127.0.0.1:9".into(),
+        Arc::clone(&observe),
+        reload_tx,
+    );
+    wait_for("the setup failure", || {
+        observe.load_sync().last_error.as_deref() == Some(SETUP_ERROR)
+    })
+    .await;
+
+    drop(reload_rx);
+    tokio::time::timeout(Duration::from_secs(30), poll)
+        .await
+        .expect("a closed reload channel stops the setup retry")
+        .unwrap();
+}
+
 async fn rejected_without_policy_change(replies: Replies, expected_error: &str) -> Vec<String> {
     let requests = Arc::clone(&replies.requests);
     let peer = Peer::start(replies).await;
@@ -229,6 +405,56 @@ async fn capability_rejection_does_not_fall_back_to_legacy_or_change_policy() {
     replies.heartbeat = b"ArtifactCapabilityMismatch".to_vec();
     let requests = rejected_without_policy_change(replies, "artifact heartbeat HTTP 426").await;
     assert_eq!(requests, [format!("POST {HEARTBEAT}")]);
+}
+
+async fn heartbeat_failure_text(body: Vec<u8>) -> String {
+    let mut replies = Replies::for_manifest(&manifest());
+    replies.heartbeat_status = StatusCode::SERVICE_UNAVAILABLE;
+    replies.heartbeat = body;
+    let peer = Peer::start(replies).await;
+    let (_root, master) = receiver();
+    let (reload_tx, _reload_rx) = mpsc::channel(1);
+    super::poll_once_v2(
+        &reqwest::Client::builder().no_proxy().build().unwrap(),
+        &peer.url,
+        "fixture-token",
+        &master,
+        &reload_tx,
+        &mut None,
+        None,
+        None,
+        None,
+        &candidate_runtime(),
+    )
+    .await
+    .unwrap_err()
+    .to_string()
+}
+
+#[tokio::test]
+async fn heartbeat_failure_keeps_the_reason_the_primary_sent() {
+    assert_eq!(
+        heartbeat_failure_text(b"ArtifactPublicationPending".to_vec()).await,
+        "artifact heartbeat HTTP 503 Service Unavailable: ArtifactPublicationPending"
+    );
+}
+
+#[tokio::test]
+async fn heartbeat_failure_reason_reaches_the_error_without_control_characters() {
+    assert_eq!(
+        heartbeat_failure_text(b" Pending\x1b[31m\tretry\x07\n".to_vec()).await,
+        "artifact heartbeat HTTP 503 Service Unavailable: Pending\u{FFFD}[31m\u{FFFD}retry\u{FFFD}"
+    );
+}
+
+#[tokio::test]
+async fn heartbeat_failure_without_a_usable_reason_keeps_the_bare_status() {
+    for body in [Vec::new(), b" \r\n".to_vec(), vec![b'x'; 1025]] {
+        assert_eq!(
+            heartbeat_failure_text(body).await,
+            "artifact heartbeat HTTP 503 Service Unavailable"
+        );
+    }
 }
 
 #[tokio::test]
@@ -302,6 +528,456 @@ async fn object_size_and_digest_failures_leave_policy_unmodified() {
                     desired.artifact_hash, desired.policy_toml.sha256
                 ),
             ]
+        );
+    }
+}
+
+const CORPUS_BODY: &[u8] = b"blocked.example\n";
+
+/// A modern secondary at rest: policy applied, corpus installed and active, and
+/// the live proof of that pair recorded.
+struct SettledNode {
+    _root: tempfile::TempDir,
+    master: PathBuf,
+    store: CorpusStore,
+    corpus: CorpusManifest,
+    observe: ClusterObserve,
+}
+
+async fn settled_node() -> SettledNode {
+    let (root, master) = receiver();
+    let local = receiver_local_config();
+    hardened_atomic_write(&master, local.as_bytes(), AtomicWriteOpts::default()).unwrap();
+    let (policy, objects) = applicable_artifact();
+    let (reload_tx, _reload_rx) = mpsc::channel(1);
+    crate::cluster::apply::apply_artifact(
+        &master,
+        policy.clone(),
+        objects,
+        &reload_tx,
+        candidate_runtime(),
+    )
+    .await
+    .unwrap();
+    hardened_atomic_write(
+        &master,
+        modern_config(&local).as_bytes(),
+        AtomicWriteOpts::default(),
+    )
+    .unwrap();
+
+    let artifact = ArtifactIdentity::from(&policy);
+    let corpus = corpus_of(&artifact, CORPUS_BODY, 1_800_000_000);
+    let store = CorpusStore::open(&master).unwrap();
+    let mut stage = store.stage(&corpus.sources[0].body).unwrap();
+    stage.write_chunk(CORPUS_BODY).unwrap();
+    stage.finish(&store).unwrap();
+    store.install_manifest(&corpus).unwrap();
+    store.mark_active(&corpus.generation, &artifact).unwrap();
+    let observe = ClusterObserve::new_secondary(None, "https://primary.example.test".into(), 45);
+    observe.record_active_pair(artifact, corpus.generation.clone());
+    SettledNode {
+        _root: root,
+        master,
+        store,
+        corpus,
+        observe,
+    }
+}
+
+fn modern_config(local: &str) -> String {
+    format!(
+        "{local}membership_version = 1\ncluster_id = \"11111111-1111-4111-8111-111111111111\"\nprimary_node_id = \"22222222-2222-4222-8222-222222222222\"\nprimary_cert_fingerprint = \"{}\"\n[node]\nid = \"33333333-3333-4333-8333-333333333333\"\n",
+        "a".repeat(64)
+    )
+}
+
+fn corpus_of(artifact: &ArtifactIdentity, body: &[u8], fetched_at: i64) -> CorpusManifest {
+    let source = super::corpus_transport_tests::manifest(body, fetched_at)
+        .sources
+        .remove(0);
+    CorpusManifest::new(artifact.clone(), vec![source], Vec::new()).unwrap()
+}
+
+/// A primary that offers `corpus` and answers an object GET with [`CORPUS_BODY`].
+fn offering(corpus: &CorpusManifest) -> Replies {
+    let mut replies = Replies::for_manifest(&manifest());
+    replies.heartbeat = serde_json::to_vec(&HeartbeatV2Response {
+        desired: corpus.artifact.clone(),
+        active_acknowledged: false,
+        desired_corpus: Some(corpus.generation.clone()),
+        corpus_acknowledged: false,
+    })
+    .unwrap();
+    replies.manifest = serde_json::to_vec(corpus).unwrap();
+    replies.object = CORPUS_BODY.to_vec();
+    replies
+}
+
+/// One poll of a modern node. Without a resolver no poll converges, so each one
+/// ends in an error past the corpus step.
+async fn poll_modern(
+    node: &SettledNode,
+    peer: &Peer,
+    observe: Option<&ClusterObserve>,
+) -> anyhow::Error {
+    let (reload_tx, _reload_rx) = mpsc::channel(1);
+    super::poll_once_v2_observed(
+        &reqwest::Client::builder().no_proxy().build().unwrap(),
+        &peer.url,
+        "fixture-token",
+        &node.master,
+        &reload_tx,
+        &mut None,
+        None,
+        None,
+        None,
+        &candidate_runtime(),
+        observe,
+    )
+    .await
+    .unwrap_err()
+}
+
+fn corpus_requests(requests: &Mutex<Vec<String>>) -> Vec<String> {
+    let requests = requests.lock().unwrap();
+    requests
+        .iter()
+        .filter(|request| request.contains("/corpus/"))
+        .cloned()
+        .collect()
+}
+
+fn corpus_object_request(corpus: &CorpusManifest) -> String {
+    format!(
+        "GET /api/cluster/v2/corpus/objects/{}",
+        corpus.sources[0].body.sha256
+    )
+}
+
+const CORPUS_MANIFEST_REQUEST: &str = "GET /api/cluster/v2/corpus/manifest";
+
+/// The fetch runs while `desired` is stale, because a skip there would leave it
+/// stale for good and the node would never acknowledge. The identical next poll
+/// then finds the pair settled: with its object gone, a poll that opened it
+/// would ask the primary for it or fail on the verification.
+#[tokio::test]
+async fn poll_stops_touching_the_corpus_once_the_pair_is_settled() {
+    let node = settled_node().await;
+    let replaced = corpus_of(&node.corpus.artifact, CORPUS_BODY, 1_800_000_060);
+    drop(node.store.record_desired(&replaced).unwrap());
+    let replies = offering(&node.corpus);
+    let requests = Arc::clone(&replies.requests);
+    let peer = Peer::start(replies).await;
+
+    let error = poll_modern(&node, &peer, Some(&node.observe)).await;
+    assert!(
+        error.to_string().contains("ArtifactActivationPending"),
+        "the fetched corpus must commit before the convergence check: {error:#}"
+    );
+    assert_eq!(corpus_requests(&requests), [CORPUS_MANIFEST_REQUEST]);
+    let generation = Some(node.corpus.generation.clone());
+    assert_eq!(node.store.pair_state().unwrap().desired, generation);
+
+    let object = node
+        .store
+        .object_path(&node.corpus.sources[0].body.sha256)
+        .unwrap();
+    std::fs::remove_file(object).unwrap();
+    let error = poll_modern(&node, &peer, Some(&node.observe)).await;
+    assert_eq!(corpus_requests(&requests), [CORPUS_MANIFEST_REQUEST]);
+    assert!(
+        error.to_string().contains("ArtifactActivationPending"),
+        "the convergence check must still run: {error:#}"
+    );
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            format!("POST {HEARTBEAT}"),
+            CORPUS_MANIFEST_REQUEST.to_owned(),
+            format!("POST {HEARTBEAT}"),
+        ]
+    );
+}
+
+/// `pair.json` survives a restart and the live proof does not, so a boot poll
+/// keeps the full path and repairs a damaged object.
+#[tokio::test]
+async fn poll_without_a_live_proof_keeps_the_full_path_on_a_settled_pair() {
+    let node = settled_node().await;
+    let replies = offering(&node.corpus);
+    let requests = Arc::clone(&replies.requests);
+    let peer = Peer::start(replies).await;
+    let body = &node.corpus.sources[0].body;
+    std::fs::remove_file(node.store.object_path(&body.sha256).unwrap()).unwrap();
+
+    poll_modern(&node, &peer, None).await;
+    assert_eq!(
+        corpus_requests(&requests),
+        [
+            CORPUS_MANIFEST_REQUEST.to_owned(),
+            corpus_object_request(&node.corpus)
+        ]
+    );
+    assert!(node.store.has_object(body));
+}
+
+#[tokio::test]
+async fn poll_installs_a_new_generation() {
+    let node = settled_node().await;
+    let next = CorpusManifest::new(node.corpus.artifact.clone(), Vec::new(), Vec::new()).unwrap();
+    let replies = offering(&next);
+    let requests = Arc::clone(&replies.requests);
+    let peer = Peer::start(replies).await;
+
+    let error = poll_modern(&node, &peer, Some(&node.observe)).await;
+    assert!(
+        error.to_string().contains("CorpusActivationPending"),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(corpus_requests(&requests), [CORPUS_MANIFEST_REQUEST]);
+    let pair = node.store.pair_state().unwrap();
+    assert_eq!(pair.persisted, Some(next.generation));
+    assert_eq!(pair.active, Some(node.corpus.generation.clone()));
+}
+
+/// The list-only path: the policy is the same, so the store's pointer still
+/// names the active generation, which passes. The new generation lists a
+/// source the local config does not have, and must not install.
+#[tokio::test]
+async fn poll_refuses_a_new_generation_the_local_config_cannot_take() {
+    let node = settled_node().await;
+    let admitted =
+        CorpusManifest::new(node.corpus.artifact.clone(), Vec::new(), Vec::new()).unwrap();
+    node.store.install_manifest(&admitted).unwrap();
+    node.store
+        .mark_active(&admitted.generation, &admitted.artifact)
+        .unwrap();
+    let next = corpus_of(&node.corpus.artifact, CORPUS_BODY, 1_800_000_060);
+    let peer = Peer::start(offering(&next)).await;
+
+    let error = poll_modern(&node, &peer, Some(&node.observe)).await;
+    assert!(
+        error.to_string().contains("CorpusSourcePlanMismatch"),
+        "unexpected error: {error:#}"
+    );
+    let pair = node.store.pair_state().unwrap();
+    assert_eq!(pair.persisted, Some(admitted.generation.clone()));
+    assert_eq!(pair.active, Some(admitted.generation.clone()));
+    assert_eq!(pair.desired, Some(next.generation));
+    let pointed = node
+        .store
+        .manifest_for_artifact(&admitted.artifact.artifact_hash)
+        .unwrap();
+    assert_eq!(pointed, admitted);
+}
+
+/// The preflight reads the manifest in hand, so the identity check stands
+/// at the fetch: a manifest for the same hash and another policy epoch.
+#[tokio::test]
+async fn poll_refuses_a_generation_of_another_policy_identity() {
+    let node = settled_node().await;
+    let mut other = node.corpus.artifact.clone();
+    other.policy_epoch += 1;
+    let next = corpus_of(&other, CORPUS_BODY, 1_800_000_060);
+    let mut replies = offering(&next);
+    replies.heartbeat = serde_json::to_vec(&HeartbeatV2Response {
+        desired: node.corpus.artifact.clone(),
+        active_acknowledged: false,
+        desired_corpus: Some(next.generation.clone()),
+        corpus_acknowledged: false,
+    })
+    .unwrap();
+    let peer = Peer::start(replies).await;
+
+    let error = poll_modern(&node, &peer, Some(&node.observe)).await;
+    assert!(
+        error.to_string().contains("CorpusArtifactIdentityMismatch"),
+        "unexpected error: {error:#}"
+    );
+    let pair = node.store.pair_state().unwrap();
+    assert_eq!(pair.persisted, Some(node.corpus.generation.clone()));
+}
+
+/// A new artifact has no pointer until its corpus is prepared, and the apply
+/// path of a modern node finds its manifest through that first pointer.
+#[tokio::test]
+async fn apply_finds_the_prepared_manifest_of_a_new_artifact() {
+    let (_root, master) = receiver();
+    hardened_atomic_write(
+        &master,
+        modern_config(&receiver_local_config()).as_bytes(),
+        AtomicWriteOpts::default(),
+    )
+    .unwrap();
+    let (policy, objects) = applicable_artifact();
+    let artifact = ArtifactIdentity::from(&policy);
+    let store = CorpusStore::open(&master).unwrap();
+    let corpus = CorpusManifest::new(artifact, Vec::new(), Vec::new()).unwrap();
+    store.prepare_manifest(&corpus).unwrap();
+
+    let (reload_tx, _reload_rx) = mpsc::channel(1);
+    crate::cluster::apply::apply_artifact(
+        &master,
+        policy,
+        objects,
+        &reload_tx,
+        candidate_runtime(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store.pair_state().unwrap().persisted,
+        Some(corpus.generation)
+    );
+}
+
+#[tokio::test]
+async fn poll_still_refuses_a_primary_without_a_corpus() {
+    let node = settled_node().await;
+    let mut replies = offering(&node.corpus);
+    replies.heartbeat = serde_json::to_vec(&HeartbeatV2Response {
+        desired: node.corpus.artifact.clone(),
+        active_acknowledged: false,
+        desired_corpus: None,
+        corpus_acknowledged: false,
+    })
+    .unwrap();
+    let peer = Peer::start(replies).await;
+
+    let error = poll_modern(&node, &peer, Some(&node.observe)).await;
+    assert!(
+        error.to_string().starts_with(
+            "CorpusPrimaryUnavailable: the primary has no list corpus for its current policy"
+        ),
+        "unexpected error: {error:#}"
+    );
+}
+
+/// The body of `corpus` never arrives, so this runs until it is dropped.
+async fn stalled_fetch(master: &Path, peer: &Peer, corpus: &CorpusManifest) -> anyhow::Result<()> {
+    super::fetch_corpus(
+        &reqwest::Client::builder().no_proxy().build().unwrap(),
+        &peer.url,
+        "fixture-token",
+        master,
+        &corpus.artifact,
+        &corpus.generation,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn stalling_primary(corpus: &CorpusManifest) -> (Peer, Arc<Mutex<Vec<String>>>) {
+    let mut replies = offering(corpus);
+    replies.stall_objects = true;
+    let requests = Arc::clone(&replies.requests);
+    (Peer::start(replies).await, requests)
+}
+
+/// Dropping the stalled attempt leaves no partial object and no held lease: the
+/// abandoned candidate goes as soon as `desired` moves off it.
+#[tokio::test]
+async fn bootstrap_serves_the_local_pair_when_the_primary_stalls() {
+    let node = settled_node().await;
+    let next = corpus_of(&node.corpus.artifact, b"new.example\n", 1_800_000_060);
+    let (peer, requests) = stalling_primary(&next).await;
+
+    let served = tokio::time::timeout(
+        Duration::from_secs(30),
+        super::bootstrap_within(
+            &node.master,
+            stalled_fetch(&node.master, &peer, &next),
+            Duration::from_secs(2),
+        ),
+    )
+    .await
+    .expect("the deadline bounds a stalling primary")
+    .unwrap();
+    assert_eq!(served.generation, node.corpus.generation);
+    assert!(corpus_requests(&requests).contains(&corpus_object_request(&next)));
+
+    let pair = node.store.pair_state().unwrap();
+    assert_eq!(pair.persisted, Some(node.corpus.generation.clone()));
+    assert_eq!(pair.desired, Some(next.generation.clone()));
+    let object = node
+        .store
+        .object_path(&next.sources[0].body.sha256)
+        .unwrap();
+    let objects = object.parent().unwrap();
+    let staged = std::fs::read_dir(objects)
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with(".stage-")
+        })
+        .count();
+    assert_eq!(staged, 0);
+    let candidate = objects
+        .parent()
+        .unwrap()
+        .join("candidates")
+        .join(&next.generation);
+    assert!(candidate.exists());
+    drop(node.store.record_desired(&node.corpus).unwrap());
+    assert!(!candidate.exists());
+}
+
+#[tokio::test]
+async fn bootstrap_without_a_local_pair_waits_for_a_stalling_primary() {
+    let (_root, master) = receiver();
+    let (policy, _objects) = applicable_artifact();
+    let next = corpus_of(&ArtifactIdentity::from(&policy), CORPUS_BODY, 1_800_000_000);
+    let (peer, _requests) = stalling_primary(&next).await;
+
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            super::bootstrap_within(
+                &master,
+                stalled_fetch(&master, &peer, &next),
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .is_err(),
+        "boot neither returns nor fails while the attempt runs"
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_returns_the_local_pair_after_a_failed_attempt() {
+    let node = settled_node().await;
+    let served = super::bootstrap_within(
+        &node.master,
+        async { Err(anyhow::anyhow!("primary refused")) },
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    assert_eq!(served.generation, node.corpus.generation);
+}
+
+/// The same error whether the attempt fails before the deadline or after it.
+#[tokio::test]
+async fn bootstrap_without_a_local_pair_reports_both_causes() {
+    for delay in [Duration::ZERO, Duration::from_millis(300)] {
+        let (_root, master) = receiver();
+        let error = super::bootstrap_within(
+            &master,
+            async move {
+                tokio::time::sleep(delay).await;
+                Err(anyhow::anyhow!("primary refused"))
+            },
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("primary corpus acquisition failed: primary refused")
+                && text.contains("CorpusBootstrapPending"),
+            "{text}"
         );
     }
 }

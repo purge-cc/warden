@@ -7,7 +7,7 @@
 //! lost the discovery surface for the screen they were working on — and
 //! got it back only when some *poll* happened to clear the message,
 //! which on six of eleven leaves is never. See
-//! `_docs/features/tui_notification_surface_v1.md` §1 (B1, B2).
+//! the design notes §1 (B1, B2).
 //!
 //! The fix is to move the message, not to shorten it. The toast is an
 //! overlay inside the tab-content rect — the same `Clear`-over-a-small-

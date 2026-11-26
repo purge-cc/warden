@@ -21,6 +21,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use purge_warden::config::settings::ClientConfig;
 use purge_warden::ipc::protocol::{DevicePatch, IpcCommand, ProfileUpdatePatch, TrackingPatch};
+use purge_warden::mcp::approval_wire::Via;
 
 /// Minimal `ClientConfig` for `DeviceAdd` construction. `ClientConfig`
 /// only derives `Default` under `#[cfg(test)]` in the lib crate, which
@@ -50,6 +51,7 @@ fn ipc_command_action_names_are_frozen() {
         (
             IpcCommand::Query {
                 domain: "example.test".into(),
+                client_ip: None,
             },
             "query",
         ),
@@ -171,6 +173,24 @@ fn ipc_command_action_names_are_frozen() {
             },
             "daemon.logs",
         ),
+        // The operator's approval of agent plans.
+        (IpcCommand::AgentPending, "agent.pending"),
+        (
+            IpcCommand::AgentApprove {
+                id: "p1".into(),
+                plan_hash: "h".into(),
+                via: Via::Cli,
+            },
+            "agent.approve",
+        ),
+        (
+            IpcCommand::AgentReject {
+                id: "p1".into(),
+                via: Via::Tui,
+            },
+            "agent.reject",
+        ),
+        (IpcCommand::AgentJournal { before: None }, "agent.journal"),
         // §4.11-4: ReadOnly cluster status verb; only exists under the
         // `cluster` feature (so its pin is feature-gated to match).
         #[cfg(feature = "cluster")]
@@ -178,9 +198,9 @@ fn ipc_command_action_names_are_frozen() {
     ];
 
     #[cfg(not(feature = "cluster"))]
-    let expected_len = 23;
+    let expected_len = 27;
     #[cfg(feature = "cluster")]
-    let expected_len = 24;
+    let expected_len = 28;
     assert_eq!(
         cases.len(),
         expected_len,

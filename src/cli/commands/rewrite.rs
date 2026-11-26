@@ -33,6 +33,7 @@ use super::target::{
 use crate::config::loader::load_config_for_schema_under_guard;
 use crate::config::schema::TARGET_SCHEMA_VERSION_V5;
 use crate::config::write_lock::{acquire_for_write, ConfigWriteLock};
+use crate::policy_write::RewriteOp;
 
 // ── Frozen strings ────────────────────────────────────────────────────
 
@@ -194,9 +195,14 @@ pub(crate) fn add_inner_locked(
         None => find_profile_target_file_locked(guard, config_path, profile_id)?,
     };
 
+    let op = RewriteOp::Add {
+        from: spec.from.clone(),
+        to: spec.to.clone(),
+        profile: profile_id.to_string(),
+        match_subdomains: spec.match_subdomains,
+    };
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
-    let inserted = append_profile_rule(&mut doc, profile_id, spec)?;
-    if !inserted {
+    if op.stage(&mut doc)? == 0 {
         return Ok(AddOutcome::NoOp);
     }
     write_value_validated_locked(guard, config_path, &target_path, &doc)?;
@@ -279,8 +285,12 @@ pub(crate) fn remove_inner_locked(
         .filter(|r| r.from.eq_ignore_ascii_case(&canonical_from))
         .collect();
 
+    let op = RewriteOp::Remove {
+        from: canonical_from.clone(),
+        profile: profile_id.to_string(),
+    };
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
-    let n_dropped = drop_profile_rules(&mut doc, profile_id, &canonical_from)?;
+    let n_dropped = op.stage(&mut doc)?;
     if n_dropped == 0 {
         return Ok(RemoveOutcome::NotFound);
     }
@@ -442,6 +452,33 @@ fn profile_state_from_config(
         p.local_records.clone(),
         cfg.local_dns.records.clone(),
     ))
+}
+
+impl RewriteOp {
+    /// Applies the operation to `doc`, the member that holds the profile.
+    /// Returns the rules added or dropped; `0` means an add found the same
+    /// rule already there, or a remove found none, and the caller writes
+    /// nothing.
+    pub(crate) fn stage(&self, doc: &mut Value) -> anyhow::Result<usize> {
+        match self {
+            Self::Add {
+                from,
+                to,
+                profile,
+                match_subdomains,
+            } => {
+                let spec = RewriteSpec {
+                    from: from.to_ascii_lowercase(),
+                    to: to.to_ascii_lowercase(),
+                    match_subdomains: *match_subdomains,
+                };
+                Ok(usize::from(append_profile_rule(doc, profile, &spec)?))
+            }
+            Self::Remove { from, profile } => {
+                drop_profile_rules(doc, profile, &from.to_ascii_lowercase())
+            }
+        }
+    }
 }
 
 fn append_profile_rule(

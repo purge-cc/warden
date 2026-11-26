@@ -12,6 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use ratatui::Frame;
 
+use crate::tui::agent_state::{self, ActionSource};
 use crate::tui::app::App;
 use crate::tui::jobs::ReadResource;
 use crate::tui::{format, text, theme};
@@ -219,8 +220,11 @@ fn note(value: impl Into<String>, color: Color, width: u16) -> Line<'static> {
     )
 }
 
+/// Cells of a field's label column.
+const FIELD_LABEL: usize = 13;
+
 fn field(area: Rect, label: &str, value: impl Into<String>, color: Color) -> Line<'static> {
-    let label = text::pad(&format!("{label}:"), 13.min(area.width as usize));
+    let label = text::pad(&format!("{label}:"), FIELD_LABEL.min(area.width as usize));
     let budget = (area.width as usize).saturating_sub(text::width(&label));
     Line::from(vec![
         Span::styled(label, Style::default().fg(T.text_muted)),
@@ -280,6 +284,20 @@ pub(crate) fn health_notice(app: &App) -> Option<(String, Color)> {
             issues.push(message);
             color = severity;
         }
+    }
+    // Last on every tab: the operator may be elsewhere when an agent acts.
+    issues.extend(agent_state::header_items(
+        app,
+        time::OffsetDateTime::now_utc(),
+    ));
+    // First and on every tab: the policy in force is not the one on disk.
+    if let Some(line) = app
+        .daemon_status
+        .as_ref()
+        .and_then(|status| status.last_known_good.as_deref())
+    {
+        issues.insert(0, line.to_owned());
+        color = T.error;
     }
     (!issues.is_empty()).then(|| (issues.join(" · "), color))
 }
@@ -440,6 +458,10 @@ fn render_system(buf: &mut Buffer, area: Rect, app: &App) {
             ));
         }
     }
+    if let Some((parts, color)) = agent_row(app, time::OffsetDateTime::now_utc()) {
+        let budget = usize::from(inner.width).saturating_sub(FIELD_LABEL);
+        lines.push(field(inner, "Agents", fitting_parts(&parts, budget), color));
+    }
     if let Some((issue, color)) = protection::issue(app) {
         lines.extend(
             text::wrap(&issue, inner.width as usize)
@@ -448,6 +470,74 @@ fn render_system(buf: &mut Buffer, area: Rect, app: &App) {
         );
     }
     rows(buf, inner, lines);
+}
+
+/// The parts of `parts` that fit `budget` cells joined by ` · `, dropping
+/// whole parts from the end; the first part is kept, cut if it must be.
+fn fitting_parts(parts: &[String], budget: usize) -> String {
+    let mut line = String::new();
+    for part in parts {
+        let next = if line.is_empty() {
+            part.clone()
+        } else {
+            format!("{line} · {part}")
+        };
+        if !line.is_empty() && text::width(&next) > budget {
+            break;
+        }
+        line = next;
+    }
+    line
+}
+
+/// The "Agents" row: parts in priority order, because a narrow row drops
+/// them from the end. While plans wait it says where to answer them, as the
+/// header does. `None` when the daemon reports no agent access.
+fn agent_row(app: &App, now: time::OffsetDateTime) -> Option<(Vec<String>, Color)> {
+    let access = agent_state::access(app)?;
+    let waiting = agent_state::pending(app).map(|page| page.plans.len());
+    let mut warn = waiting.is_some_and(|count| count > 0);
+    let pointer = || agent_state::WAITING_PLANS_HINT.to_owned();
+    // Plans submitted before a disable still wait, so "off" says so too.
+    if !access.enabled {
+        let mut parts = vec!["off".to_owned()];
+        if let Some(count) = waiting.filter(|count| *count > 0) {
+            parts.push(format!("{count} waiting"));
+            parts.push(pointer());
+        }
+        return Some((parts, if warn { T.warning } else { T.text_primary }));
+    }
+    let mut parts = Vec::new();
+    if access.serving == Some(false) {
+        warn = true;
+        parts.push("on (not served)".to_owned());
+    } else {
+        parts.push("on".to_owned());
+    }
+    if access.read_only {
+        parts.push("agents read-only here".to_owned());
+    } else if let Some(count) = waiting {
+        parts.push(format!("{count} waiting"));
+        if count > 0 {
+            parts.push(pointer());
+        }
+    } else if agent_state::pending_error(app).is_some() {
+        warn = true;
+        parts.push("approvals unreadable".to_owned());
+    }
+    let live = access.credentials.iter().filter(|c| !c.expired).count();
+    parts.push(format!("{live} agent{}", if live == 1 { "" } else { "s" }));
+    if let Some(last) = agent_state::last_action(app) {
+        let label = match last.source {
+            ActionSource::Notice => "last action",
+            ActionSource::CredentialUse => "last use",
+        };
+        parts.push(format!(
+            "{label} {}",
+            format_age_short((now - last.at).whole_seconds())
+        ));
+    }
+    Some((parts, if warn { T.warning } else { T.text_primary }))
 }
 
 fn mib(value: Option<u64>) -> String {

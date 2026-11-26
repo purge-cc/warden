@@ -155,6 +155,7 @@ async fn server_handles_query_command() {
 
     let cmd = serde_json::to_string(&IpcCommand::Query {
         domain: "test.com".into(),
+        client_ip: None,
     })
     .unwrap();
     writer
@@ -173,6 +174,7 @@ async fn server_handles_query_command() {
             domain,
             blocked,
             blocked_by,
+            resolution,
         } => {
             assert_eq!(domain, "test.com");
             assert!(blocked, "a missing resolver must fail closed");
@@ -180,6 +182,7 @@ async fn server_handles_query_command() {
                 blocked_by.is_none(),
                 "no resolver has no policy attribution"
             );
+            assert!(resolution.is_none(), "no client was named");
         }
         other => panic!("unexpected response: {other:?}"),
     }
@@ -227,7 +230,7 @@ fn handle_query_attributes_admin_block() {
         &config, compiled,
     )));
 
-    match handle_query("anything.example", &state) {
+    match handle_query("anything.example", None, &state) {
         IpcResponse::QueryResult {
             blocked,
             blocked_by,
@@ -240,7 +243,7 @@ fn handle_query_attributes_admin_block() {
     }
 }
 
-/// rev-2606 api-auth-07-04: the IPC probe validates at the trust
+/// an internal review api-auth-07-04: the IPC probe validates at the trust
 /// boundary like its HTTP twin. Garbage gets the frozen
 /// InvalidArgument wire string (no input echo, no internal detail),
 /// not a meaningless "not blocked" verdict.
@@ -254,7 +257,7 @@ fn handle_query_rejects_invalid_domain() {
         "exa_mple.com",
         "",
     ] {
-        match handle_query(bad, &state) {
+        match handle_query(bad, None, &state) {
             IpcResponse::Error { message } => {
                 assert_eq!(
                     message,
@@ -272,7 +275,7 @@ fn handle_query_rejects_invalid_domain() {
 #[test]
 fn handle_query_accepts_valid_domain() {
     let state = test_state();
-    match handle_query("Example.COM.", &state) {
+    match handle_query("Example.COM.", None, &state) {
         IpcResponse::QueryResult { domain, .. } => {
             assert_eq!(domain, "example.com");
         }
@@ -781,6 +784,18 @@ async fn handle_connection_refuses_none_peer_uid() {
     );
 }
 
+/// The kernel names the peer at accept, and its login uid is read then.
+#[tokio::test]
+async fn the_accepted_peer_carries_its_pid_and_login_uid() {
+    let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+    let peer = peer_uid(&a).unwrap();
+    assert_eq!(peer.pid, Some(std::process::id()));
+    assert_eq!(
+        peer.login_uid,
+        crate::mcp::ipc_verbs::login_uid(std::process::id())
+    );
+}
+
 #[test]
 fn current_euid_matches_libc_geteuid() {
     // §4.32 P0: trivial smoke that `current_euid()` returns the
@@ -860,7 +875,7 @@ async fn bind_socket_removes_stale_socket() {
     assert!(sock_path.exists());
 }
 
-/// rev-2606 api-auth-07-05: a parent directory bind_socket CREATES
+/// an internal review api-auth-07-05: a parent directory bind_socket CREATES
 /// must land at 0o700 regardless of umask (was `0o777 & ~umask`).
 #[tokio::test]
 async fn bind_socket_fresh_parent_dir_is_0o700() {
@@ -909,6 +924,7 @@ fn test_state() -> DaemonState {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -929,7 +945,7 @@ fn test_state() -> DaemonState {
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             ListManagerEndpoint::EmptyStable,
         )),
@@ -940,6 +956,9 @@ fn test_state() -> DaemonState {
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     }
 }
 
@@ -953,6 +972,7 @@ fn test_state_with_token(token_plaintext: &str) -> DaemonState {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -975,7 +995,7 @@ fn test_state_with_token(token_plaintext: &str) -> DaemonState {
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             ListManagerEndpoint::EmptyStable,
         )),
@@ -986,6 +1006,9 @@ fn test_state_with_token(token_plaintext: &str) -> DaemonState {
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     }
 }
 
@@ -1314,7 +1337,99 @@ async fn force_refresh_returns_the_actor_snapshot_for_every_disposition() {
     }
 }
 
-// --- Sprint 37 QL2: handle_query_logs status fields ---
+#[tokio::test]
+async fn start_force_list_refresh_returns_at_acceptance_and_frees_its_waiter() {
+    use crate::lists::manager::{ListManagerCommand, ListManagerCommandDisposition};
+
+    for disposition in [
+        ListManagerCommandDisposition::Started,
+        ListManagerCommandDisposition::JoinedInFlight,
+        ListManagerCommandDisposition::Queued,
+        ListManagerCommandDisposition::CoalescedQueued,
+    ] {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let waiters = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut state = test_state_with_token("token");
+        state.list_cmd_tx = Arc::new(arc_swap::ArcSwap::from_pointee(
+            ListManagerEndpoint::Running {
+                sender: tx,
+                waiters: Arc::clone(&waiters),
+            },
+        ));
+        // The manager accepts and then holds the completion sender open, as
+        // it does while the refresh runs.
+        let manager = tokio::spawn(async move {
+            let Some(ListManagerCommand::ForceRefresh {
+                accepted,
+                completion,
+            }) = rx.recv().await
+            else {
+                panic!("the call must enqueue a force refresh");
+            };
+            accepted.send(disposition).unwrap();
+            completion
+        });
+        let started = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            start_force_list_refresh(&state),
+        )
+        .await
+        .expect("the call must not wait for the refresh to end");
+        assert_eq!(started, Ok(disposition));
+        assert_eq!(waiters.available_permits(), 1, "the waiter slot is free");
+        let completion = manager.await.unwrap();
+        let late = crate::lists::manager::ForceRefreshCompletion {
+            snapshot: force_refresh_snapshot(1),
+            max_total_domains: None,
+        };
+        assert!(completion.send(late).is_err(), "nobody waits for it");
+    }
+}
+
+#[tokio::test]
+async fn start_force_list_refresh_says_why_it_did_not_start() {
+    // No manager and no registry.
+    let state = test_state_with_token("token");
+    assert_eq!(
+        start_force_list_refresh(&state).await,
+        Err(IpcError::ListManagerUnavailable)
+    );
+
+    // No source configured: the registry shows the cleared cycle.
+    let mut state = test_state_with_token("token");
+    let registry = Arc::new(ListStatusRegistry::new(&[]));
+    state.list_statuses = Some(Arc::clone(&registry));
+    assert_eq!(
+        start_force_list_refresh(&state).await,
+        Ok(crate::lists::manager::ListManagerCommandDisposition::Started)
+    );
+    assert_eq!(
+        registry.cycle().outcome,
+        Some(crate::lists::status::CycleOutcome::ClearedNoSources)
+    );
+
+    state.list_cmd_tx = Arc::new(arc_swap::ArcSwap::from_pointee(
+        ListManagerEndpoint::Transitioning,
+    ));
+    assert_eq!(
+        start_force_list_refresh(&state).await,
+        Err(IpcError::ListManagerUnavailable)
+    );
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    state.list_cmd_tx = Arc::new(arc_swap::ArcSwap::from_pointee(
+        ListManagerEndpoint::Running {
+            sender: tx,
+            waiters: Arc::new(tokio::sync::Semaphore::new(0)),
+        },
+    ));
+    assert_eq!(
+        start_force_list_refresh(&state).await,
+        Err(IpcError::ListRefreshBusy)
+    );
+}
+
+// --- an earlier release: handle_query_logs status fields ---
 
 fn test_state_with_query_log(
     log_path: &std::path::Path,
@@ -1334,6 +1449,7 @@ fn test_state_with_query_log(
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: None,
+        query_load: Default::default(),
         stats: Some(engine),
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -1354,7 +1470,7 @@ fn test_state_with_query_log(
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             ListManagerEndpoint::EmptyStable,
         )),
@@ -1365,6 +1481,9 @@ fn test_state_with_query_log(
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     }
 }
 
@@ -1809,6 +1928,179 @@ fn tracking_stats_cache_rate_excludes_blocked_from_denominator() {
     }
 }
 
+#[test]
+fn tracking_stats_report_failed_lookups() {
+    let stats = Arc::new(StatsEngine::new(
+        &crate::config::settings::TrackingConfig::default(),
+    ));
+    stats.record_query(
+        "10.0.0.1".parse().unwrap(),
+        "down.example",
+        None,
+        None,
+        hickory_proto::rr::RecordType::A,
+        false,
+        false,
+        None,
+    );
+    stats.record_failed_lookup();
+    let state = DaemonState {
+        stats: Some(stats),
+        ..test_state()
+    };
+
+    let IpcResponse::TrackingStats {
+        queries_failed,
+        hourly,
+        daily,
+        ..
+    } = handle_tracking_stats(&state)
+    else {
+        panic!("expected TrackingStats");
+    };
+    assert_eq!(queries_failed, 1);
+    assert_eq!(hourly.iter().map(|b| b.failed).sum::<u64>(), 1);
+    assert_eq!(daily.iter().map(|b| b.failed).sum::<u64>(), 1);
+}
+
+/// One name gives one number: all three surfaces read the same counters and
+/// leave blocked queries out of the cache rate.
+#[tokio::test]
+async fn api_status_metrics_and_the_status_reply_give_one_cache_rate() {
+    use axum::extract::State;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::Ordering;
+
+    let api = crate::api::handlers::tests::test_state_with_stats();
+    let engine = api.stats.clone().unwrap();
+    engine.global.total_queries.store(100, Ordering::Relaxed);
+    engine.global.total_blocked.store(60, Ordering::Relaxed);
+    engine.global.total_cache_hits.store(30, Ordering::Relaxed);
+
+    let status = crate::api::handlers::get_status(State(api.clone()))
+        .await
+        .into_response();
+    let status = axum::body::to_bytes(status.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
+
+    let metrics = crate::api::handlers::metrics(State(api))
+        .await
+        .into_response();
+    let metrics = axum::body::to_bytes(metrics.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let metrics = String::from_utf8(metrics.to_vec()).unwrap();
+
+    let state = DaemonState {
+        stats: Some(engine),
+        ..test_state()
+    };
+    let IpcResponse::TrackingStats { cache_hit_rate, .. } = handle_tracking_stats(&state) else {
+        panic!("expected TrackingStats");
+    };
+
+    assert_eq!(cache_hit_rate, 75.0);
+    assert_eq!(status["cache_hit_rate"], cache_hit_rate);
+    assert!(
+        metrics.contains("purge_warden_cache_hit_ratio 75.00\n"),
+        "{metrics}"
+    );
+}
+
+/// The share leaves out what the security checks refused; the stored totals
+/// keep it.
+#[test]
+fn tracking_stats_report_the_block_share_net_of_security_refusals() {
+    let stats = Arc::new(StatsEngine::new(
+        &crate::config::settings::TrackingConfig::default(),
+    ));
+    let client = "10.0.0.1".parse().unwrap();
+    let a = hickory_proto::rr::RecordType::A;
+    for blocked in [false, false, false, true, true] {
+        stats.record_query(client, "x.example", None, None, a, blocked, false, None);
+    }
+    stats.record_security_refusal();
+    let state = DaemonState {
+        stats: Some(stats),
+        ..test_state()
+    };
+
+    let IpcResponse::TrackingStats {
+        queries_total,
+        blocked_total,
+        blocked_pct,
+        blocked_pct_24h,
+        refused_security_total,
+        hourly,
+        daily,
+        ..
+    } = handle_tracking_stats(&state)
+    else {
+        panic!("expected TrackingStats");
+    };
+    assert_eq!((queries_total, blocked_total), (5, 2));
+    assert_eq!(refused_security_total, 1);
+    assert!((blocked_pct - 25.0).abs() < 1e-9, "got {blocked_pct}");
+    assert!(
+        (blocked_pct_24h - 25.0).abs() < 1e-9,
+        "got {blocked_pct_24h}"
+    );
+    assert_eq!(hourly.iter().map(|b| b.refused).sum::<u64>(), 1);
+    assert_eq!(daily.iter().map(|b| b.refused).sum::<u64>(), 1);
+}
+
+/// The since-start lists carry the same 24-hour count as the 24-hour lists,
+/// and a row with no traffic in the window reads 0.
+#[test]
+fn top_lists_carry_their_24_hour_counts() {
+    let stats = Arc::new(StatsEngine::new(
+        &crate::config::settings::TrackingConfig::default(),
+    ));
+    let bit = 3;
+    stats.list_blocked.entry(bit).or_default();
+    stats.list_blocked_hourly.entry(bit).or_default();
+    for blocked in [true, true, false] {
+        stats.record_query(
+            "10.0.0.1".parse().unwrap(),
+            "ads.example",
+            None,
+            None,
+            hickory_proto::rr::RecordType::A,
+            blocked,
+            false,
+            Some(bit),
+        );
+    }
+    stats
+        .top_n
+        .store(Arc::new(crate::tracking::top_n::TopNSnapshot {
+            top_blocked: vec![("ads.example".into(), 9), ("old.example".into(), 5)],
+            top_queried: vec![("ads.example".into(), 9)],
+            top_blocked_lists: vec![(bit, 9)],
+            ..Default::default()
+        }));
+    let state = DaemonState {
+        stats: Some(stats),
+        ..test_state()
+    };
+
+    let IpcResponse::TrackingStats {
+        top_blocked,
+        top_queried,
+        top_blocked_lists,
+        ..
+    } = handle_tracking_stats(&state)
+    else {
+        panic!("expected TrackingStats");
+    };
+    assert_eq!(top_blocked[0].count_24h, 2);
+    assert_eq!(top_blocked[1].count_24h, 0);
+    assert_eq!(top_queried[0].count_24h, 3);
+    assert_eq!(top_blocked_lists[0].count_24h, 2);
+}
+
 /// Build a coalescer whose worker is alive, plus the receiver that
 /// keeps it that way. Dropping the receiver is the only route out of
 /// the worker's loop, so the caller decides which case it wants.
@@ -1816,64 +2108,111 @@ fn coalescer_with_worker(
     window: std::time::Duration,
 ) -> (
     Arc<crate::ipc::ReloadCoalescer>,
-    tokio::sync::mpsc::Receiver<Option<u32>>,
+    tokio::sync::mpsc::Receiver<crate::ipc::ReloadBatch>,
 ) {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Option<u32>>(1);
+    let (tx, rx) = tokio::sync::mpsc::channel::<crate::ipc::ReloadBatch>(1);
     let coalescer = Arc::new(crate::ipc::ReloadCoalescer::with_window(tx, window));
     let _worker = coalescer.clone().spawn_worker();
     (coalescer, rx)
 }
 
+/// Drive one `Reload` through a live coalescer whose next batch the
+/// stand-in signal loop answers with `reply`, or holds unanswered.
+async fn reload_answered_with(reply: Option<crate::ipc::ReloadReply>) -> IpcResponse {
+    let (coalescer, mut rx) = coalescer_with_worker(std::time::Duration::from_millis(20));
+    let mut state = test_state();
+    state.reload_coalescer = Some(coalescer);
+    let signal_loop = tokio::spawn(async move {
+        let batch = rx
+            .recv()
+            .await
+            .expect("the request reaches the signal loop");
+        match reply {
+            Some(reply) => batch.answer(reply),
+            // Longer than the daemon waits, so the wait runs out first.
+            None => tokio::time::sleep(std::time::Duration::from_secs(3600)).await,
+        }
+    });
+    let response = handle_reload(None, &state).await;
+    signal_loop.abort();
+    response
+}
+
+/// The answer says the reload applied only once the signal loop says so.
+#[tokio::test(start_paused = true)]
+async fn reload_answers_ok_once_the_reload_applied() {
+    match reload_answered_with(Some(crate::ipc::ReloadReply::Applied)).await {
+        IpcResponse::Ok { message } => assert_eq!(message, "config reloaded"),
+        other => panic!("expected Ok for an applied reload, got {other:?}"),
+    }
+}
+
+/// A rejected reload reaches the caller with the daemon's reason.
+#[tokio::test(start_paused = true)]
+async fn reload_answers_the_rejection_with_its_reason() {
+    let reason = "reload requires daemon restart for runtime sections: cache";
+    let applied = "API listener not started: cannot read /etc/purge-warden/api.key: denied";
+    match reload_answered_with(Some(crate::ipc::ReloadReply::AppliedWithoutApi(
+        applied.into(),
+    )))
+    .await
+    {
+        IpcResponse::Ok { message } => {
+            assert!(message.starts_with("API listener not started"), "{message}");
+            assert!(!message.contains("/etc/"), "{message}");
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    match reload_answered_with(Some(crate::ipc::ReloadReply::Rejected(reason.into()))).await {
+        IpcResponse::Error { message } => assert_eq!(
+            message,
+            format!(
+                "{}{reason}",
+                crate::ipc::errors::IPC_ERROR_RELOAD_REJECTED_PREFIX
+            )
+        ),
+        other => panic!("expected Error for a rejected reload, got {other:?}"),
+    }
+}
+
+/// A reload still running when the wait runs out is reported as such,
+/// never as applied.
+#[tokio::test(start_paused = true)]
+async fn reload_answers_pending_when_the_outcome_does_not_come() {
+    match reload_answered_with(None).await {
+        IpcResponse::Error { message } => assert_eq!(
+            message,
+            crate::ipc::errors::IPC_ERROR_RELOAD_OUTCOME_PENDING
+        ),
+        other => panic!("expected the pending error, got {other:?}"),
+    }
+}
+
 /// The production path — a coalescer is wired — must be able to
-/// report failure. It could not: `request` returned a bare count, so
-/// `IpcError::ReloadChannelClosed` was structurally unreachable and
-/// every write verb ending in a reload printed success against a
-/// daemon that would never apply it.
-#[tokio::test]
+/// report failure, from the first request into a dying worker on.
+/// Before, `request` returned a bare count and every write verb ending
+/// in a reload printed success against a daemon that would never apply
+/// it.
+#[tokio::test(start_paused = true)]
 async fn reload_reports_failure_once_the_coalescer_worker_is_gone() {
     let window = std::time::Duration::from_millis(20);
     let (coalescer, rx) = coalescer_with_worker(window);
     let mut state = test_state();
     state.reload_coalescer = Some(coalescer.clone());
 
-    // Kill the worker: drop the receiver, then let one request drive
-    // it through a failing send.
+    // Kill the worker: drop the receiver. The first request drives it
+    // through a failing send, the second finds it gone.
     drop(rx);
-    assert!(matches!(
-        handle_reload(None, &state).await,
-        IpcResponse::Ok { .. }
-    ));
-    tokio::time::sleep(window * 5).await;
-
-    match handle_reload(None, &state).await {
-        IpcResponse::Error { message } => assert_eq!(
-            message,
-            crate::ipc::errors::IPC_ERROR_RELOAD_CHANNEL_CLOSED,
-            "the refusal must reach the operator as the existing \
-             reload-channel error, not a new string"
-        ),
-        other => panic!("expected Error once the worker is gone, got {other:?}"),
-    }
-}
-
-/// Positive control for the test above. A `request` wired to refuse
-/// unconditionally would satisfy it; this pins that a live worker
-/// still queues.
-#[tokio::test]
-async fn reload_still_queues_while_the_coalescer_worker_lives() {
-    let window = std::time::Duration::from_millis(20);
-    let (coalescer, _rx) = coalescer_with_worker(window);
-    let mut state = test_state();
-    state.reload_coalescer = Some(coalescer);
-
-    match handle_reload(None, &state).await {
-        IpcResponse::Ok { message } => {
-            assert!(
-                message.contains("reload queued"),
-                "expected the queued message, got: {message}"
-            );
+    for attempt in ["first", "second"] {
+        match handle_reload(None, &state).await {
+            IpcResponse::Error { message } => assert_eq!(
+                message,
+                crate::ipc::errors::IPC_ERROR_RELOAD_CHANNEL_CLOSED,
+                "{attempt}: the refusal must reach the operator as the \
+                 existing reload-channel error, not a new string"
+            ),
+            other => panic!("{attempt}: expected Error once the worker is gone, got {other:?}"),
         }
-        other => panic!("expected Ok from a live coalescer, got {other:?}"),
     }
 }
 
@@ -1902,6 +2241,66 @@ async fn admin_rejected_when_no_token_configured() {
     let state = Arc::new(test_state());
     let resp = dispatch_command(IpcCommand::Shutdown { token: None }, None, &state).await;
     assert!(matches!(resp, IpcResponse::Error { .. }));
+}
+
+/// The daemon uid skips the token for the approval verbs and a reload
+/// only: a device verb from it still needs the token none is set for.
+#[tokio::test]
+async fn a_device_verb_from_the_daemon_uid_needs_the_admin_token() {
+    let state = Arc::new(test_state());
+    let cmd = IpcCommand::DeviceRemove {
+        name: "tv".into(),
+        token: None,
+    };
+    let reply = dispatch_command(cmd, Some(state.daemon_uid), &state).await;
+    assert_eq!(reply, ipc_error(IpcError::NoTokenConfigured));
+}
+
+/// The approval verbs carry no token, so only the daemon uid gets past
+/// the gate with them, with or without an admin token set.
+#[tokio::test]
+async fn approval_verbs_pass_the_gate_only_from_the_daemon_uid() {
+    use crate::mcp::approval_wire::Via;
+    let no_agent_access = "agent access is not running on this daemon";
+    let no_journal = "the daemon cannot read its journal now; read its log";
+    for state in [test_state(), test_state_with_token("ps_correctvalue")] {
+        // Each verb with the answer it gives once past the gate.
+        let verbs = [
+            (IpcCommand::AgentPending, no_agent_access),
+            (
+                IpcCommand::AgentApprove {
+                    id: "p1".into(),
+                    plan_hash: "h".into(),
+                    via: Via::Cli,
+                },
+                no_agent_access,
+            ),
+            (
+                IpcCommand::AgentReject {
+                    id: "p1".into(),
+                    via: Via::Cli,
+                },
+                no_agent_access,
+            ),
+            (IpcCommand::AgentJournal { before: None }, no_journal),
+        ];
+        for (verb, past_the_gate) in verbs {
+            for uid in [None, Some(state.daemon_uid.wrapping_add(1))] {
+                let reply = dispatch_command(verb.clone(), uid, &state).await;
+                assert!(
+                    matches!(&reply, IpcResponse::Error { message } if message != past_the_gate),
+                    "{reply:?}"
+                );
+            }
+            let reply = dispatch_command(verb, Some(state.daemon_uid), &state).await;
+            assert_eq!(
+                reply,
+                IpcResponse::Error {
+                    message: past_the_gate.into()
+                }
+            );
+        }
+    }
 }
 
 /// Daemon has a token configured, but the client didn't attach one.
@@ -1980,6 +2379,60 @@ async fn mutating_accepted_when_token_correct() {
     }
 }
 
+/// The reply says where the kept log starts, for the reader to tell a
+/// thin answer from a quiet network.
+#[tokio::test]
+async fn query_logs_reply_says_where_the_kept_log_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("query.log");
+    let row = crate::tracking::query_log::QueryLogEntry {
+        timestamp: "2026-06-10T12:00:00.5Z".into(),
+        client_ip: "192.0.2.1".parse().unwrap(),
+        client_name: None,
+        domain: "row.example".into(),
+        query_type: "A".into(),
+        result: "ALLOWED".into(),
+        response_time_us: 100,
+        cname_chain_via: None,
+        rewrote_from: None,
+    };
+    std::fs::write(&log, serde_json::to_string(&row).unwrap() + "\n").unwrap();
+    let state = test_state_with_query_log(&log, dir.path(), true);
+    let read = || {
+        let req = crate::ipc::protocol::QueryLogRequest {
+            limit: 1,
+            ..Default::default()
+        };
+        handle_query_logs(&state, req)
+    };
+    let IpcResponse::QueryLogs {
+        oldest_kept,
+        rows_cut_before,
+        ..
+    } = read().await
+    else {
+        panic!("expected query logs");
+    };
+    assert_eq!(oldest_kept.as_deref(), Some("2026-06-10T12:00:00.5Z"));
+    assert_eq!(rows_cut_before, None);
+
+    // The default limit is 7 files for a date: `.7` is the top suffix.
+    let cut = crate::tracking::query_log::QueryLogEntry {
+        timestamp: "2026-06-09T12:00:00Z".into(),
+        ..row
+    };
+    let line = serde_json::to_string(&cut).unwrap() + "\n";
+    std::fs::write(dir.path().join("query.log.2026-06-09.1"), &line).unwrap();
+    std::fs::write(dir.path().join("query.log.2026-06-09.7"), &line).unwrap();
+    let IpcResponse::QueryLogs {
+        rows_cut_before, ..
+    } = read().await
+    else {
+        panic!("expected query logs");
+    };
+    assert_eq!(rows_cut_before.as_deref(), Some("2026-06-09T12:00:00Z"));
+}
+
 /// Admin command with the correct token is authorized. QueryLogs
 /// fails early on missing stats engine, but the failure must not be
 /// an auth failure.
@@ -2014,7 +2467,7 @@ async fn admin_accepted_when_token_correct() {
     }
 }
 
-// --- Sprint 22: GetAllDevices ---
+// --- an earlier release: GetAllDevices ---
 
 /// GetAllDevices is ReadOnly — no token required even when one is
 /// configured. Footgun escape path depends on this: the operator
@@ -2065,6 +2518,7 @@ async fn get_all_clients_empty_view_on_zero_clients() {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: Some(profiles),
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -2085,7 +2539,7 @@ async fn get_all_clients_empty_view_on_zero_clients() {
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             ListManagerEndpoint::EmptyStable,
         )),
@@ -2096,6 +2550,9 @@ async fn get_all_clients_empty_view_on_zero_clients() {
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     });
 
     let resp = dispatch_command(IpcCommand::GetAllDevices, None, &state).await;
@@ -2195,6 +2652,7 @@ async fn get_all_clients_splits_mapped_and_unmapped() {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: Some(profiles),
+        query_load: Default::default(),
         stats: Some(stats),
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -2215,7 +2673,7 @@ async fn get_all_clients_splits_mapped_and_unmapped() {
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             ListManagerEndpoint::EmptyStable,
         )),
@@ -2226,6 +2684,9 @@ async fn get_all_clients_splits_mapped_and_unmapped() {
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     });
 
     let resp = dispatch_command(IpcCommand::GetAllDevices, None, &state).await;
@@ -2424,6 +2885,7 @@ fn test_state_with_config_path(
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -2446,7 +2908,7 @@ fn test_state_with_config_path(
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             ListManagerEndpoint::EmptyStable,
         )),
@@ -2457,6 +2919,9 @@ fn test_state_with_config_path(
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     };
     (state, reload_rx)
 }
@@ -3077,13 +3542,12 @@ servers = ["192.0.2.1:53"]
 
 /// Clearing `network_name` while the patch also (re)asserts
 /// `network_name_wildcard = true` collides with the validator's
-/// wildcard-without-name mutex (`0edbd49d`) — the wildcard flag is a
-/// plain bool on `DevicePatch` (no "clear" state), so a form that
-/// always resends its current buffer value, as Task 10's
-/// `edit_patch_from` does, ends up asking for a name-less wildcard.
-/// This documents the resulting behavior at the IPC layer rather
-/// than papering over it: the staged write is validator-refused and
-/// the on-disk row is untouched (not partially written).
+/// wildcard-without-name mutex — the wildcard flag is a plain bool on
+/// `DevicePatch` (no "clear" state). The TUI patch carries only the
+/// fields that changed, so it no longer sends this pair; this pins the
+/// daemon's refusal for a client that does: the staged write is
+/// validator-refused and the on-disk row is untouched (not partially
+/// written).
 #[tokio::test]
 async fn device_update_clear_name_with_wildcard_still_set_is_validator_refused() {
     let initial = r#"
@@ -3185,6 +3649,7 @@ fn two_group_dto() -> super::super::protocol::MappedDeviceDto {
         hourly_queries: Vec::new(),
         hourly_blocked: None,
         unfiltered: false,
+        mac_drop: None,
     }
 }
 
@@ -3268,6 +3733,181 @@ async fn tui_edit_of_a_two_group_device_keeps_both_memberships_in_the_file() {
     assert!(reload_rx.try_recv().is_ok());
 }
 
+/// A TUI rename of a device that is pinned by MAC only and takes its
+/// profile from a group. The row the form opens on lists the group's
+/// profile and an address seen on the network; the file must gain
+/// neither as a direct profile or a fixed address.
+#[tokio::test]
+async fn tui_rename_of_a_group_device_writes_no_profile_and_no_ip() {
+    const CONFIG: &str = r#"
+schema_version = 5
+
+[profiles.default]
+display_name = "Default"
+
+[profiles.kids]
+display_name = "Kids"
+
+[[groups]]
+id = "kids"
+display_name = "Kids"
+profile = "kids"
+priority = 1
+
+[[devices]]
+id = "edo-laptop"
+display_name = "edo-laptop"
+mac = "AA:BB:CC:DD:EE:FF"
+groups = ["kids"]
+
+[upstream]
+servers = ["192.0.2.1:53"]
+"#;
+    let (_dir, path) = client_mutation_temp_config(CONFIG, "group-rename");
+    let (state, _reload_rx) = test_state_with_config_path("tok-gr", path.clone());
+    let state = Arc::new(state);
+
+    let dto = super::super::protocol::MappedDeviceDto {
+        ip: "192.0.2.7".into(),
+        profile: "kids".into(),
+        groups: vec!["kids".into()],
+        ..two_group_dto()
+    };
+    let mut form = crate::tui::edit_form_from(&dto);
+    form.name = "dwe-thinkpad".into();
+    let patch = crate::tui::device_update_patch(&form).expect("form must parse");
+
+    let cmd = IpcCommand::DeviceUpdate {
+        name: "edo-laptop".into(),
+        patch,
+        token: Some("tok-gr".into()),
+    };
+    let resp = dispatch_command(cmd, None, &state).await;
+    assert!(matches!(resp, IpcResponse::Ok { .. }), "got {resp:?}");
+
+    let row = raw_device(&path, "edo-laptop");
+    assert!(
+        !row.contains_key("profile"),
+        "the group's profile must not become a direct one: {row:?}"
+    );
+    assert!(
+        !row.contains_key("ip"),
+        "an address seen on the network must not become a fixed one: {row:?}"
+    );
+    assert_eq!(
+        row.get("display_name").and_then(|v| v.as_str()),
+        Some("dwe-thinkpad")
+    );
+    let groups: Vec<&str> = row
+        .get("groups")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(groups, ["kids"]);
+}
+
+/// A TUI Edit that empties a network name the file still marks as a
+/// wildcard sends only the clear: the form does not send the wildcard
+/// because its buffer did not change. The daemon refuses it, since a
+/// wildcard needs a name, and the row on disk stays as it was.
+#[tokio::test]
+async fn tui_edit_that_empties_a_wildcard_network_name_is_refused_and_the_row_stays() {
+    const CONFIG: &str = r#"
+schema_version = 5
+
+[profiles.default]
+display_name = "Default"
+
+[[devices]]
+id = "edo-laptop"
+display_name = "edo-laptop"
+ip = "192.168.1.42"
+profile = "default"
+network_name = "desktop-1"
+network_name_wildcard = true
+
+[upstream]
+servers = ["192.0.2.1:53"]
+"#;
+    let (_dir, path) = client_mutation_temp_config(CONFIG, "tui-clear-wildcard-name");
+    let (state, mut reload_rx) = test_state_with_config_path("tok-cw", path.clone());
+    let state = Arc::new(state);
+    let before = raw_device(&path, "edo-laptop");
+
+    let dto = super::super::protocol::MappedDeviceDto {
+        mac: None,
+        groups: Vec::new(),
+        network_name: Some("desktop-1".into()),
+        network_name_wildcard: true,
+        ..two_group_dto()
+    };
+    let mut form = crate::tui::edit_form_from(&dto);
+    form.network_name.clear();
+    let patch = crate::tui::device_update_patch(&form).expect("form must parse");
+    assert_eq!(
+        patch,
+        super::super::protocol::DevicePatch {
+            network_name: Some(None),
+            ..Default::default()
+        }
+    );
+
+    let cmd = IpcCommand::DeviceUpdate {
+        name: "edo-laptop".into(),
+        patch,
+        token: Some("tok-cw".into()),
+    };
+    match dispatch_command(cmd, None, &state).await {
+        IpcResponse::Error { message } => {
+            assert_eq!(message, crate::ipc::errors::IPC_ERROR_VALIDATION_FAILED)
+        }
+        other => panic!("expected the validator refusal, got {other:?}"),
+    }
+    assert_eq!(
+        raw_device(&path, "edo-laptop"),
+        before,
+        "a refused write must leave the row as it was"
+    );
+    assert!(
+        reload_rx.try_recv().is_err(),
+        "a refused write reloads nothing"
+    );
+}
+
+/// A TUI Edit that drops one of two group memberships sends the whole
+/// list; the file keeps exactly the remaining one and nothing else on the
+/// row changes.
+#[tokio::test]
+async fn tui_edit_of_one_group_membership_stores_the_new_list() {
+    let (_dir, path) = client_mutation_temp_config(TWO_GROUP_CONFIG, "tui-one-group");
+    let (state, mut reload_rx) = test_state_with_config_path("tok-og", path.clone());
+    let state = Arc::new(state);
+    let before = raw_device(&path, "edo-laptop");
+
+    let mut form = crate::tui::edit_form_from(&two_group_dto());
+    form.groups = "phones".into();
+    let patch = crate::tui::device_update_patch(&form).expect("form must parse");
+    assert_eq!(patch.groups, Some(vec!["phones".to_string()]));
+
+    let cmd = IpcCommand::DeviceUpdate {
+        name: "edo-laptop".into(),
+        patch,
+        token: Some("tok-og".into()),
+    };
+    let resp = dispatch_command(cmd, None, &state).await;
+    assert!(matches!(resp, IpcResponse::Ok { .. }), "got {resp:?}");
+
+    let mut after = raw_device(&path, "edo-laptop");
+    assert_eq!(
+        after.remove("groups"),
+        Some(toml::Value::Array(vec!["phones".into()]))
+    );
+    let mut before = before;
+    before.remove("groups");
+    assert_eq!(after, before, "only the membership changed");
+    assert!(reload_rx.try_recv().is_ok());
+}
+
 #[tokio::test]
 async fn client_update_some_none_clears_nullable_field() {
     // Wire-level `Some(None)` distinguishes "explicitly clear" from
@@ -3336,7 +3976,7 @@ async fn client_update_unknown_name_returns_friendly_error() {
                 "error must name the missing client: {message}"
             );
             assert!(
-                message.contains("warden device list"),
+                message.contains("list the devices"),
                 "error must hint at how to discover existing names: {message}"
             );
         }
@@ -3497,7 +4137,7 @@ async fn client_remove_unknown_name_returns_friendly_error() {
                 "error must name missing client: {message}"
             );
             assert!(
-                message.contains("warden device list"),
+                message.contains("list the devices"),
                 "error must hint at how to discover names: {message}"
             );
         }
@@ -3632,6 +4272,7 @@ fn test_state_with_resolver(
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: Some(resolver),
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -3654,7 +4295,7 @@ fn test_state_with_resolver(
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             ListManagerEndpoint::EmptyStable,
         )),
@@ -3665,19 +4306,22 @@ fn test_state_with_resolver(
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     };
     (state, reload_rx)
 }
 
 #[tokio::test]
 async fn client_promote_happy_path_pins_arp_mac() {
-    // Sprint S44 (this commit) retires the Sprint 35 CS1 stub: the
+    // Sprint S44 (this commit) retires the an earlier release CS1 stub: the
     // IPC mutation handlers are now v1-native via the entity API
     // (resolve_target_file + upsert_id_keyed + validate_or_revert).
     // DevicePromote against a v1 master succeeds, the new device
     // is appended (master has no devices.d/ in this fixture so the
     // entry lands in the master itself), and the reload channel
-    // fires. The previous test that asserted Sprint-35-style
+    // fires. The previous test that asserted an earlier release-style
     // refusal is inverted here.
     let initial = r#"
 schema_version = 5
@@ -3744,7 +4388,7 @@ async fn client_promote_rejects_when_arp_has_no_entry() {
     // must be refused with the "wait for ARP" hint, NOT silently
     // succeed with mac=None — that would break the MAC-pin
     // requirement and reintroduce the IP-only-identification
-    // foot-gun documented in CLAUDE.md.
+    // foot-gun documented in the project rules.
     let (_dir, path) = client_mutation_temp_config(
         "schema_version = 5\n\n[profiles.default]\ndisplay_name = \"Default\"\n\n[upstream]\nservers = [\"192.0.2.1:53\"]\n",
         "promote-no-arp",
@@ -3845,7 +4489,7 @@ async fn client_promote_requires_admin_token() {
     assert!(matches!(resp, IpcResponse::Error { .. }));
 }
 
-// ── Sprint 38 QLP5: TrackingConfigUpdate ────────────────
+// ── an earlier release: TrackingConfigUpdate ────────────────
 
 fn tracking_v1_master() -> String {
     r#"
@@ -4042,6 +4686,7 @@ fn test_state_with_list_statuses() -> DaemonState {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -4062,7 +4707,7 @@ fn test_state_with_list_statuses() -> DaemonState {
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             ListManagerEndpoint::EmptyStable,
         )),
@@ -4073,6 +4718,9 @@ fn test_state_with_list_statuses() -> DaemonState {
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     }
 }
 
@@ -4383,6 +5031,34 @@ async fn empty_boot_registry_exposes_a_reload_added_source_over_ipc() {
 }
 
 #[tokio::test]
+async fn status_carries_the_health_model() {
+    use crate::health::HealthLevel;
+    use crate::lists::readiness::ReadinessGate;
+    use crate::lists::status::ListStatusRegistry;
+
+    let registry = Arc::new(ListStatusRegistry::new(&[]));
+    let signals = registry.health();
+    signals.filter_gate.set(ReadinessGate::new(true)).unwrap();
+    signals
+        .copy_refresh_failed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut state = test_state();
+    state.list_statuses = Some(registry);
+
+    let resp = dispatch_command(IpcCommand::Status, None, &Arc::new(state)).await;
+    let IpcResponse::Status {
+        health: Some(health),
+        ..
+    } = resp
+    else {
+        panic!("expected Status with health, got {resp:?}");
+    };
+    assert_eq!(health.level, HealthLevel::Degraded);
+    assert_eq!(health.reasons[0].code, "copy_refresh_failed");
+    assert!(!health.reasons[0].sentence.is_empty());
+}
+
+#[tokio::test]
 async fn blocklist_stats_substring_fallback_resolves() {
     // Operator types `"ads"` (no exact / no slug match) — the
     // case-insensitive substring fallback hits `privacy/ads`.
@@ -4643,6 +5319,7 @@ fn test_state_with_local_records_hits() -> DaemonState {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -4663,7 +5340,7 @@ fn test_state_with_local_records_hits() -> DaemonState {
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             ListManagerEndpoint::EmptyStable,
         )),
@@ -4674,6 +5351,9 @@ fn test_state_with_local_records_hits() -> DaemonState {
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     }
 }
 
@@ -5831,7 +6511,7 @@ async fn migration_fence_maps_all_seven_acquisition_failures_without_writing_or_
                 client: c55_client("added", "192.0.2.99"),
                 token: Some("fence".into()),
             },
-            crate::ipc::errors::IPC_ERROR_CONFIG_READ_FAILED,
+            crate::ipc::errors::IPC_ERROR_CONFIG_UNWRITABLE,
         ),
         (
             IpcCommand::DeviceUpdate {
@@ -5839,14 +6519,14 @@ async fn migration_fence_maps_all_seven_acquisition_failures_without_writing_or_
                 patch: Default::default(),
                 token: Some("fence".into()),
             },
-            crate::ipc::errors::IPC_ERROR_TARGET_SCAN_FAILED,
+            crate::ipc::errors::IPC_ERROR_CONFIG_UNWRITABLE,
         ),
         (
             IpcCommand::DeviceRemove {
                 name: "device".into(),
                 token: Some("fence".into()),
             },
-            crate::ipc::errors::IPC_ERROR_TARGET_SCAN_FAILED,
+            crate::ipc::errors::IPC_ERROR_CONFIG_UNWRITABLE,
         ),
         (
             IpcCommand::TrackingConfigUpdate {
@@ -5856,7 +6536,7 @@ async fn migration_fence_maps_all_seven_acquisition_failures_without_writing_or_
                 },
                 token: Some("fence".into()),
             },
-            crate::ipc::errors::IPC_ERROR_CONFIG_READ_FAILED,
+            crate::ipc::errors::IPC_ERROR_CONFIG_UNWRITABLE,
         ),
         (
             IpcCommand::ProfileCreate {
@@ -5864,7 +6544,7 @@ async fn migration_fence_maps_all_seven_acquisition_failures_without_writing_or_
                 display_name: "Created".into(),
                 token: Some("fence".into()),
             },
-            crate::ipc::errors::IPC_ERROR_TARGET_SCAN_FAILED,
+            crate::ipc::errors::IPC_ERROR_CONFIG_UNWRITABLE,
         ),
         (
             IpcCommand::ProfileUpdate {
@@ -5872,14 +6552,14 @@ async fn migration_fence_maps_all_seven_acquisition_failures_without_writing_or_
                 patch: Default::default(),
                 token: Some("fence".into()),
             },
-            crate::ipc::errors::IPC_ERROR_TARGET_SCAN_FAILED,
+            crate::ipc::errors::IPC_ERROR_CONFIG_UNWRITABLE,
         ),
         (
             IpcCommand::ProfileDelete {
                 id: "profile".into(),
                 token: Some("fence".into()),
             },
-            crate::ipc::errors::IPC_ERROR_TARGET_SCAN_FAILED,
+            crate::ipc::errors::IPC_ERROR_CONFIG_UNWRITABLE,
         ),
     ];
 
@@ -5893,6 +6573,59 @@ async fn migration_fence_maps_all_seven_acquisition_failures_without_writing_or_
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         assert!(reload_rx.try_recv().is_err());
     }
+}
+
+/// A config lock error reaches the client as that error's own text, not
+/// the generic unwritable answer, and nothing is written or reloaded. The
+/// lock hook is thread-local, so the handler runs on this thread.
+#[test]
+fn a_refused_config_lock_answers_its_own_text() {
+    use crate::config::write_lock::{with_test_hook, TestEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("config.toml");
+    std::fs::write(&path, c55_master()).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let kept = dir.path().join("kept.toml");
+    let (state, mut reload_rx) = test_state_with_config_path("refused", path.clone());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (hook_root, hook_path, hook_kept) = (root.clone(), path.clone(), kept.clone());
+    let reply = with_test_hook(
+        move |event| {
+            // The root goes away before the lock file is made in it.
+            if event == TestEvent::BeforeMasterCapture && hook_root.exists() {
+                std::fs::rename(&hook_path, &hook_kept).unwrap();
+                std::fs::remove_dir_all(&hook_root).unwrap();
+            }
+        },
+        || {
+            runtime.block_on(dispatch_command(
+                IpcCommand::DeviceAdd {
+                    client: c55_client("added", "192.0.2.99"),
+                    token: Some("refused".into()),
+                },
+                None,
+                &Arc::new(state),
+            ))
+        },
+    );
+
+    assert_eq!(
+        reply,
+        IpcResponse::Error {
+            message: "the config lock failed its safety check; see the daemon log; \
+                      nothing was written"
+                .into()
+        }
+    );
+    assert_eq!(std::fs::read(&kept).unwrap(), before);
+    assert!(!path.exists());
+    assert!(reload_rx.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -5979,6 +6712,52 @@ async fn closed_reload_channel_preserves_the_existing_post_write_split() {
     .contains_key("created"));
 }
 
+/// The installed list map has no masks for a new profile, so its
+/// reload rebuilds the whole map. The reply says so only when a list manager
+/// runs and a reload will come.
+#[tokio::test]
+async fn profile_create_says_when_it_starts_a_full_list_rebuild() {
+    let note = "; the new profile starts a full list rebuild (2 domains), which takes \
+                minutes on a large list set; DNS keeps answering meanwhile";
+    for (running, reload_open, expected) in
+        [(true, true, note), (false, true, ""), (true, false, "")]
+    {
+        let (_dir, path) = client_mutation_temp_config(c55_master(), "rebuild-note");
+        let (mut state, reload_rx) = test_state_with_config_path("note", path);
+        let (list_tx, _list_rx) = tokio::sync::mpsc::channel(1);
+        if running {
+            state.list_cmd_tx = Arc::new(arc_swap::ArcSwap::from_pointee(
+                ListManagerEndpoint::running(list_tx),
+            ));
+        }
+        if !reload_open {
+            drop(reload_rx);
+        }
+        state.filter.swap_blocklist(
+            ["ads.example".into(), "track.example".into()]
+                .into_iter()
+                .collect(),
+        );
+        let response = dispatch_command(
+            IpcCommand::ProfileCreate {
+                id: "created".into(),
+                display_name: "Created".into(),
+                token: Some("note".into()),
+            },
+            None,
+            &Arc::new(state),
+        )
+        .await;
+        assert_eq!(
+            response,
+            IpcResponse::Ok {
+                message: format!("created profile \"created\"{expected}")
+            },
+            "running {running}, reload open {reload_open}"
+        );
+    }
+}
+
 #[test]
 fn mutation_handlers_keep_the_acquire_read_write_drop_reload_fence() {
     let source = include_str!("../socket_server.rs");
@@ -6039,7 +6818,7 @@ fn mutation_handlers_keep_the_acquire_read_write_drop_reload_fence() {
             .unwrap_or(source.len());
         let body = &source[start..end];
         let acquire = body
-            .find("acquire_for_write(config_path)")
+            .find("lock_for_ipc_write(config_path")
             .unwrap_or_else(|| panic!("{name} does not acquire the OS guard"));
         let first_read = body
             .find(read)
@@ -6771,4 +7550,616 @@ async fn forget_list_completion_times_out() {
     .await;
     assert_eq!(response, ipc_error(IpcError::ListForgetCompletionTimeout));
     worker.await.unwrap();
+}
+
+/// A device add that waits for a held config lock leaves the runtime
+/// running: on a one-worker runtime other async work goes on while it
+/// waits, and the add lands once the lock frees.
+#[test]
+fn a_config_lock_wait_leaves_the_runtime_running() {
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+    use std::time::Duration;
+
+    let initial = r#"
+schema_version = 5
+
+[profiles.default]
+display_name = "Default"
+
+[upstream]
+servers = ["192.0.2.1:53"]
+"#;
+    let (_dir, path) = client_mutation_temp_config(initial, "lock-wait");
+    let (state, _reload_rx) = test_state_with_config_path("tok-wait", path.clone());
+    let state = Arc::new(state);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let held = crate::config::write_lock::acquire_for_write(&path).unwrap();
+    let ticks = Arc::new(AtomicU32::new(0));
+    let ticker = runtime.spawn({
+        let ticks = Arc::clone(&ticks);
+        async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                interval.tick().await;
+                ticks.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+    });
+    let add = runtime.spawn({
+        let state = Arc::clone(&state);
+        async move {
+            let command = IpcCommand::DeviceAdd {
+                client: crate::config::settings::ClientConfig {
+                    name: "waiting-laptop".into(),
+                    ip: "192.168.1.78".parse().unwrap(),
+                    profile: "default".into(),
+                    ..Default::default()
+                },
+                token: Some("tok-wait".into()),
+            };
+            dispatch_command(command, Some(state.daemon_uid), &state).await
+        }
+    });
+
+    std::thread::sleep(Duration::from_millis(300));
+    let counted = ticks.load(AtomicOrdering::Relaxed);
+    assert!(
+        counted >= 10,
+        "the ticker counted {counted} while the add waited"
+    );
+    assert!(!add.is_finished(), "the add must wait for the held lock");
+
+    drop(held);
+    let response = runtime.block_on(add).unwrap();
+    assert!(matches!(response, IpcResponse::Ok { .. }), "{response:?}");
+    let devices = load_devices(&path);
+    assert!(
+        devices.iter().any(|d| d.id.as_str() == "waiting-laptop"),
+        "{devices:?}"
+    );
+    ticker.abort();
+}
+
+/// The config the audit tests write to: one profile and one device.
+const AUDITED_CONFIG: &str = r#"
+schema_version = 5
+
+[profiles.default]
+display_name = "Default"
+
+[[devices]]
+id = "laptop"
+display_name = "laptop"
+ip = "192.168.1.42"
+profile = "default"
+
+[upstream]
+servers = ["192.0.2.1:53"]
+"#;
+
+/// A state over a temp config that records to `audit.log` in the same
+/// directory, with a resolver whose identity names the instance `feedface`.
+fn audited_state(
+    suffix: &str,
+    token: &str,
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    DaemonState,
+    tokio::sync::mpsc::Receiver<Option<u32>>,
+) {
+    let (dir, path) = client_mutation_temp_config(AUDITED_CONFIG, suffix);
+    let (mut state, reload_rx) = test_state_with_config_path(token, path);
+    let audit = dir.path().join("audit.log");
+    state.audit = Some(crate::config::audit::AuditWriter::open(audit.clone()).unwrap());
+    let identity = crate::operator_rules::activation::ActivePolicyIdentity {
+        daemon_instance_id: "feedface".into(),
+        ..Default::default()
+    };
+    state.profiles = Some(Arc::new(
+        crate::profiles::ProfileResolver::build_with_policy_identity(
+            &crate::config::schema::ConfigV1::test_scaffold(),
+            &crate::config::custom_list::CustomListStore::new(),
+            identity,
+        ),
+    ));
+    (dir, audit, state, reload_rx)
+}
+
+/// The lines of an audit log, `[]` when it does not exist.
+fn audit_lines(path: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn audited_add(name: &str, ip: &str, token: &str) -> IpcCommand {
+    IpcCommand::DeviceAdd {
+        client: crate::config::settings::ClientConfig {
+            name: name.into(),
+            ip: ip.parse().unwrap(),
+            profile: "default".into(),
+            ..Default::default()
+        },
+        token: Some(token.into()),
+    }
+}
+
+/// Two IPC writes at once give two records, each naming the caller, the
+/// peer pid and its login uid, and its own request id of this daemon
+/// instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_ipc_writes_produce_two_attributable_records() {
+    let (_dir, audit, state, _reload_rx) = audited_state("audit-concurrent", "tok-audit");
+    let login_uid = crate::mcp::ipc_verbs::login_uid(std::process::id());
+    let peer = Some(PeerCred {
+        uid: state.daemon_uid,
+        pid: Some(std::process::id()),
+        login_uid,
+    });
+    let (a, b) = tokio::join!(
+        dispatch_peer(
+            audited_add("audit-a", "192.168.1.81", "tok-audit"),
+            peer,
+            &state
+        ),
+        dispatch_peer(
+            audited_add("audit-b", "192.168.1.82", "tok-audit"),
+            peer,
+            &state
+        ),
+    );
+    assert!(matches!(a, IpcResponse::Ok { .. }), "{a:?}");
+    assert!(matches!(b, IpcResponse::Ok { .. }), "{b:?}");
+
+    let records = audit_lines(&audit);
+    assert_eq!(records.len(), 2, "{records:?}");
+    let actor = format!("uid:{}", state.daemon_uid);
+    for record in &records {
+        assert_eq!(record["event"], "cli_mutation", "{record}");
+        assert_eq!(record["action"], "device.add", "{record}");
+        assert_eq!(record["actor"], actor.as_str(), "{record}");
+        assert_eq!(record["origin"], "ipc", "{record}");
+        assert_eq!(record["peer_pid"], std::process::id(), "{record}");
+        assert_eq!(
+            record["login_uid"],
+            serde_json::json!(login_uid),
+            "{record}"
+        );
+        let request_id = record["request_id"].as_str().unwrap_or_default();
+        assert!(request_id.starts_with("feedface-"), "{record}");
+        assert!(record["post_hash"].is_string(), "{record}");
+        assert_ne!(record["pre_hash"], record["post_hash"], "{record}");
+    }
+    // The counter is process-wide, so only distinctness is pinned.
+    assert_ne!(records[0]["request_id"], records[1]["request_id"]);
+    let targets: std::collections::BTreeSet<_> = records
+        .iter()
+        .map(|record| record["target_id"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        targets,
+        std::collections::BTreeSet::from(["audit-a", "audit-b"])
+    );
+}
+
+/// An IPC write record names what changed, never a value: no token, token
+/// hash, owner or notes reaches the audit log.
+#[tokio::test]
+async fn ipc_write_records_hold_no_token_owner_or_notes() {
+    let token = "token-secret-z";
+    let (_dir, audit, state, _reload_rx) = audited_state("audit-secrets", token);
+    let add = IpcCommand::DeviceAdd {
+        client: crate::config::settings::ClientConfig {
+            name: "secret-laptop".into(),
+            ip: "192.168.1.83".parse().unwrap(),
+            profile: "default".into(),
+            owner: Some("owner-secret-x".into()),
+            notes: Some("notes-secret-y".into()),
+            ..Default::default()
+        },
+        token: Some(token.into()),
+    };
+    let reply = dispatch_command(add, Some(state.daemon_uid), &state).await;
+    assert!(matches!(reply, IpcResponse::Ok { .. }), "{reply:?}");
+    let update = IpcCommand::DeviceUpdate {
+        name: "secret-laptop".into(),
+        patch: super::super::protocol::DevicePatch {
+            owner: Some(Some("owner-secret-w".into())),
+            notes: Some(Some("notes-secret-w".into())),
+            ..Default::default()
+        },
+        token: Some(token.into()),
+    };
+    let reply = dispatch_command(update, Some(state.daemon_uid), &state).await;
+    assert!(matches!(reply, IpcResponse::Ok { .. }), "{reply:?}");
+
+    let raw = std::fs::read_to_string(&audit).unwrap();
+    assert_eq!(raw.lines().count(), 2, "{raw}");
+    let token_hash = crate::auth::token::hash_token(token);
+    for secret in [
+        "owner-secret-x",
+        "notes-secret-y",
+        "owner-secret-w",
+        "notes-secret-w",
+        token,
+        token_hash.as_str(),
+    ] {
+        assert!(
+            !raw.contains(secret),
+            "{secret} reached the audit log: {raw}"
+        );
+    }
+}
+
+/// An IPC device update that sets the opt-out names it in its record, as
+/// `warden device set-unfiltered` does; one that leaves it names nothing.
+#[tokio::test]
+async fn an_ipc_device_update_records_an_unfiltered_change() {
+    let token = "test-unfiltered";
+    let (_dir, audit, state, _reload_rx) = audited_state("audit-unfiltered", token);
+    let uid = Some(state.daemon_uid);
+    let add = audited_add("unfiltered-laptop", "192.168.1.85", token);
+    let reply = dispatch_command(add, uid, &state).await;
+    assert!(matches!(reply, IpcResponse::Ok { .. }), "{reply:?}");
+    let patches = [
+        super::super::protocol::DevicePatch {
+            unfiltered: Some(true),
+            ..Default::default()
+        },
+        super::super::protocol::DevicePatch {
+            department: Some(Some("home".into())),
+            ..Default::default()
+        },
+    ];
+    for patch in patches {
+        let update = IpcCommand::DeviceUpdate {
+            name: "unfiltered-laptop".into(),
+            patch,
+            token: Some(token.into()),
+        };
+        let reply = dispatch_command(update, uid, &state).await;
+        assert!(matches!(reply, IpcResponse::Ok { .. }), "{reply:?}");
+    }
+    let records = audit_lines(&audit);
+    let after: Vec<_> = records
+        .iter()
+        .filter(|record| record["action"] == "device.update")
+        .map(|record| record["fields_after"].clone())
+        .collect();
+    assert_eq!(
+        after,
+        [
+            serde_json::json!("unfiltered=true"),
+            serde_json::Value::Null
+        ],
+        "{records:?}"
+    );
+}
+
+/// A refused IPC write appends nothing; the next write that lands appends
+/// one record.
+#[tokio::test]
+async fn a_refused_ipc_write_writes_no_record() {
+    let (_dir, audit, state, _reload_rx) = audited_state("audit-refused", "tok-refused");
+    let uid = Some(state.daemon_uid);
+    let duplicate = audited_add("laptop", "192.168.1.99", "tok-refused");
+    let reply = dispatch_command(duplicate, uid, &state).await;
+    assert!(matches!(reply, IpcResponse::Error { .. }), "{reply:?}");
+    let tags = IpcCommand::ProfileUpdate {
+        id: "default".into(),
+        patch: super::super::protocol::ProfileUpdatePatch {
+            retired_tags: Some(super::super::protocol::TagsPatch {
+                add: vec!["kids".into()],
+                remove: Vec::new(),
+            }),
+            ..Default::default()
+        },
+        token: Some("tok-refused".into()),
+    };
+    let reply = dispatch_command(tags, uid, &state).await;
+    assert!(matches!(reply, IpcResponse::Error { .. }), "{reply:?}");
+    assert_eq!(audit_lines(&audit), Vec::<serde_json::Value>::new());
+
+    let landed = audited_add("audit-landed", "192.168.1.84", "tok-refused");
+    let reply = dispatch_command(landed, uid, &state).await;
+    assert!(matches!(reply, IpcResponse::Ok { .. }), "{reply:?}");
+    let records = audit_lines(&audit);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["target_id"], "audit-landed");
+}
+
+/// A node lifecycle apply through IPC appends one record naming the caller
+/// and the preview; an apply that fails appends nothing.
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn a_nodes_apply_writes_one_attributable_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"schema_version = 5
+[server]
+default_profile = "default"
+[profiles.default]
+display_name = "Default"
+[upstream]
+servers = ["192.0.2.1:53"]
+"#,
+    )
+    .unwrap();
+    let preview = crate::cluster::lifecycle::preview(
+        &path,
+        crate::cluster::lifecycle::LifecycleRequest::Rename {
+            name: "desk".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut state = test_state();
+    state.config_path = Some(path.clone());
+    state.api_token_hash.store(Arc::new(None));
+    let audit = dir.path().join("audit.log");
+    state.audit = Some(crate::config::audit::AuditWriter::open(audit.clone()).unwrap());
+    let peer = Some(PeerCred {
+        uid: state.daemon_uid,
+        pid: Some(std::process::id()),
+        login_uid: None,
+    });
+    let apply = |preview_id: String| IpcCommand::NodesApply {
+        preview_id,
+        token: None,
+    };
+
+    let reply = dispatch_peer(apply(preview.id.clone()), peer, &state).await;
+    assert!(
+        matches!(reply, IpcResponse::NodesResult { .. }),
+        "{reply:?}"
+    );
+    let records = audit_lines(&audit);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record["event"], "cli_mutation", "{record}");
+    assert_eq!(record["action"], "nodes.apply", "{record}");
+    assert_eq!(record["target_id"], preview.id.as_str(), "{record}");
+    assert_eq!(record["origin"], "ipc", "{record}");
+    let actor = format!("uid:{}", state.daemon_uid);
+    assert_eq!(record["actor"], actor.as_str(), "{record}");
+    assert_eq!(record["peer_pid"], std::process::id(), "{record}");
+
+    let unknown = "01909766-9674-4f34-a930-164caad0db86".to_string();
+    match dispatch_peer(apply(unknown), peer, &state).await {
+        IpcResponse::Error { message } => {
+            assert_eq!(message, IpcError::NodeApplyFailed.operator_message());
+        }
+        other => panic!("unexpected node response: {other:?}"),
+    }
+    assert_eq!(audit_lines(&audit).len(), 1);
+}
+
+/// A revoke applied through IPC shows the member revoked in the cluster status
+/// at once, with no heartbeat or status read after it.
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn a_nodes_apply_revoke_refreshes_the_cluster_status_roster() {
+    use crate::auth::token::generate_token;
+    use crate::cluster::membership::{random_id, MemberState, MembershipStore, SecretString};
+    use crate::config::write_lock::acquire_for_migration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let (local_id, cluster_id, member_id) = (random_id(), random_id(), random_id());
+    std::fs::write(
+        &path,
+        format!(
+            "schema_version = 5\n[node]\nid = {local_id:?}\nname = \"Desk\"\n[server]\ndefault_profile = \"default\"\n[profiles.default]\ndisplay_name = \"Default\"\n[upstream]\nservers = [\"192.0.2.1:53\"]\n[cluster]\nenabled = true\nrole = \"primary\"\nmembership_version = 1\ncluster_id = {cluster_id:?}\nprimary_node_id = {local_id:?}\n"
+        ),
+    )
+    .unwrap();
+    {
+        let guard = acquire_for_migration(&path).unwrap();
+        let mut members =
+            MembershipStore::initialize(&guard, &cluster_id, &local_id, &"a".repeat(64)).unwrap();
+        let now = crate::cluster::membership::now().unwrap();
+        let credential = SecretString(generate_token().0);
+        members
+            .admit_prepared(
+                &random_id(),
+                &member_id,
+                "Office",
+                "192.0.2.20:8053".parse().unwrap(),
+                &credential,
+                now,
+            )
+            .unwrap();
+        let principal = members.authenticate(&credential.0, now).unwrap();
+        members.activate(&principal, now).unwrap();
+    }
+    let mut cluster = crate::cluster::ClusterState::new(
+        crate::config::schema::ClusterRole::Primary,
+        1,
+        String::new(),
+        Vec::new(),
+    );
+    cluster
+        .configure_membership(path.clone(), cluster_id, local_id)
+        .unwrap();
+    let observe = Arc::new(crate::cluster::ClusterObserve::new_primary(
+        None,
+        Arc::new(cluster),
+        45,
+        64,
+    ));
+    observe.refresh_primary_membership().unwrap();
+    let row_state = || match cluster_status_response(Some(&observe), std::time::Instant::now()) {
+        IpcResponse::ClusterStatus { status } => status.members[0].state,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(row_state(), MemberState::Active);
+
+    let preview = crate::cluster::lifecycle::preview(
+        &path,
+        crate::cluster::lifecycle::LifecycleRequest::Revoke { node_id: member_id },
+    )
+    .await
+    .unwrap();
+    let mut state = test_state();
+    state.config_path = Some(path);
+    state.cluster_observe = Some(observe.clone());
+    let peer = Some(PeerCred {
+        uid: state.daemon_uid,
+        pid: Some(std::process::id()),
+        login_uid: None,
+    });
+    let command = IpcCommand::NodesApply {
+        preview_id: preview.id,
+        token: None,
+    };
+    let reply = dispatch_peer(command, peer, &state).await;
+    assert!(
+        matches!(reply, IpcResponse::NodesResult { .. }),
+        "{reply:?}"
+    );
+    assert_eq!(row_state(), MemberState::Revoked);
+}
+
+/// A device add the client gave up on while it waited for the config lock is
+/// reported as a lost reply, and the daemon still writes it once the lock frees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_add_the_client_gave_up_on_is_a_lost_reply_and_still_lands() {
+    use crate::ipc::socket_client::{reply_lost, send_command_with_timeouts, CommandTimeouts};
+    use std::time::Duration;
+
+    let initial = r#"
+schema_version = 5
+
+[profiles.default]
+display_name = "Default"
+
+[upstream]
+servers = ["192.0.2.1:53"]
+"#;
+    let (dir, path) = client_mutation_temp_config(initial, "lost-reply");
+    let (state, _reload_rx) = test_state_with_config_path("tok-lost", path.clone());
+    let sock_path = dir.path().join("lost.sock");
+    let server = spawn_ipc_server(sock_path.clone(), Arc::new(state))
+        .await
+        .unwrap();
+
+    let held = crate::config::write_lock::acquire_for_write(&path).unwrap();
+    let held_at = Instant::now();
+    let command = IpcCommand::DeviceAdd {
+        client: crate::config::settings::ClientConfig {
+            name: "late-laptop".into(),
+            ip: "192.168.1.77".parse().unwrap(),
+            profile: "default".into(),
+            ..Default::default()
+        },
+        token: Some("tok-lost".into()),
+    };
+    let timeouts = CommandTimeouts {
+        connect: Duration::from_secs(1),
+        write: Duration::from_secs(1),
+        read: Duration::from_millis(200),
+    };
+    let err = send_command_with_timeouts(&sock_path, &command, timeouts)
+        .await
+        .unwrap_err();
+    assert!(reply_lost(&err), "{err:#}");
+    // The loader takes the read lock, so look at the bytes while it is held.
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("late-laptop"),
+        "the daemon wrote before the lock was released"
+    );
+
+    tokio::time::sleep(Duration::from_secs(1).saturating_sub(held_at.elapsed())).await;
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !load_devices(&path)
+        .iter()
+        .any(|device| device.id.as_str() == "late-laptop")
+    {
+        assert!(Instant::now() < deadline, "the device never landed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.abort();
+}
+
+fn query_resolution(response: IpcResponse) -> crate::filter::verdict::ClientResolution {
+    match response {
+        IpcResponse::QueryResult {
+            resolution: Some(resolution),
+            ..
+        } => resolution,
+        other => panic!("expected QueryResult with a resolution, got {other:?}"),
+    }
+}
+
+/// A client address that does not parse gets the frozen InvalidArgument
+/// string, like a bad domain.
+#[test]
+fn handle_query_rejects_an_invalid_client_ip() {
+    let state = test_state();
+    for bad in ["tablet", "192.0.2.300", "192.0.2.0/24", "fe80::1%eth0", ""] {
+        match handle_query("example.com", Some(bad), &state) {
+            IpcResponse::Error { message } => {
+                assert_eq!(message, crate::ipc::errors::IPC_ERROR_INVALID_ARGUMENT);
+            }
+            other => panic!("expected Error for {bad:?}, got {other:?}"),
+        }
+    }
+}
+
+/// A named client is placed by the daemon's resolver.
+#[test]
+fn handle_query_resolves_the_named_client() {
+    use crate::config::schema::{ConfigV1, Id, Profile};
+    use crate::profiles::ProfileResolver;
+
+    let mut config = ConfigV1::test_scaffold();
+    config.schema_version = crate::config::schema::TARGET_SCHEMA_VERSION_V5;
+    config.profiles.insert("default".into(), Profile::default());
+    config.server.default_profile = Some(Id::new("default").unwrap());
+    let mut state = test_state();
+    state.profiles = Some(Arc::new(ProfileResolver::build_without_list_bits(
+        &config,
+        &Default::default(),
+    )));
+
+    let resolution = query_resolution(handle_query("example.com", Some("192.0.2.10"), &state));
+    assert_eq!(resolution.client_ip, "192.0.2.10");
+    assert_eq!(resolution.profile.as_deref(), Some("default"));
+    assert_eq!(resolution.refused, None);
+}
+
+/// The source allow list is read on each call, so a reload applies to the
+/// next query without a new `DaemonState`.
+#[test]
+fn handle_query_reads_the_live_allow_list() {
+    use crate::config::cidr::Cidr;
+    use crate::filter::verdict::Refusal;
+
+    let elsewhere = vec![Cidr::parse("10.0.0.0/8").unwrap()];
+    let acl = Arc::new(arc_swap::ArcSwapOption::from_pointee(elsewhere));
+    let mut state = test_state();
+    state.dns_allow_from = Some(Arc::clone(&acl));
+
+    let outside = query_resolution(handle_query("example.com", Some("192.0.2.10"), &state));
+    assert_eq!(outside.refused, Some(Refusal::SourceNotAllowed));
+
+    acl.store(Some(Arc::new(vec![Cidr::parse("192.0.2.0/24").unwrap()])));
+    let inside = query_resolution(handle_query("example.com", Some("192.0.2.10"), &state));
+    assert_eq!(
+        inside.refused,
+        Some(Refusal::NoProfile),
+        "admitted, then refused only for the missing resolver"
+    );
 }

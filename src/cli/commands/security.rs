@@ -6,7 +6,7 @@
 //! edit` opening `$EDITOR` was the only path, which is a poor answer for
 //! settings an operator tunes in response to a live incident.
 //!
-//! Follows CLAUDE.md design rule 6 — the config file stays the single
+//! Follows the project rules design rule 6 — the config file stays the single
 //! source of truth. `set` edits the TOML through
 //! the guarded target writer (which validates the COMBINED master +
 //! includes state before promoting anything) and then asks the daemon to
@@ -18,9 +18,12 @@ use std::path::Path;
 use anyhow::{bail, Context};
 use toml::Value;
 
+use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
 use crate::config::loader::load_current_config;
 
+use super::audit_emit::{current_uid, persist_cli_mutation_audit};
 use super::target::{read_or_empty_locked, write_value_validated_locked};
+use crate::policy_write::SecurityOp;
 
 /// One tunable, its config path, and how to parse an operator's string.
 ///
@@ -297,71 +300,27 @@ pub async fn run_tunneling_exempt(
     domain: &str,
     remove: bool,
 ) -> anyhow::Result<()> {
-    let normalized = domain.trim().trim_matches('.').to_ascii_lowercase();
-    if normalized.is_empty() {
-        bail!("domain is empty");
-    }
-    // Refused here as well as in the validator so the operator gets the
-    // reason at the point of typing, rather than a validation failure on
-    // a file that was already written.
-    if normalized.split('.').filter(|l| !l.is_empty()).count() < 2 {
-        bail!(
-            "'{normalized}' is a single label — exempting a whole TLD disables \
-             tunneling detection for most of the namespace. Use \
-             `warden security set tunneling.enabled false` if that is the intent."
-        );
-    }
+    let normalized = exempt_domain(domain)?;
 
     let guard = crate::config::write_lock::acquire_for_write(config_path)?;
     let (mut doc, _orig) = read_or_empty_locked(&guard, config_path, config_path)?;
-    let table = doc
-        .as_table_mut()
-        .context("config root is not a TOML table")?;
-    let security = table
-        .entry("security")
-        .or_insert_with(|| Value::Table(Default::default()))
-        .as_table_mut()
-        .context("[security] exists but is not a table")?;
-    let tunneling = security
-        .entry("tunneling")
-        .or_insert_with(|| Value::Table(Default::default()))
-        .as_table_mut()
-        .context("[security.tunneling] exists but is not a table")?;
-
-    let mut entries: Vec<String> = tunneling
-        .get("exempt_domains")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Read from the FILE, not from the loaded config: a value the loader
-    // synthesised is not something the operator declared, and writing it
-    // back would turn a runtime default into a config statement.
-    let present = entries.iter().any(|e| e == &normalized);
-    if remove {
-        if !present {
-            println!("'{normalized}' is not exempt — no change");
-            return Ok(());
+    let op = if remove {
+        SecurityOp::TunnelingUnexempt {
+            domain: normalized.clone(),
         }
-        entries.retain(|e| e != &normalized);
     } else {
-        if present {
-            println!("'{normalized}' is already exempt — no change");
-            return Ok(());
+        SecurityOp::TunnelingExempt {
+            domain: normalized.clone(),
         }
-        entries.push(normalized.clone());
+    };
+    if !op.stage(&mut doc)? {
+        if remove {
+            println!("'{normalized}' is not exempt — no change");
+        } else {
+            println!("'{normalized}' is already exempt — no change");
+        }
+        return Ok(());
     }
-    entries.sort();
-
-    tunneling.insert(
-        "exempt_domains".to_string(),
-        Value::Array(entries.iter().map(|e| Value::String(e.clone())).collect()),
-    );
 
     write_value_validated_locked(&guard, config_path, config_path, &doc)?;
 
@@ -386,6 +345,19 @@ pub async fn run_tunneling_exempt(
     }
 
     drop(guard);
+    persist_cli_mutation_audit(config_path, || {
+        AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+            .with_uid(current_uid())
+            .with_action(if remove {
+                "security.tunneling_exempt.remove"
+            } else {
+                "security.tunneling_exempt.add"
+            })
+            .with_scope("security")
+            .with_target_id("tunneling.exempt_domains")
+            .with_domain(normalized)
+            .with_files([config_path])
+    });
     let outcome = super::ipc_reload::attempt_reload(socket_path).await;
     super::ipc_reload::report_reload_outcome(&outcome);
     Ok(())
@@ -398,65 +370,169 @@ pub async fn run_set(
     key: &str,
     value: &str,
 ) -> anyhow::Result<()> {
-    let knob = KNOBS
-        .iter()
-        .find(|k| k.key == key)
-        .with_context(|| format!("unknown key '{key}'\nvalid keys:\n  {}", knob_list()))?;
-
-    let parsed = parse_value(knob, value)?;
+    let knob = find_knob(key)?;
+    parse_value(knob, value)?;
 
     let guard = crate::config::write_lock::acquire_for_write(config_path)?;
     // `[security]` lives in the master, not an include — same shape as
     // `lists.rs` / `devices.rs`, which pass the master as both the
     // validation root and the write target.
     let (mut doc, _orig) = read_or_empty_locked(&guard, config_path, config_path)?;
-    let table = doc
-        .as_table_mut()
-        .context("config root is not a TOML table")?;
-
-    let security = table
-        .entry("security")
-        .or_insert_with(|| Value::Table(Default::default()))
-        .as_table_mut()
-        .context("[security] exists but is not a table")?;
-    let section = security
-        .entry(knob.section)
-        .or_insert_with(|| Value::Table(Default::default()))
-        .as_table_mut()
-        .with_context(|| format!("[security.{}] exists but is not a table", knob.section))?;
-
-    let previous = section.get(knob.field).cloned();
-    if previous.as_ref() == Some(&parsed) {
+    let previous = doc
+        .get("security")
+        .and_then(|security| security.get(knob.section))
+        .and_then(|section| section.get(knob.field))
+        .cloned();
+    let op = SecurityOp::Set {
+        key: key.to_string(),
+        value: value.to_string(),
+    };
+    if !op.stage(&mut doc)? {
         // No-op writes still cost a reload, and a reload on a live
         // resolver is not free. Mirrors `local-dns`'s NoOp path.
         println!("security.{key} is already {value} — no change");
         return Ok(());
     }
-    section.insert(knob.field.to_string(), parsed);
 
     // Validates master + every include as one combined state BEFORE any
     // file is promoted, so an out-of-range value is refused with the
     // config untouched rather than written and then rejected at load.
     write_value_validated_locked(&guard, config_path, config_path, &doc)?;
 
-    match previous {
+    match &previous {
         Some(p) => println!("security.{key}: {p} → {value}"),
         None => println!("security.{key} = {value} (was unset, using the built-in default)"),
     }
 
     drop(guard);
+    persist_cli_mutation_audit(config_path, || {
+        let record = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+            .with_uid(current_uid())
+            .with_action("security.set")
+            .with_scope("security")
+            .with_target_id(key)
+            .with_fields_after(format!("{key}={value}"))
+            .with_files([config_path]);
+        match previous {
+            Some(p) => record.with_fields_before(format!("{key}={p}")),
+            None => record,
+        }
+    });
     let outcome = super::ipc_reload::attempt_reload(socket_path).await;
     super::ipc_reload::report_reload_outcome(&outcome);
 
-    // Printed AFTER the reload outcome on purpose: `report_reload_outcome`
-    // says the daemon accepted the reload request (a frozen string, see
-    // `tests/frozen_strings_*.rs`), but for these two keys the daemon then
-    // refuses that reload. This note is the qualifying last word rather
-    // than a contradiction baked into the frozen text itself.
+    // Printed AFTER the reload outcome on purpose: for these two keys the
+    // daemon refuses the reload, and `report_reload_outcome` prints its
+    // reason. This note says why, and what applies the value.
     if let Some(note) = restart_required_note(knob) {
         println!("  note: {note}");
     }
     Ok(())
+}
+
+impl SecurityOp {
+    /// Applies the operation to `doc`, the master, which holds
+    /// `[security]`. `false` means the key already holds the value, or the
+    /// domain is already exempt or not exempt; the caller writes nothing
+    /// then.
+    pub(crate) fn stage(&self, doc: &mut Value) -> anyhow::Result<bool> {
+        match self {
+            Self::Set { key, value } => {
+                let knob = find_knob(key)?;
+                let parsed = parse_value(knob, value)?;
+                let section = security_section(doc, knob.section)?;
+                if section.get(knob.field) == Some(&parsed) {
+                    return Ok(false);
+                }
+                section.insert(knob.field.to_string(), parsed);
+                Ok(true)
+            }
+            Self::TunnelingExempt { domain } => stage_exemption(doc, domain, false),
+            Self::TunnelingUnexempt { domain } => stage_exemption(doc, domain, true),
+        }
+    }
+}
+
+/// `[security.<name>]` in `doc`, created empty when absent.
+fn security_section<'a>(doc: &'a mut Value, name: &str) -> anyhow::Result<&'a mut toml::Table> {
+    let table = doc
+        .as_table_mut()
+        .context("config root is not a TOML table")?;
+    let security = table
+        .entry("security")
+        .or_insert_with(|| Value::Table(Default::default()))
+        .as_table_mut()
+        .context("[security] exists but is not a table")?;
+    security
+        .entry(name)
+        .or_insert_with(|| Value::Table(Default::default()))
+        .as_table_mut()
+        .with_context(|| format!("[security.{name}] exists but is not a table"))
+}
+
+fn stage_exemption(doc: &mut Value, domain: &str, remove: bool) -> anyhow::Result<bool> {
+    let domain = exempt_domain(domain)?;
+    // Read before `security_section`, which creates the tables: a no-op
+    // leaves `doc` as it was.
+    let mut entries: Vec<String> = doc
+        .get("security")
+        .and_then(|security| security.get("tunneling"))
+        .and_then(|tunneling| tunneling.get("exempt_domains"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Read from the FILE, not from the loaded config: a value the loader
+    // synthesised is not something the operator declared, and writing it
+    // back would turn a runtime default into a config statement.
+    let present = entries.iter().any(|e| e == &domain);
+    if present != remove {
+        return Ok(false);
+    }
+    if remove {
+        entries.retain(|e| e != &domain);
+    } else {
+        entries.push(domain);
+    }
+    entries.sort();
+
+    security_section(doc, "tunneling")?.insert(
+        "exempt_domains".to_string(),
+        Value::Array(entries.into_iter().map(Value::String).collect()),
+    );
+    Ok(true)
+}
+
+fn find_knob(key: &str) -> anyhow::Result<&'static Knob> {
+    KNOBS
+        .iter()
+        .find(|k| k.key == key)
+        .with_context(|| format!("unknown key '{key}'\nvalid keys:\n  {}", knob_list()))
+}
+
+/// The domain of a tunneling exemption, lowercased and without its dots at
+/// either end.
+fn exempt_domain(domain: &str) -> anyhow::Result<String> {
+    let normalized = domain.trim().trim_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        bail!("domain is empty");
+    }
+    // Refused here as well as in the validator so the operator gets the
+    // reason at the point of typing, rather than a validation failure on
+    // a file that was already written.
+    if normalized.split('.').filter(|l| !l.is_empty()).count() < 2 {
+        bail!(
+            "'{normalized}' is a single label — exempting a whole TLD disables \
+             tunneling detection for most of the namespace. Use \
+             `warden security set tunneling.enabled false` if that is the intent."
+        );
+    }
+    Ok(normalized)
 }
 
 /// The restart caveat for `rrl.enabled` / `rate_limit.enabled` — the two
@@ -508,7 +584,112 @@ fn parse_value(knob: &Knob, raw: &str) -> anyhow::Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::audit_emit::last_record;
     use super::*;
+
+    const MINIMAL_V5: &str = r#"schema_version = 5
+
+[server]
+default_profile = "default"
+
+[profiles.default]
+display_name = "Default"
+
+[upstream]
+servers = ["192.0.2.1:53"]
+"#;
+
+    #[tokio::test]
+    async fn security_run_set_writes_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = dir.path().join("config.toml");
+        std::fs::write(&master, MINIMAL_V5).unwrap();
+        let sock = dir.path().join("ghost.sock");
+
+        run_set(&master, &sock, "rrl.enabled", "true")
+            .await
+            .unwrap();
+        let first = last_record(&master);
+        assert_eq!(first.action.as_deref(), Some("security.set"));
+        assert_eq!(first.target_id.as_deref(), Some("rrl.enabled"));
+        assert_eq!(first.fields_before, None, "the key was unset");
+        assert_eq!(first.fields_after.as_deref(), Some("rrl.enabled=true"));
+        assert_eq!(first.uid, current_uid());
+
+        run_set(&master, &sock, "rrl.enabled", "false")
+            .await
+            .unwrap();
+        let second = last_record(&master);
+        assert_eq!(second.fields_before.as_deref(), Some("rrl.enabled=true"));
+        assert_eq!(second.fields_after.as_deref(), Some("rrl.enabled=false"));
+        assert_eq!(second.files, vec![master.display().to_string()]);
+    }
+
+    #[tokio::test]
+    async fn tunneling_exempt_writes_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = dir.path().join("config.toml");
+        std::fs::write(&master, MINIMAL_V5).unwrap();
+        let sock = dir.path().join("ghost.sock");
+
+        run_tunneling_exempt(&master, &sock, "CDN.Example.com.", false)
+            .await
+            .unwrap();
+        let added = last_record(&master);
+        assert_eq!(
+            added.action.as_deref(),
+            Some("security.tunneling_exempt.add")
+        );
+        assert_eq!(added.domain.as_deref(), Some("cdn.example.com"));
+        assert_eq!(added.files, vec![master.display().to_string()]);
+
+        run_tunneling_exempt(&master, &sock, "cdn.example.com", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            last_record(&master).action.as_deref(),
+            Some("security.tunneling_exempt.remove")
+        );
+    }
+
+    #[test]
+    fn stage_reports_a_repeat_as_no_change_and_refuses_bad_input() {
+        let mut doc: Value = MINIMAL_V5.parse().unwrap();
+        let set = SecurityOp::Set {
+            key: "rrl.slip_rate".into(),
+            value: "3".into(),
+        };
+        assert!(set.stage(&mut doc).unwrap());
+        assert_eq!(doc["security"]["rrl"]["slip_rate"], Value::Integer(3));
+        assert!(!set.stage(&mut doc).unwrap());
+
+        let exempt = SecurityOp::TunnelingExempt {
+            domain: "Corp.Example.".into(),
+        };
+        assert!(exempt.stage(&mut doc).unwrap());
+        assert!(!exempt.stage(&mut doc).unwrap());
+        let unexempt = SecurityOp::TunnelingUnexempt {
+            domain: "corp.example".into(),
+        };
+        assert!(unexempt.stage(&mut doc).unwrap());
+        assert!(!unexempt.stage(&mut doc).unwrap());
+        assert_eq!(
+            doc["security"]["tunneling"]["exempt_domains"],
+            Value::Array(vec![])
+        );
+
+        let before = doc.clone();
+        let unknown = SecurityOp::Set {
+            key: "rrl.nope".into(),
+            value: "1".into(),
+        };
+        assert!(unknown.stage(&mut doc).is_err());
+        let tld = SecurityOp::TunnelingExempt {
+            domain: "example".into(),
+        };
+        assert!(tld.stage(&mut doc).is_err());
+        assert_eq!(doc, before, "a refused op leaves the document as it was");
+    }
 
     /// Every knob's dotted key must be exactly `section.field`. `show`
     /// prints from the struct fields while `set` writes via

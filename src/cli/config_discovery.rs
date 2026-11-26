@@ -185,7 +185,8 @@ fn default_search_paths(is_root: bool) -> Vec<PathBuf> {
 ///   we never second-guess an explicit flag.
 /// - `explicit = None` — walk the default search paths and return the first
 ///   file that exists. If none exist, return the first candidate plus a
-///   warning string listing where we looked.
+///   warning string listing where we looked, or the system master when the
+///   system's last good copy exists.
 pub fn resolve_config_path(explicit: Option<PathBuf>) -> (PathBuf, Option<DiscoveryWarning>) {
     let is_root = running_as_root();
     resolve_with(explicit, default_search_paths(is_root), is_root, probe_path)
@@ -305,10 +306,17 @@ fn resolve_with(
         None => warning,
     };
 
-    let fallback = candidates
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| PathBuf::from("./config.toml"));
+    // Only the system master reaches the copy of a system install: the unit
+    // runs with `WorkingDirectory=/`, where the first candidate roots the tree.
+    let system_copy = Path::new(VAR_LIB_ROOT).join(crate::config::last_good::DIR_NAME);
+    let fallback = if probe(&system_copy) == CandidateProbe::Present {
+        Path::new(ETC_ROOT).join("config.toml")
+    } else {
+        candidates
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from("./config.toml"))
+    };
     (fallback, Some(warning))
 }
 
@@ -427,6 +435,39 @@ mod tests {
             w.contains("warden init"),
             "an absent config is what `init` is for: {w}"
         );
+    }
+
+    /// The unit has no `--config`, so a deleted or unreadable master must
+    /// still resolve to the path whose state directory holds the copy.
+    #[test]
+    fn a_missing_master_resolves_to_the_system_path_when_the_copy_exists() {
+        let candidates = vec![
+            PathBuf::from("./config.toml"),
+            PathBuf::from("/etc/purge-warden/config.toml"),
+            PathBuf::from("/var/lib/purge-warden/config.toml"),
+        ];
+        let copy = Path::new("/var/lib/purge-warden/last-good");
+        for missing in [CandidateProbe::Absent, CandidateProbe::Unreadable] {
+            let (path, warning) = resolve_with(None, candidates.clone(), false, |p| {
+                if p == copy {
+                    CandidateProbe::Present
+                } else {
+                    missing
+                }
+            });
+            assert_eq!(path, PathBuf::from("/etc/purge-warden/config.toml"));
+            assert!(warning.is_some(), "the config is still missing");
+
+            // A copy this user cannot open is no reason to leave the first candidate.
+            let (path, _) = resolve_with(None, candidates.clone(), false, |p| {
+                if p == copy {
+                    CandidateProbe::Unreadable
+                } else {
+                    missing
+                }
+            });
+            assert_eq!(path, PathBuf::from("./config.toml"));
+        }
     }
 
     /// A real observed failure: the master exists at

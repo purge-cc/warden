@@ -1,4 +1,4 @@
-//! rev-2606 schema-validator-05: lint↔engine agreement for admin rule text.
+//! an internal review schema-validator-05: lint↔engine agreement for admin rule text.
 //!
 //! The sprint's central property — `warden config lint` (via
 //! `check_admin_rules` → `filter::rules::parse_rule_checked`) accepts a

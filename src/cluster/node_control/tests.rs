@@ -102,6 +102,48 @@ fn persist(controller: &NodeController, state: &ControlState) {
     save_state(&guard, state).unwrap();
 }
 
+/// Load the claim and peer sets as the daemon's writers leave them.
+fn warm_sets(controller: &NodeController) {
+    let guard = acquire_for_migration(&controller.master).unwrap();
+    controller
+        .claim_tokens
+        .refresh(&guard, claim_hashes(&guard));
+    controller
+        .peer_credentials
+        .refresh(&guard, peer_hashes(&guard));
+}
+
+/// Whether `set` takes `credential` while another writer holds the lock, as a
+/// new peer's first call finds it. A panic here is that call's 503.
+pub(super) fn admitted_with_the_lock_held(
+    master: &Path,
+    set: &crate::cluster::credential_set::CredentialSet,
+    credential: &str,
+    load: impl FnOnce(&MigrationWriteLock) -> anyhow::Result<(FileStamp, Vec<String>)>,
+) -> bool {
+    let _holder = acquire_for_migration(master).unwrap();
+    set.admits(master, credential, load).unwrap()
+}
+
+/// A control state with an open claim token.
+fn bootstrap_state(target_node_id: String, token_hash: String) -> ControlState {
+    ControlState {
+        bootstrap: Some(BootstrapAuthorization {
+            token_hash,
+            endpoint: endpoint(),
+            target_node_id,
+            fingerprint: "a".repeat(64),
+            certificate_pem: "certificate".into(),
+            private_key_pem: SecretString("key".into()),
+            expires_at: crate::cluster::membership::now().unwrap() + PREVIEW_TTL,
+            claimed_by: None,
+            operation_id: None,
+            issued_credential: None,
+        }),
+        ..ControlState::default()
+    }
+}
+
 fn pending_peer(node_id: String, credential: &str) -> PeerRecord {
     PeerRecord {
         view: NodePeer {
@@ -1202,6 +1244,23 @@ fn an_open_node_operation_refuses_relocate_until_it_is_terminal() {
     assert_eq!(outcome.code, 0, "{outcome:?}");
 }
 
+#[test]
+fn runtime_problems_reach_the_health_inputs() {
+    let (_directory, controller, _listeners, _local_id) = controller_fixture();
+    let filter = crate::filter::FilterEngine::new();
+    let flagged = || {
+        crate::health::read_inputs(None, &filter, None, None, Some(controller.as_ref()))
+            .nodes_runtime_problem
+    };
+    assert!(!flagged());
+    controller.set_runtime_problems(vec!["a problem".to_string()]);
+    assert!(controller.has_runtime_problems());
+    assert!(flagged());
+    controller.set_runtime_problems(Vec::new());
+    assert!(!controller.has_runtime_problems());
+    assert!(!flagged());
+}
+
 #[tokio::test]
 async fn status_reports_runtime_problems() {
     let (_directory, controller, _listeners, _local_id) = controller_fixture();
@@ -1728,13 +1787,23 @@ async fn refused_bearers_lock_the_address_out_of_the_nodes_port() {
             "attempt {attempt}"
         );
     }
+    // Part of the lock has passed: the answer is the rest, not the full 300.
+    controller.refused_credentials.set_lockout_left(
+        &"192.0.2.7".parse().unwrap(),
+        std::time::Duration::from_secs(100),
+    );
     let locked = router
         .clone()
         .oneshot(nodes_request("POST", MANAGE, Some("wrong")))
         .await
         .unwrap();
     assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(locked.headers()[header::RETRY_AFTER], "300");
+    let retry_after: u64 = locked.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((90..=100).contains(&retry_after), "{retry_after}");
 
     let health = router
         .oneshot(nodes_request("GET", "/api/nodes/v2/health", None))
@@ -1766,10 +1835,16 @@ async fn refused_bearers_never_wait_for_the_transition_gate() {
     .await
     .expect("status waited behind the flood")
     .unwrap();
+    // A cold set refuses with 401 once it has looked, and answers 503 to the
+    // requests that find the lock taken by the look. Neither reaches the gate.
     while let Some(response) = flood.join_next().await {
-        assert_eq!(
-            response.unwrap().unwrap().status(),
-            StatusCode::UNAUTHORIZED
+        let status = response.unwrap().unwrap().status();
+        assert!(
+            matches!(
+                status,
+                StatusCode::UNAUTHORIZED | StatusCode::SERVICE_UNAVAILABLE
+            ),
+            "{status}"
         );
     }
     drop(operation);
@@ -1810,6 +1885,27 @@ async fn nodes_port_refuses_at_once_when_its_permits_are_taken() {
         .await
         .unwrap();
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[test]
+fn a_lock_that_cannot_be_taken_is_503_on_every_nodes_refusal() {
+    let (_directory, controller, _listeners, _local_id) = controller_fixture();
+    let lock_error = || {
+        let _holder = acquire_for_migration(&controller.master).unwrap();
+        crate::config::write_lock::acquire_for_migration_within(
+            &controller.master,
+            std::time::Duration::ZERO,
+        )
+        .map(|_| ())
+        .context("wrapped on the way out")
+        .unwrap_err()
+    };
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(refusal(lock_error()).status(), unavailable);
+    assert_eq!(staging_refusal(lock_error()).status(), unavailable);
+    let other = || anyhow::anyhow!("any other refusal");
+    assert_eq!(refusal(other()).status(), StatusCode::BAD_REQUEST);
+    assert_eq!(staging_refusal(other()).status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -2008,22 +2104,31 @@ async fn source_listener_refuses_a_saved_loopback_endpoint_for_a_remote_destinat
 
 const CLAIM: &str = "/api/nodes/v2/bootstrap/claim";
 
+/// A claim whose body never ends while the writer stays open and silent.
+fn stalled_claim() -> (tokio::io::DuplexStream, axum::http::Request<Body>) {
+    let (writer, reader) = tokio::io::duplex(64);
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(CLAIM)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(tokio_util::io::ReaderStream::new(reader)))
+        .unwrap();
+    (writer, request)
+}
+
+/// Wait until `running` claims hold a permit.
+async fn claims_running(controller: &NodeController, running: usize) {
+    while controller.claim_permits.available_permits() > CLAIM_PERMITS - running {
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn stalled_claim_bodies_lock_the_address_out() {
     use tower::ServiceExt;
     let (_directory, controller, _listeners, _local_id) = controller_fixture();
     let router = nodes_router(&controller, "192.0.2.7:40000");
-    // The writer stays open and silent, so the body never ends.
-    let stalled = || {
-        let (writer, reader) = tokio::io::duplex(64);
-        let request = axum::http::Request::builder()
-            .method("POST")
-            .uri(CLAIM)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from_stream(tokio_util::io::ReaderStream::new(reader)))
-            .unwrap();
-        (writer, request)
-    };
+    let stalled = stalled_claim;
 
     for attempt in 1..=10 {
         let (_writer, request) = stalled();
@@ -2039,8 +2144,201 @@ async fn stalled_claim_bodies_lock_the_address_out() {
     assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// The claim's lock wait ends inside the source's request timeout and before
+/// the token is spent; a lock that frees in time still lets the claim through.
+#[tokio::test]
+async fn a_claim_waits_for_the_lock_only_within_its_bound() {
+    use tower::ServiceExt;
+    let (_directory, controller, _listeners, local_id) = controller_fixture();
+    let (token, token_hash) = generate_token();
+    persist(&controller, &bootstrap_state(local_id, token_hash));
+    warm_sets(&controller);
+    let router = nodes_router(&controller, "192.0.2.7:40000");
+    let claimed = || {
+        load_state(&acquire_for_migration(&controller.master).unwrap())
+            .unwrap()
+            .bootstrap
+            .unwrap()
+            .claimed_by
+            .is_some()
+    };
+
+    let held = acquire_for_migration(&controller.master).unwrap();
+    let started = std::time::Instant::now();
+    let busy = router.clone().oneshot(claim_request(&token)).await.unwrap();
+    let waited = started.elapsed();
+    drop(held);
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bound = CLAIM_LOCK_WAIT..CLAIM_LOCK_WAIT + std::time::Duration::from_secs(3);
+    assert!(bound.contains(&waited), "{waited:?}");
+    assert!(!claimed());
+
+    let held = acquire_for_migration(&controller.master).unwrap();
+    let claim = tokio::spawn(router.oneshot(claim_request(&token)));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(held);
+    assert_eq!(claim.await.unwrap().unwrap().status(), StatusCode::OK);
+    assert!(claimed());
+}
+
+fn claim_request(token: &str) -> axum::http::Request<Body> {
+    let body = serde_json::to_vec(&BootstrapClaimRequest {
+        token: SecretString(token.into()),
+        operation_id: crate::cluster::membership::random_id(),
+        source_node_id: crate::cluster::membership::random_id(),
+        source_name: "Office resolver".into(),
+        source_endpoint: endpoint(),
+        source_fingerprint: "b".repeat(64),
+        source_credential: SecretString("source-credential".into()),
+    })
+    .unwrap();
+    axum::http::Request::builder()
+        .method("POST")
+        .uri(CLAIM)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_claim_that_waits_for_the_lock_still_answers() {
+async fn a_second_claim_from_one_address_gets_429_uncounted_and_others_go_on() {
+    use tower::ServiceExt;
+    let (_directory, controller, _listeners, _local_id) = controller_fixture();
+    let client = "192.0.2.7:40000";
+    let other = "192.0.2.8:40000";
+    let (_first_writer, first) = stalled_claim();
+    let first = tokio::spawn(nodes_router(&controller, client).oneshot(first));
+    claims_running(&controller, 1).await;
+
+    // More than a lockout's worth, and a lockout would carry Retry-After.
+    for _ in 0..11 {
+        let second = nodes_router(&controller, client)
+            .oneshot(claim_request("wrong"))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!second.headers().contains_key(header::RETRY_AFTER));
+    }
+    let (_other_writer, elsewhere) = stalled_claim();
+    let elsewhere = tokio::spawn(nodes_router(&controller, other).oneshot(elsewhere));
+    claims_running(&controller, 2).await;
+    assert_eq!(
+        controller.claim_permits.available_permits(),
+        CLAIM_PERMITS - 2,
+        "a refused second claim keeps no permit"
+    );
+
+    let first = first.await.unwrap().unwrap();
+    assert_eq!(first.status(), StatusCode::REQUEST_TIMEOUT);
+    let elsewhere = elsewhere.await.unwrap().unwrap();
+    assert_eq!(elsewhere.status(), StatusCode::REQUEST_TIMEOUT);
+    let next = nodes_router(&controller, client)
+        .oneshot(claim_request("wrong"))
+        .await
+        .unwrap();
+    assert_eq!(next.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// A dropped client frees nothing early: the claim keeps its slot and permit
+/// to the end of its work, and its stall still counts.
+#[tokio::test(start_paused = true)]
+async fn a_claim_whose_client_goes_keeps_its_slot_and_its_count() {
+    use tower::ServiceExt;
+    let (_directory, controller, _listeners, _local_id) = controller_fixture();
+    let client = "192.0.2.7:40000";
+    let router = nodes_router(&controller, client);
+    let (_writer, request) = stalled_claim();
+    let gone = tokio::spawn(router.clone().oneshot(request));
+    claims_running(&controller, 1).await;
+    gone.abort();
+    assert!(gone.await.unwrap_err().is_cancelled());
+
+    let again = router
+        .clone()
+        .oneshot(claim_request("wrong"))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        controller.claim_permits.available_permits(),
+        CLAIM_PERMITS - 1
+    );
+    while controller.claim_permits.available_permits() < CLAIM_PERMITS {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    // Nine more stalls make ten with the gone one.
+    for attempt in 1..=9 {
+        let (_writer, request) = stalled_claim();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::REQUEST_TIMEOUT,
+            "attempt {attempt}"
+        );
+    }
+    assert!(controller
+        .refused_credentials
+        .is_locked_out(&client.parse::<SocketAddr>().unwrap().ip()));
+}
+
+#[tokio::test]
+async fn a_wrong_claim_token_is_refused_at_once_with_the_lock_held() {
+    use tower::ServiceExt;
+    let (_directory, controller, _listeners, local_id) = controller_fixture();
+    persist(&controller, &bootstrap_state(local_id, generate_token().1));
+    warm_sets(&controller);
+    let router = nodes_router(&controller, "192.0.2.7:40000");
+    let _held = acquire_for_migration(&controller.master).unwrap();
+    let started = std::time::Instant::now();
+    for attempt in 1..=10 {
+        let refused = router
+            .clone()
+            .oneshot(claim_request("wrong"))
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.status(),
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}"
+        );
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let locked = router.oneshot(claim_request("wrong")).await.unwrap();
+    assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// The claim token and the peer bearers sit in different sets, so neither is
+/// a match for the other and neither waits for the lock.
+#[tokio::test]
+async fn a_claim_token_and_a_peer_bearer_never_pass_for_each_other() {
+    use tower::ServiceExt;
+    let (_directory, controller, _listeners, local_id) = controller_fixture();
+    let (token, token_hash) = generate_token();
+    let (bearer, _) = generate_token();
+    let mut state = bootstrap_state(local_id, token_hash);
+    let peer_id = crate::cluster::membership::random_id();
+    state
+        .peers
+        .insert(peer_id.clone(), pending_peer(peer_id, &bearer));
+    persist(&controller, &state);
+    warm_sets(&controller);
+    let at_once = std::time::Duration::from_secs(2);
+    let _held = acquire_for_migration(&controller.master).unwrap();
+
+    let claim = nodes_router(&controller, "192.0.2.7:40000").oneshot(claim_request(&bearer));
+    let claim = tokio::time::timeout(at_once, claim).await.unwrap().unwrap();
+    assert_eq!(claim.status(), StatusCode::UNAUTHORIZED);
+    let peer = nodes_router(&controller, "192.0.2.8:40000").oneshot(nodes_request(
+        "POST",
+        MANAGE,
+        Some(&token),
+    ));
+    let peer = tokio::time::timeout(at_once, peer).await.unwrap().unwrap();
+    assert_eq!(peer.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_claim_with_an_expired_token_is_400_uncounted() {
     use tower::ServiceExt;
     let (_directory, controller, _listeners, local_id) = controller_fixture();
     let (token, token_hash) = generate_token();
@@ -2054,7 +2352,7 @@ async fn a_claim_that_waits_for_the_lock_still_answers() {
                 fingerprint: "a".repeat(64),
                 certificate_pem: "certificate".into(),
                 private_key_pem: SecretString("key".into()),
-                expires_at: crate::cluster::membership::now().unwrap() + PREVIEW_TTL,
+                expires_at: crate::cluster::membership::now().unwrap() - 1,
                 claimed_by: None,
                 operation_id: None,
                 issued_credential: None,
@@ -2062,34 +2360,258 @@ async fn a_claim_that_waits_for_the_lock_still_answers() {
             ..ControlState::default()
         },
     );
-    let body = serde_json::to_vec(&BootstrapClaimRequest {
-        token: SecretString(token),
-        operation_id: crate::cluster::membership::random_id(),
-        source_node_id: crate::cluster::membership::random_id(),
-        source_name: "Office resolver".into(),
-        source_endpoint: endpoint(),
-        source_fingerprint: "b".repeat(64),
-        source_credential: SecretString("source-credential".into()),
-    })
-    .unwrap();
-    let request = axum::http::Request::builder()
-        .method("POST")
-        .uri(CLAIM)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body))
-        .unwrap();
-    let held = acquire_for_migration(&controller.master).unwrap();
-    let claim = tokio::spawn(nodes_router(&controller, "192.0.2.7:40000").oneshot(request));
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
+    for _ in 0..11 {
+        let refused = nodes_router(&controller, "192.0.2.7:40000")
+            .oneshot(claim_request(&token))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     }
+}
 
-    // The claim waits for the lock past any request bound; it must not be
-    // cut off while it may still spend the token.
-    tokio::time::advance(std::time::Duration::from_secs(60)).await;
-    drop(held);
+/// A pair published for the stalled policy ends the stall line with no
+/// heartbeat. A store read error keeps its line until a heartbeat reads it.
+#[tokio::test]
+async fn a_published_pair_ends_the_corpus_stall_line_without_a_heartbeat() {
+    let (_directory, fixture, listeners, _) = controller_fixture();
+    let active = Arc::new(MutableActivePair(std::sync::Mutex::new(None)));
+    let (restart, _receiver) = crate::cluster::managed_restart::channel(1);
+    let controller =
+        NodeController::new(fixture.master.clone(), listeners, restart, active.clone());
+    let problems = || async {
+        controller
+            .handle(NodeControlCommand::Status)
+            .await
+            .unwrap()
+            .status
+            .runtime_problems
+    };
+    let artifact = corpus_artifact();
+    controller.set_corpus_stall(Some((
+        "unpublished".into(),
+        Some(artifact.artifact_hash.clone()),
+    )));
+    assert_eq!(problems().await, ["unpublished"]);
+    *active.0.lock().unwrap() = Some(ActivePolicyCorpus {
+        policy: ArtifactIdentity {
+            artifact_hash: "f".repeat(64),
+            ..artifact.clone()
+        },
+        corpus_generation: "e".repeat(64),
+    });
+    assert_eq!(problems().await, ["unpublished"], "another policy's pair");
+    *active.0.lock().unwrap() = Some(ActivePolicyCorpus {
+        policy: artifact,
+        corpus_generation: "e".repeat(64),
+    });
+    assert_eq!(problems().await, Vec::<String>::new());
+    controller.set_corpus_stall(Some(("unreadable".into(), None)));
+    assert_eq!(problems().await, ["unreadable"]);
+}
 
-    assert_eq!(claim.await.unwrap().unwrap().status(), StatusCode::OK);
-    let state = load_state(&acquire_for_migration(&controller.master).unwrap()).unwrap();
-    assert!(state.bootstrap.unwrap().claimed_by.is_some());
+/// A clustered primary on `endpoint()` whose secondaries are Active members
+/// and Active, capable peers that a Nodes operation last saw two minutes ago.
+fn primary_fixture(
+    names: &[&str],
+) -> (tempfile::TempDir, Arc<NodeController>, String, Vec<String>) {
+    use crate::cluster::membership::{random_id, MembershipStore};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    let local_id = random_id();
+    let cluster_id = random_id();
+    let text = format!(
+        "schema_version = 5\n[node]\nid = {local_id:?}\nname = \"Desk\"\n[server]\ndefault_profile = \"default\"\n[profiles.default]\ndisplay_name = \"Default\"\n[upstream]\nservers = [\"192.0.2.1:53\"]\n[cluster]\nenabled = true\nrole = \"primary\"\nmembership_version = 1\ncluster_id = {cluster_id:?}\nprimary_node_id = {local_id:?}\n"
+    );
+    crate::config::atomic_write::hardened_atomic_write(
+        &path,
+        text.as_bytes(),
+        crate::config::atomic_write::AtomicWriteOpts::default(),
+    )
+    .unwrap();
+    let (restart, _receiver) = crate::cluster::managed_restart::supervised_channel();
+    let controller = NodeController::new(
+        path,
+        Arc::new(RecordingListeners::default()),
+        restart,
+        Arc::new(NoActivePair),
+    );
+    let now = crate::cluster::membership::now().unwrap();
+    let mut state = ControlState {
+        control_endpoint: Some(endpoint()),
+        ..ControlState::default()
+    };
+    let guard = acquire_for_migration(&controller.master).unwrap();
+    let mut members =
+        MembershipStore::initialize(&guard, &cluster_id, &local_id, &"a".repeat(64)).unwrap();
+    let mut ids = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        let node_id = random_id();
+        let credential = SecretString(generate_token().0);
+        let address = SocketAddr::from(([192, 0, 2, 20 + index as u8], 8053));
+        members
+            .admit_prepared(&random_id(), &node_id, name, address, &credential, now)
+            .unwrap();
+        let principal = members.authenticate(&credential.0, now).unwrap();
+        members.activate(&principal, now).unwrap();
+        let mut peer = pending_peer(node_id.clone(), &credential.0);
+        peer.view.name = (*name).into();
+        peer.view.endpoint = address;
+        peer.view.role = NodeRole::Secondary;
+        peer.view.state = NodePeerState::Active;
+        peer.view.last_seen_at = Some(now - 120);
+        state.peers.insert(node_id.clone(), peer);
+        ids.push(node_id);
+    }
+    drop(members);
+    save_state(&guard, &state).unwrap();
+    drop(guard);
+    (directory, controller, local_id, ids)
+}
+
+#[tokio::test]
+async fn a_recent_heartbeat_readies_a_secondary_for_a_primary_endpoint_change() {
+    let (_directory, controller, local_id, ids) = primary_fixture(&["Office", "Garage TLS"]);
+    let (office, garage) = (&ids[0], &ids[1]);
+    let edit = || {
+        controller.preview_edit(
+            local_id.clone(),
+            "Desk".into(),
+            Some("192.0.2.10:8054".parse().unwrap()),
+        )
+    };
+    let ago = |secs| {
+        std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(secs))
+            .unwrap()
+    };
+    let refusal = |error: anyhow::Error| {
+        let text = format!("{error:#}");
+        // A name in the refusal must not change the code the operator gets.
+        assert_eq!(
+            NodeControlError::internal(error).code,
+            NodeControlErrorCode::Internal
+        );
+        text
+    };
+    const REFUSED: &str = "all secondaries must be online and endpoint-transition capable before changing the primary endpoint: not ready: ";
+
+    controller.record_heartbeat(office, ago(5));
+    assert_eq!(
+        refusal(edit().await.unwrap_err()),
+        format!("{REFUSED}Garage TLS"),
+        "no heartbeat and a Nodes operation two minutes ago"
+    );
+    controller.record_heartbeat(garage, ago(60));
+    assert_eq!(
+        refusal(edit().await.unwrap_err()),
+        format!("{REFUSED}Garage TLS"),
+        "a heartbeat a minute ago"
+    );
+    controller.record_heartbeat(garage, ago(5));
+    let review = edit().await.unwrap().preview.unwrap();
+    assert_eq!(review.target_endpoint, "192.0.2.10:8054".parse().unwrap());
+    controller
+        .handle(NodeControlCommand::Cancel {
+            preview_id: review.id,
+        })
+        .await
+        .unwrap();
+
+    // A fresh heartbeat readies only an Active, endpoint-transition capable peer.
+    let ready = stored_state(&controller);
+    let mut changed = ready.clone();
+    changed
+        .peers
+        .get_mut(garage)
+        .unwrap()
+        .view
+        .capabilities
+        .endpoint_transition = false;
+    persist(&controller, &changed);
+    assert_eq!(
+        refusal(edit().await.unwrap_err()),
+        format!("{REFUSED}Garage TLS"),
+        "not endpoint-transition capable"
+    );
+    let mut changed = ready.clone();
+    changed.peers.get_mut(office).unwrap().view.state = NodePeerState::Unreachable;
+    persist(&controller, &changed);
+    assert_eq!(
+        refusal(edit().await.unwrap_err()),
+        format!("{REFUSED}Office"),
+        "not Active"
+    );
+    persist(&controller, &ready);
+
+    // A member with no peer record is named from the roster.
+    {
+        let guard = acquire_for_migration(&controller.master).unwrap();
+        let mut members = crate::cluster::membership::MembershipStore::open(&guard).unwrap();
+        let now = crate::cluster::membership::now().unwrap();
+        let credential = SecretString(generate_token().0);
+        let node_id = crate::cluster::membership::random_id();
+        members
+            .admit_prepared(
+                &crate::cluster::membership::random_id(),
+                &node_id,
+                "Attic",
+                "192.0.2.30:8053".parse().unwrap(),
+                &credential,
+                now,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        refusal(edit().await.unwrap_err()),
+        format!("{REFUSED}Attic")
+    );
+}
+
+/// A node remove revokes through the lifecycle, not the IPC handler: the
+/// roster in memory must show the member revoked as soon as it commits.
+#[tokio::test]
+async fn a_node_remove_refreshes_the_roster_after_the_revoke() {
+    use crate::cluster::membership::MemberState;
+    let (_directory, controller, local_id, ids) = primary_fixture(&["Office"]);
+    let master = controller.master.clone();
+    let config: toml::Value = toml::from_str(&std::fs::read_to_string(&master).unwrap()).unwrap();
+    let cluster_id = config["cluster"]["cluster_id"].as_str().unwrap().to_owned();
+    let mut state = crate::cluster::ClusterState::new(
+        crate::config::schema::ClusterRole::Primary,
+        1,
+        String::new(),
+        Vec::new(),
+    );
+    state
+        .configure_membership(master, cluster_id, local_id)
+        .unwrap();
+    let state = Arc::new(state);
+    let observe = Arc::new(crate::cluster::ClusterObserve::new_primary(
+        None,
+        state.clone(),
+        45,
+        64,
+    ));
+    observe.refresh_primary_membership().unwrap();
+    controller.set_observe(observe);
+    let states = || {
+        let (roster, _) = state
+            .membership_view(
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(45),
+            )
+            .unwrap();
+        roster
+            .into_iter()
+            .map(|member| member.state)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(states(), [MemberState::Active]);
+
+    let mut remove = operation(NodeOperationPhase::AwaitingDetach, u64::MAX);
+    remove.preview.kind = NodeOperationKind::Remove;
+    remove.preview.target_node_id = ids[0].clone();
+    controller.ensure_remove_revoked(&remove).await.unwrap();
+
+    assert_eq!(states(), [MemberState::Revoked]);
 }

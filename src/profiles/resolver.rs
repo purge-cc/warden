@@ -4,7 +4,8 @@
 //! task (see `cli::commands::start::handle_schedule_tick`) rebuilds the
 //! map every 60 seconds to re-evaluate schedule windows, storing the ARP
 //! snapshot the rebuild read, and on every SIGHUP / IPC reload the map
-//! swaps atomically (`ArcSwap`).
+//! swaps atomically (`ArcSwap`). [`spawn_arp_refresh`] re-reads the ARP
+//! table every 10 seconds on its own, with or without a schedule.
 //!
 //! # Resolver chain
 //!
@@ -66,7 +67,7 @@ use crate::config::custom_list::CustomListStore;
 use crate::config::list_state::ListState;
 use crate::config::schema::{AdminRule, ConfigV1, Group, Id, ScheduleTargetType};
 use crate::filter::operator_rules::CompiledOperatorRules;
-use crate::ipc::protocol::MappedDeviceDto;
+use crate::ipc::protocol::{MacDropDto, MacDropReason, MappedDeviceDto};
 use crate::lists::source_key::SourceBitMap;
 use crate::operator_rules::activation::ActivePolicyIdentity;
 
@@ -162,10 +163,15 @@ pub struct MappedDeviceSnapshot {
 /// [`MacMismatchRing`] of `AtomicU64`s — no Mutex anywhere. See
 /// [`MAC_MISMATCH_WARN_WINDOW`] for the throttle contract; the ring
 /// replaced an earlier `Mutex<HashMap>` so the hot path stays zero-lock
-/// per CLAUDE.md key rule #1.
+/// per the project rules key rule #1.
 pub struct ProfileResolver {
     inner: ArcSwap<ResolverMap>,
-    arp_by_ip: ArcSwap<HashMap<IpAddr, CompactString>>,
+    arp_by_ip: ArcSwap<ArpSnapshot>,
+    /// Hands out the ticket of each ARP read. See [`ArpSnapshot`].
+    arp_read_ticket: AtomicU64,
+    /// One warning per failure streak, shared by every path that reads the
+    /// ARP table.
+    arp_read_streak: arp::ArpReadStreak,
     /// Per-`(ip, observed_mac)` rate limit on the MAC-mismatch audit
     /// warn. 8-slot sharded ring encoding `(hash << 32) | last_secs`
     /// per slot, indexed by `hash(ip, mac) & 7`. Structural memory
@@ -183,6 +189,20 @@ pub struct ProfileResolver {
 /// expectations: one line per minute per incident is enough for an
 /// operator to notice; any more is noise.
 const MAC_MISMATCH_WARN_WINDOW: Duration = Duration::from_secs(60);
+
+/// How old the ARP snapshot can get. It bounds how long a device on a new
+/// lease stays unidentified, and how long a host that took a reused address
+/// is served the previous holder's profile under `enforce_device_mac`.
+const ARP_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The published ARP table, with the ticket of the read that produced it.
+///
+/// A read takes its ticket before it reads, and the ticket travels in the
+/// snapshot, so a slow older read cannot replace a newer one.
+struct ArpSnapshot {
+    ticket: u64,
+    by_ip: HashMap<IpAddr, CompactString>,
+}
 
 /// 8-slot sharded ring of `AtomicU64` replacing a
 /// `Mutex<HashMap<(IpAddr, CompactString), Instant>>` MAC-
@@ -307,7 +327,7 @@ struct DeviceIndex {
     /// and the TUI Edit modal pre-populates only from that DTO. Without
     /// it the modal cannot show an existing name, and an always-`Some(…)`
     /// submit would blank it on every unrelated edit — the field-omission
-    /// bug class CLAUDE.md documents for `build_blocklist_value` /
+    /// bug class the project rules documents for `build_blocklist_value` /
     /// `upsert_id_keyed`.
     ///
     /// Read by `snapshots_from`, which feeds it into `MappedDeviceDto`
@@ -376,17 +396,23 @@ impl ProfileResolver {
     /// Build a resolver without list-bit projection. List membership is
     /// published with the filter generation, not stored in this resolver.
     pub fn build_without_list_bits(config: &ConfigV1, custom_lists: &CustomListStore) -> Self {
-        let arp_by_ip = build_arp_snapshot();
+        let (arp_by_ip, arp_read_streak) = first_arp_read();
         let map = build_resolver_map(
             Arc::new(config.clone()),
             Arc::new(custom_lists.clone()),
             None,
             ActivePolicyIdentity::default(),
             &arp_by_ip,
+            MapBuild::Policy,
         );
         Self {
             inner: ArcSwap::from_pointee(map),
-            arp_by_ip: ArcSwap::from_pointee(arp_by_ip),
+            arp_by_ip: ArcSwap::from_pointee(ArpSnapshot {
+                ticket: 0,
+                by_ip: arp_by_ip,
+            }),
+            arp_read_ticket: AtomicU64::new(0),
+            arp_read_streak,
             mac_mismatch_warns: MacMismatchRing::new(),
         }
     }
@@ -418,17 +444,23 @@ impl ProfileResolver {
         rules: Arc<CompiledOperatorRules>,
         identity: ActivePolicyIdentity,
     ) -> Self {
-        let arp_by_ip = build_arp_snapshot();
+        let (arp_by_ip, arp_read_streak) = first_arp_read();
         let map = build_resolver_map(
             Arc::new(config.clone()),
             Arc::new(CustomListStore::new()),
             Some(rules),
             identity,
             &arp_by_ip,
+            MapBuild::Policy,
         );
         Self {
             inner: ArcSwap::from_pointee(map),
-            arp_by_ip: ArcSwap::from_pointee(arp_by_ip),
+            arp_by_ip: ArcSwap::from_pointee(ArpSnapshot {
+                ticket: 0,
+                by_ip: arp_by_ip,
+            }),
+            arp_read_ticket: AtomicU64::new(0),
+            arp_read_streak,
             mac_mismatch_warns: MacMismatchRing::new(),
         }
     }
@@ -450,8 +482,7 @@ impl ProfileResolver {
         mut identity: ActivePolicyIdentity,
     ) -> ActivePolicyIdentity {
         let source_config = Arc::new(config.clone());
-        let arp_by_ip = Arc::new(build_arp_snapshot());
-        self.arp_by_ip.store(Arc::clone(&arp_by_ip));
+        let arp_by_ip = self.publish_arp_read(build_arp_snapshot);
         loop {
             let current = self.inner.load_full();
             identity.resolver_generation = current
@@ -464,7 +495,8 @@ impl ProfileResolver {
                 Arc::new(CustomListStore::new()),
                 Some(Arc::clone(&rules)),
                 identity.clone(),
-                &arp_by_ip,
+                &arp_by_ip.by_ip,
+                MapBuild::Policy,
             );
             let previous = self.inner.compare_and_swap(&current, Arc::new(map));
             if Arc::ptr_eq(&current, &previous) {
@@ -507,17 +539,23 @@ impl ProfileResolver {
         custom_lists: &CustomListStore,
         identity: ActivePolicyIdentity,
     ) -> Self {
-        let arp_by_ip = build_arp_snapshot();
+        let (arp_by_ip, arp_read_streak) = first_arp_read();
         let map = build_resolver_map(
             Arc::new(config.clone()),
             Arc::new(custom_lists.clone()),
             None,
             identity,
             &arp_by_ip,
+            MapBuild::Policy,
         );
         Self {
             inner: ArcSwap::from_pointee(map),
-            arp_by_ip: ArcSwap::from_pointee(arp_by_ip),
+            arp_by_ip: ArcSwap::from_pointee(ArpSnapshot {
+                ticket: 0,
+                by_ip: arp_by_ip,
+            }),
+            arp_read_ticket: AtomicU64::new(0),
+            arp_read_streak,
             mac_mismatch_warns: MacMismatchRing::new(),
         }
     }
@@ -531,8 +569,7 @@ impl ProfileResolver {
     ) -> ActivePolicyIdentity {
         let source_config = Arc::new(config.clone());
         let source_custom_lists = Arc::new(custom_lists.clone());
-        let arp_by_ip = Arc::new(build_arp_snapshot());
-        self.arp_by_ip.store(Arc::clone(&arp_by_ip));
+        let arp_by_ip = self.publish_arp_read(build_arp_snapshot);
         loop {
             let current = self.inner.load_full();
             identity.resolver_generation = current
@@ -545,7 +582,8 @@ impl ProfileResolver {
                 Arc::clone(&source_custom_lists),
                 None,
                 identity.clone(),
-                &arp_by_ip,
+                &arp_by_ip.by_ip,
+                MapBuild::Policy,
             );
             let previous = self.inner.compare_and_swap(&current, Arc::new(map));
             if Arc::ptr_eq(&current, &previous) {
@@ -574,20 +612,19 @@ impl ProfileResolver {
     ///
     /// It also re-reads the ARP table and publishes it as the snapshot, so the
     /// addresses the new map learned and the MACs `resolve` checks come from
-    /// the same read.
+    /// the same read. A failed read keeps the previous snapshot for both.
     pub fn refresh_schedules(&self) -> ActivePolicyIdentity {
-        self.rebuild_from_current_sources(build_arp_snapshot())
+        self.rebuild_from_current_sources(build_arp_snapshot)
     }
 
-    /// Rebuild the map from the active policy sources and `arp_by_ip`, and
-    /// store that ARP map as the snapshot first (the store order of
+    /// Rebuild the map from the active policy sources and the ARP read, and
+    /// publish that read as the snapshot first (the store order of
     /// [`Self::swap`]).
     fn rebuild_from_current_sources(
         &self,
-        arp_by_ip: HashMap<IpAddr, CompactString>,
+        read: impl FnOnce() -> std::io::Result<HashMap<IpAddr, CompactString>>,
     ) -> ActivePolicyIdentity {
-        let arp_by_ip = Arc::new(arp_by_ip);
-        self.arp_by_ip.store(Arc::clone(&arp_by_ip));
+        let arp_by_ip = self.publish_arp_read(read);
         loop {
             let current = self.inner.load_full();
             let mut identity = current.policy_identity.clone();
@@ -597,7 +634,8 @@ impl ProfileResolver {
                 Arc::clone(&current.source_custom_lists),
                 current.source_operator_rules.clone(),
                 identity.clone(),
-                &arp_by_ip,
+                &arp_by_ip.by_ip,
+                MapBuild::ScheduleTick,
             );
             let previous = self.inner.compare_and_swap(&current, Arc::new(map));
             if Arc::ptr_eq(&current, &previous) {
@@ -613,6 +651,16 @@ impl ProfileResolver {
     /// pre-computed at config swap (and on every 60s schedule tick), so
     /// this fn never consults the wall clock directly.
     pub fn resolve(&self, ip: &IpAddr) -> Resolution {
+        self.resolve_with(ip, true)
+    }
+
+    /// [`resolve`](Self::resolve) for an operator or agent probe: the same
+    /// answer, but no MAC audit warning and no use of its throttle ring.
+    pub fn resolve_quiet(&self, ip: &IpAddr) -> Resolution {
+        self.resolve_with(ip, false)
+    }
+
+    fn resolve_with(&self, ip: &IpAddr, audit: bool) -> Resolution {
         let map = self.inner.load();
         let arp = self.arp_by_ip.load();
 
@@ -631,96 +679,58 @@ impl ProfileResolver {
         // IP-pin. Such a source falls through to level 4 (subnet) — not
         // to "default-only", because the operator may still have wired a
         // subnet-level profile for it.
-        let device_candidate = match map.devices_by_ip.get(&ip) {
-            Some(dev) => {
-                if let Some(pin) = dev.mac_pin.as_deref() {
-                    if map.enforce_mac {
-                        match arp.get(&ip) {
-                            Some(current) if current.as_str() == pin => Some(dev.clone()),
-                            Some(current) => match map.devices_by_mac.get(current.as_str()) {
-                                // One of this device's aliases.
-                                Some(owner) if owner.id == dev.id => Some(dev.clone()),
-                                Some(owner) => {
-                                    self.warn_mac_owned_by_other_device(ip, dev, owner, current);
-                                    Some(owner.clone())
-                                }
-                                None => {
-                                    if self.mac_mismatch_warns.should_warn(
-                                        ip,
-                                        current,
-                                        Instant::now(),
-                                    ) {
-                                        tracing::warn!(
-                                            target: "audit",
-                                            %ip,
-                                            device = %dev.id.as_str(),
-                                            pinned_mac = %pin,
-                                            observed_mac = %current,
-                                            "MAC mismatch — dropping device / group / schedule levels, \
-                                             falling through to subnet / default",
-                                        );
-                                    }
-                                    None
-                                }
-                            },
-                            // Missing ARP entry: forgiving behaviour, trust the pin.
-                            None => Some(dev.clone()),
-                        }
-                    } else {
-                        Some(dev.clone())
-                    }
-                } else if map.enforce_mac {
-                    // Device pinned by IP only, no MAC pin, under
-                    // `enforce_device_mac`.
-                    // IP-only acceptance is bypassable in ~30 s (CLAUDE.md
-                    // key rule #9 — ARP-spoof the pinned IP and inherit
-                    // this device's profile). The `[server]` docs already
-                    // promise a pin-less device falls through to the
-                    // default profile under `enforce_device_mac`; honour
-                    // that contract here instead of granting the device
-                    // profile on IP alone. Mirrors the MAC-mismatch
-                    // fall-through above — drop device / group / schedule
-                    // levels, continue to subnet / default. An ARP MAC that
-                    // a configured device owns still identifies a device:
-                    // this one through an alias, or another one seen here.
-                    let owner = arp.get(&ip).and_then(|mac| {
-                        map.devices_by_mac
-                            .get(mac.as_str())
-                            .map(|owner| (mac, owner))
-                    });
-                    match owner {
-                        Some((_, owner)) if owner.id == dev.id => Some(dev.clone()),
-                        Some((mac, owner)) => {
-                            self.warn_mac_owned_by_other_device(ip, dev, owner, mac);
-                            Some(owner.clone())
-                        }
-                        None => {
-                            let sentinel = CompactString::from("<no-mac-pin>");
-                            if self
-                                .mac_mismatch_warns
-                                .should_warn(ip, &sentinel, Instant::now())
-                            {
-                                tracing::warn!(
-                                    target: "audit",
-                                    %ip,
-                                    device = %dev.id.as_str(),
-                                    "device pinned by IP only (no MAC) under \
-                                     enforce_device_mac — dropping device / group / \
-                                     schedule levels, falling through to subnet / default",
-                                );
-                            }
-                            None
-                        }
-                    }
-                } else {
-                    Some(dev.clone())
+        let device_candidate = match match_device(&map, &arp.by_ip, ip) {
+            DeviceMatch::Accepted(dev) => Some(dev),
+            DeviceMatch::NoDevice => None,
+            DeviceMatch::OwnedByOther {
+                pinned,
+                owner,
+                observed,
+            } => {
+                if audit {
+                    self.warn_mac_owned_by_other_device(ip, pinned, owner, observed);
                 }
+                Some(owner)
             }
-            None => {
-                // No IP pin matched. Try MAC-based lookup via ARP.
-                arp.get(&ip)
-                    .and_then(|mac| map.devices_by_mac.get(mac.as_str()))
-                    .cloned()
+            DeviceMatch::OtherMac {
+                pinned,
+                pin,
+                observed,
+            } => {
+                if audit
+                    && self
+                        .mac_mismatch_warns
+                        .should_warn(ip, observed, Instant::now())
+                {
+                    tracing::warn!(
+                        target: "audit",
+                        %ip,
+                        device = %pinned.id.as_str(),
+                        pinned_mac = %pin,
+                        observed_mac = %observed,
+                        "MAC mismatch — dropping device / group / schedule levels, \
+                         falling through to subnet / default",
+                    );
+                }
+                None
+            }
+            DeviceMatch::NoMac { pinned } => {
+                let sentinel = CompactString::from("<no-mac-pin>");
+                if audit
+                    && self
+                        .mac_mismatch_warns
+                        .should_warn(ip, &sentinel, Instant::now())
+                {
+                    tracing::warn!(
+                        target: "audit",
+                        %ip,
+                        device = %pinned.id.as_str(),
+                        "device pinned by IP only (no MAC) under \
+                         enforce_device_mac — dropping device / group / \
+                         schedule levels, falling through to subnet / default",
+                    );
+                }
+                None
             }
         };
 
@@ -896,6 +906,16 @@ impl ProfileResolver {
             .map(|d| d.display_name.clone())
     }
 
+    /// Display name of profile `id` in the current snapshot; a reload after a resolve gives the new name of that same id.
+    pub fn profile_display_name(&self, id: &str) -> Option<String> {
+        self.inner
+            .load()
+            .source_config
+            .profiles
+            .get(id)
+            .map(|profile| profile.display_name.clone())
+    }
+
     /// Iterator-friendly access to the default (level-5) profile, for
     /// boot-path code that wants a permissive `Arc<ResolvedProfile>` in
     /// hand even when the source IP hasn't been produced yet.
@@ -946,7 +966,7 @@ impl ProfileResolver {
     /// with the primary address; counters are zero until the IPC
     /// handler fills them from the stats engine.
     pub fn list_mapped_devices(&self) -> Vec<MappedDeviceSnapshot> {
-        snapshots_from(&self.inner.load(), &self.arp_by_ip.load())
+        snapshots_from(&self.inner.load(), &self.arp_by_ip.load().by_ip)
     }
 
     /// Single-shot snapshot for IPC `GetAllDevices` — atomically loads
@@ -956,8 +976,9 @@ impl ProfileResolver {
     pub fn snapshot_for_ipc(&self) -> (Vec<MappedDeviceSnapshot>, HashMap<IpAddr, String>) {
         let map_guard = self.inner.load();
         let arp_guard = self.arp_by_ip.load();
-        let mapped = snapshots_from(&map_guard, &arp_guard);
+        let mapped = snapshots_from(&map_guard, &arp_guard.by_ip);
         let arp = arp_guard
+            .by_ip
             .iter()
             .map(|(ip, mac)| (*ip, mac.to_string()))
             .collect();
@@ -966,11 +987,42 @@ impl ProfileResolver {
 
     /// Re-read `/proc/net/arp` and swap the snapshot. Called off the
     /// hot path by the IPC handler at TUI poll cadence, so new DHCP
-    /// leases materialise in the Unmapped column within ~5 s.
+    /// leases materialise in the Unmapped column within ~5 s, sooner
+    /// than the timer in [`spawn_arp_refresh`].
     pub fn refresh_arp(&self) {
-        let arp_by_ip = build_arp_snapshot();
-        tracing::debug!(entries = arp_by_ip.len(), "arp snapshot refreshed");
-        self.arp_by_ip.store(Arc::new(arp_by_ip));
+        self.publish_arp_read(build_arp_snapshot);
+    }
+
+    /// Store a good ARP read as the snapshot and return the snapshot in
+    /// force. A failed read says nothing about who is on the network, so it
+    /// keeps the previous one: an empty snapshot would take their device,
+    /// group and schedule levels from every device identified by MAC.
+    ///
+    /// A snapshot with a newer ticket is never replaced: that read started
+    /// later, so the caller gets it back instead of its own.
+    fn publish_arp_read(
+        &self,
+        read: impl FnOnce() -> std::io::Result<HashMap<IpAddr, CompactString>>,
+    ) -> Arc<ArpSnapshot> {
+        let ticket = self.arp_read_ticket.fetch_add(1, Ordering::Relaxed) + 1;
+        let Some(by_ip) = self.arp_read_streak.check(read()) else {
+            return self.arp_by_ip.load_full();
+        };
+        let entries = by_ip.len();
+        let fresh = Arc::new(ArpSnapshot { ticket, by_ip });
+        loop {
+            let current = self.arp_by_ip.load_full();
+            if current.ticket > ticket {
+                return current;
+            }
+            let previous = self
+                .arp_by_ip
+                .compare_and_swap(&current, Arc::clone(&fresh));
+            if Arc::ptr_eq(&current, &previous) {
+                tracing::debug!(entries, "arp snapshot refreshed");
+                return fresh;
+            }
+        }
     }
 
     /// Shared name → device-id lookup behind [`Self::resolve_network_name`]
@@ -1039,7 +1091,7 @@ impl ProfileResolver {
         // Zero-alloc fast path for the ~100% of operators not using this
         // feature (and the ~100% of queries, for those who are): skip the
         // to_ascii_lowercase() heap allocation below when no device has a
-        // network_name configured at all. CLAUDE.md rule 1 / this module's
+        // network_name configured at all. the project rules rule 1 / this module's
         // header: zero-alloc on the hot path is a product invariant, not a
         // preference.
         if map.network_names.is_empty() && map.network_name_wildcards.is_empty() {
@@ -1058,14 +1110,16 @@ impl ProfileResolver {
         let mut candidates: Vec<IpAddr> = Vec::new();
         if let Some(pin) = dev.mac_pin.as_deref() {
             candidates.extend(
-                arp.iter()
+                arp.by_ip
+                    .iter()
                     .filter(|(_, mac)| mac.as_str() == pin)
                     .map(|(ip, _)| *ip),
             );
         }
         for alias in &dev.mac_aliases {
             candidates.extend(
-                arp.iter()
+                arp.by_ip
+                    .iter()
                     .filter(|(_, mac)| mac.as_str() == alias.as_str())
                     .map(|(ip, _)| *ip),
             );
@@ -1108,7 +1162,11 @@ impl ProfileResolver {
     /// path instead of the intended match.
     #[cfg(test)]
     pub fn test_only_set_arp_snapshot(&self, entries: &[(IpAddr, &str)]) {
-        self.arp_by_ip.store(Arc::new(test_arp_map(entries)));
+        let ticket = self.arp_read_ticket.fetch_add(1, Ordering::Relaxed) + 1;
+        self.arp_by_ip.store(Arc::new(ArpSnapshot {
+            ticket,
+            by_ip: test_arp_map(entries),
+        }));
     }
 
     /// Test-only: rebuild the map from synthetic ARP entries, as the 60 s
@@ -1116,7 +1174,7 @@ impl ProfileResolver {
     /// snapshot. MACs are folded as in [`Self::test_only_set_arp_snapshot`].
     #[cfg(test)]
     pub fn test_only_rebuild_with_arp(&self, entries: &[(IpAddr, &str)]) {
-        self.rebuild_from_current_sources(test_arp_map(entries));
+        self.rebuild_from_current_sources(|| Ok(test_arp_map(entries)));
     }
 }
 
@@ -1301,6 +1359,15 @@ fn unfiltered_variant(
     }
 }
 
+/// Why the map is built. The reason picks the level of the build line,
+/// because a schedule tick rebuilds the map every minute.
+enum MapBuild {
+    /// A start or a reload of the policy.
+    Policy,
+    /// The schedule tick.
+    ScheduleTick,
+}
+
 fn build_resolver_map(
     source_config: Arc<ConfigV1>,
     source_custom_lists: Arc<CustomListStore>,
@@ -1309,6 +1376,7 @@ fn build_resolver_map(
     policy_identity: ActivePolicyIdentity,
     // The caller's one ARP read, which it also stores as the snapshot.
     arp_by_ip: &HashMap<IpAddr, CompactString>,
+    reason: MapBuild,
 ) -> ResolverMap {
     let config = source_config.as_ref();
     let custom_lists = source_custom_lists.as_ref();
@@ -1683,16 +1751,28 @@ fn build_resolver_map(
         active_schedule_by_device.insert(dev_id, entry);
     }
 
-    tracing::info!(
-        profile_count = profiles.len(),
-        device_count = devices_by_id.len(),
-        group_count = config.groups.len(),
-        subnet_count = subnets.len(),
-        schedule_count = config.schedules.len(),
-        active_schedule_count = active_schedule_by_device.len(),
-        enforce_mac = config.server.enforce_device_mac,
-        "profile map built"
-    );
+    match reason {
+        MapBuild::Policy => tracing::info!(
+            profile_count = profiles.len(),
+            device_count = devices_by_id.len(),
+            group_count = config.groups.len(),
+            subnet_count = subnets.len(),
+            schedule_count = config.schedules.len(),
+            active_schedule_count = active_schedule_by_device.len(),
+            enforce_mac = config.server.enforce_device_mac,
+            "profile map built"
+        ),
+        MapBuild::ScheduleTick => tracing::debug!(
+            profile_count = profiles.len(),
+            device_count = devices_by_id.len(),
+            group_count = config.groups.len(),
+            subnet_count = subnets.len(),
+            schedule_count = config.schedules.len(),
+            active_schedule_count = active_schedule_by_device.len(),
+            enforce_mac = config.server.enforce_device_mac,
+            "profile map built"
+        ),
+    }
 
     let slug_to_id = build_slug_to_id_map(config);
 
@@ -1950,7 +2030,7 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn build_arp_snapshot() -> HashMap<IpAddr, CompactString> {
+fn build_arp_snapshot() -> std::io::Result<HashMap<IpAddr, CompactString>> {
     // Invariant: ARP MACs are stored upper-case. `read_arp_by_ip`
     // folds case at the `/proc/net/arp` boundary (arp.rs), matching the
     // upper-cased `mac_pin` / `mac_aliases` the resolver compares against.
@@ -1962,6 +2042,170 @@ fn build_arp_snapshot() -> HashMap<IpAddr, CompactString> {
     // refresh. `/proc/net/arp` is per-IP, so the IP-keyed read is
     // lossless and needs no inversion.
     arp::read_arp_by_ip()
+}
+
+/// The first read of a new resolver. With no previous snapshot to keep, a
+/// failed read starts empty, and the streak stays open for the next reads.
+fn first_arp_read() -> (HashMap<IpAddr, CompactString>, arp::ArpReadStreak) {
+    let streak = arp::ArpReadStreak::default();
+    let arp_by_ip = streak.check(build_arp_snapshot()).unwrap_or_default();
+    (arp_by_ip, streak)
+}
+
+/// Refresh the ARP snapshot every [`ARP_REFRESH_INTERVAL`] until the handle
+/// is aborted. Only the snapshot moves: addresses the map registered from
+/// ARP change at the next rebuild, and no resolver generation is spent.
+pub fn spawn_arp_refresh(resolver: Arc<ProfileResolver>) -> tokio::task::JoinHandle<()> {
+    spawn_arp_refresh_with(resolver, ARP_REFRESH_INTERVAL, build_arp_snapshot)
+}
+
+fn spawn_arp_refresh_with<R>(
+    resolver: Arc<ProfileResolver>,
+    every: Duration,
+    read: R,
+) -> tokio::task::JoinHandle<()>
+where
+    R: Fn() -> std::io::Result<HashMap<IpAddr, CompactString>> + Clone + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let resolver = Arc::clone(&resolver);
+            let read = read.clone();
+            // The read parses a file: keep it off the workers that serve DNS.
+            let refresh = tokio::task::spawn_blocking(move || {
+                resolver.publish_arp_read(read);
+            });
+            if let Err(e) = refresh.await {
+                tracing::warn!(error = %e, "ARP refresh task failed; serving previous snapshot");
+            }
+        }
+    })
+}
+
+/// What the device levels of `resolve` get at one address. It borrows from
+/// the snapshots, so the query path allocates nothing for it.
+enum DeviceMatch<'a> {
+    Accepted(&'a Arc<DeviceIndex>),
+    NoDevice,
+    /// `pinned` has no MAC pin, and no configured device owns the ARP MAC.
+    NoMac {
+        pinned: &'a Arc<DeviceIndex>,
+    },
+    /// The ARP MAC is not `pinned`'s, and no configured device owns it.
+    OtherMac {
+        pinned: &'a Arc<DeviceIndex>,
+        pin: &'a str,
+        observed: &'a CompactString,
+    },
+    /// The ARP MAC is `owner`'s, so the address resolves as `owner`.
+    OwnedByOther {
+        pinned: &'a Arc<DeviceIndex>,
+        owner: &'a Arc<DeviceIndex>,
+        observed: &'a CompactString,
+    },
+}
+
+/// The one device match, for `ip` in canonical form. `resolve` logs from the
+/// outcome and the device listing reads it, so this logs nothing.
+fn match_device<'a>(
+    map: &'a ResolverMap,
+    arp: &'a HashMap<IpAddr, CompactString>,
+    ip: IpAddr,
+) -> DeviceMatch<'a> {
+    match map.devices_by_ip.get(&ip) {
+        Some(dev) => {
+            if let Some(pin) = dev.mac_pin.as_deref() {
+                if map.enforce_mac {
+                    match arp.get(&ip) {
+                        Some(current) if current.as_str() == pin => DeviceMatch::Accepted(dev),
+                        Some(current) => match map.devices_by_mac.get(current.as_str()) {
+                            // One of this device's aliases.
+                            Some(owner) if owner.id == dev.id => DeviceMatch::Accepted(dev),
+                            Some(owner) => DeviceMatch::OwnedByOther {
+                                pinned: dev,
+                                owner,
+                                observed: current,
+                            },
+                            None => DeviceMatch::OtherMac {
+                                pinned: dev,
+                                pin,
+                                observed: current,
+                            },
+                        },
+                        // Missing ARP entry: forgiving behaviour, trust the pin.
+                        None => DeviceMatch::Accepted(dev),
+                    }
+                } else {
+                    DeviceMatch::Accepted(dev)
+                }
+            } else if map.enforce_mac {
+                // Device pinned by IP only, no MAC pin, under
+                // `enforce_device_mac`.
+                // IP-only acceptance is bypassable in ~30 s (the project rules
+                // key rule #9 — ARP-spoof the pinned IP and inherit
+                // this device's profile). The `[server]` docs already
+                // promise a pin-less device falls through to the
+                // default profile under `enforce_device_mac`; honour
+                // that contract here instead of granting the device
+                // profile on IP alone. Mirrors the MAC-mismatch
+                // fall-through above — drop device / group / schedule
+                // levels, continue to subnet / default. An ARP MAC that
+                // a configured device owns still identifies a device:
+                // this one through an alias, or another one seen here.
+                let owner = arp.get(&ip).and_then(|mac| {
+                    map.devices_by_mac
+                        .get(mac.as_str())
+                        .map(|owner| (mac, owner))
+                });
+                match owner {
+                    Some((_, owner)) if owner.id == dev.id => DeviceMatch::Accepted(dev),
+                    Some((mac, owner)) => DeviceMatch::OwnedByOther {
+                        pinned: dev,
+                        owner,
+                        observed: mac,
+                    },
+                    None => DeviceMatch::NoMac { pinned: dev },
+                }
+            } else {
+                DeviceMatch::Accepted(dev)
+            }
+        }
+        None => {
+            // No IP pin matched. Try MAC-based lookup via ARP.
+            match arp
+                .get(&ip)
+                .and_then(|mac| map.devices_by_mac.get(mac.as_str()))
+            {
+                Some(dev) => DeviceMatch::Accepted(dev),
+                None => DeviceMatch::NoDevice,
+            }
+        }
+    }
+}
+
+/// The marker for a device that [`match_device`] drops at its pinned address.
+/// The resolver decides per address and a row is per device, so this says
+/// what happens at the pin and nothing about the device's other addresses.
+fn mac_drop_at(
+    pinned: IpAddr,
+    map: &ResolverMap,
+    arp: &HashMap<IpAddr, CompactString>,
+) -> Option<MacDropDto> {
+    let ip = canonical_ip(pinned);
+    let (reason, owner) = match match_device(map, arp, ip) {
+        DeviceMatch::Accepted(_) | DeviceMatch::NoDevice => return None,
+        DeviceMatch::NoMac { .. } => (MacDropReason::NoMac, None),
+        DeviceMatch::OtherMac { .. } => (MacDropReason::OtherMac, None),
+        DeviceMatch::OwnedByOther { owner, .. } => (MacDropReason::OtherMac, Some(owner)),
+    };
+    Some(MacDropDto {
+        reason,
+        ip: ip.to_string(),
+        profile: address_profile_name(owner.map(Arc::as_ref), Some(ip), map),
+    })
 }
 
 fn snapshots_from(
@@ -2075,6 +2319,7 @@ fn snapshots_from(
             // doesn't have to also re-walk the OUI database.
             vendor: None,
             unfiltered: index.unfiltered,
+            mac_drop: index.configured_ip.and_then(|ip| mac_drop_at(ip, map, arp)),
         };
 
         snapshots.push(MappedDeviceSnapshot {
@@ -2102,12 +2347,24 @@ fn snapshots_from(
 /// device. Cost stays O(subnets) per snapshot device — small in practice
 /// (≤10 subnets in typical configs) and only on the cold IPC poll path.
 fn effective_profile_name(index: &DeviceIndex, map: &ResolverMap) -> String {
-    if let Some(prof) = index.direct_profile.as_ref() {
-        return prof.name.to_string();
-    }
-    if let Some(groups) = map.device_groups.get(&index.id) {
-        if let Some(first) = groups.first() {
-            return first.profile.name.to_string();
+    address_profile_name(Some(index), index.configured_ip, map)
+}
+
+/// The same chain for one source: the levels of the identified `device`, if
+/// any, then the subnet of `ip`, then the default.
+fn address_profile_name(
+    device: Option<&DeviceIndex>,
+    ip: Option<IpAddr>,
+    map: &ResolverMap,
+) -> String {
+    if let Some(index) = device {
+        if let Some(prof) = index.direct_profile.as_ref() {
+            return prof.name.to_string();
+        }
+        if let Some(groups) = map.device_groups.get(&index.id) {
+            if let Some(first) = groups.first() {
+                return first.profile.name.to_string();
+            }
         }
     }
     // Level 4: longest-prefix subnet match. Without it the IPC snapshot
@@ -2116,7 +2373,7 @@ fn effective_profile_name(index: &DeviceIndex, map: &ResolverMap) -> String {
     // e.g. an IoT bulb with `configured_ip` inside a `[[subnets]]` block
     // and no direct or group mapping. `map.subnets` is sorted prefix-DESC
     // so the first hit is the longest-prefix winner, matching `resolve()`.
-    if let Some(ip) = index.configured_ip {
+    if let Some(ip) = ip {
         // Same normalisation `resolve` applies to the query source, or a pin
         // written in mapped form is shown the global default while the
         // resolver actually hands that device the subnet's profile.

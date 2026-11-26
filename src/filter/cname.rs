@@ -24,8 +24,11 @@ use crate::profiles::profile::ResolvedProfile;
 /// Why a CNAME hop in the chain caused a block.
 ///
 /// The dynamic variants ([`BlockSource::List`], [`BlockSource::Rule`])
-/// carry just enough payload to populate the audit log and TUI badge
-/// without a second filter probe at log time. The
+/// carry their payload so no second filter probe is needed. The `List` bit
+/// pins the per-list counter of a CNAME block. [`BlockSource::describe`]
+/// renders the payload for `blocked_by` (`warden query`, `GET /api/query`),
+/// whose probe `FilterEngine::evaluate_active_operator_policy` emits only
+/// `List`, `CustomList` or `AdminBlock`. The
 /// built-in variants ([`BlockSource::CnameLoop`],
 /// [`BlockSource::CnameDepthExceeded`], [`BlockSource::CnameMalformed`]) are emitted by the walker
 /// itself when the chain shape is the threat — neither hop sits in any
@@ -77,7 +80,8 @@ pub enum BlockSource {
 }
 
 impl BlockSource {
-    /// Stable string label for audit logs and TUI badges.
+    /// Stable string label for the CNAME-block debug trace and
+    /// [`BlockSource::describe`].
     ///
     /// Only the static label is returned (no payload). Pinned in
     /// `tests/frozen_strings_s45_p1.rs` so a future variant rename
@@ -1518,7 +1522,8 @@ mod tests {
     fn walk_response_returns_offending_name_byte_identical() {
         // Upstream returns a mixed-case target; the walker must
         // case-normalise before lookup AND in the `offending` field
-        // (the audit log + TUI badge consume this directly).
+        // (the query log `cname_chain_via` and the TUI Query Log detail
+        // show it as is).
         let records = [cname_record("a.example.com", "EVIL.COM")];
         let engine = engine_blocking(&["evil.com"]);
         let profile = permissive_with_bit0(&engine);

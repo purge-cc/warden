@@ -1,4 +1,4 @@
-//! Sprint 49 (Lists & Categories v1) — T5 frozen-strings test.
+//! an earlier release (Lists & Categories v1) — T5 frozen-strings test.
 //!
 //! **This file is now a tombstone. Both strings it pinned are gone.**
 //!
@@ -26,7 +26,7 @@
 //!
 //! **The file is kept, empty, on purpose.** Deleting it would erase the
 //! only breadcrumb from the S49 design-doc references (§6 R3, §9) and
-//! from `DONE.md` / `VERSION.md`, which name this path directly and are
+//! from `the project history` / `VERSION.md`, which name this path directly and are
 //! append-only. A future agent following one of those references lands
 //! here and is told where the strings went; a 404 would send them
 //! grepping. Delete it only once nothing points at it any more.

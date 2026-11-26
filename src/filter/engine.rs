@@ -90,7 +90,7 @@
 //! # Subdomain walk sites
 //!
 //! The byte-offset suffix scan — a `for` loop over the domain's bytes
-//! filtering on `b'.'`, per the CLAUDE.md hot-path discipline (NOT
+//! filtering on `b'.'`, per the the project rules hot-path discipline (NOT
 //! `find('.')` + substring) — appears in two places in this module:
 //!
 //! 1. [`FilterEngine::evaluate_inner`] — the profile-aware kernel
@@ -1500,7 +1500,7 @@ impl FilterEngine {
     /// against ~23.6 for an unsharded slice, so **sharding now *reduces*
     /// search depth** — under hashing it was a measured latency cost, under
     /// binary search it is a win. Still zero-allocation and zero-lock, which
-    /// is what CLAUDE.md's hot-path rule requires; O(1) was never the rule.
+    /// is what the project rules's hot-path rule requires; O(1) was never the rule.
     ///
     /// # The `list_bitmask` short-circuit moved in here
     ///
@@ -1642,8 +1642,8 @@ impl FilterEngine {
     /// Dashboard v2 `block_list_bit` shape. Multi-list attribution
     /// requires a new variant, not a wider `List(u8)` payload.
     ///
-    /// Used by the CNAME walker (`cname::walk_response`) to populate the
-    /// `cname_block` audit log event in a single pass — replacing the
+    /// Used by the CNAME walker (`cname::walk_response`) to attribute a
+    /// chain block (the query log list bit) in a single pass — replacing the
     /// previous second pass via `cname::attribute_block_source` that
     /// re-walked the same domain after `evaluate` had already decided.
     /// One walk on the block path; attribution is authoritative, not
@@ -1776,8 +1776,8 @@ impl FilterEngine {
             // Attribution coarsens to AdminBlock here by design: even when a
             // specific `$important` deny rule was the
             // proximate match, under `block_all` the operator's profile-level
-            // "deny everything" policy IS the reason, so the audit log / CNAME
-            // `cname_source` records the policy, not the incidental rule.
+            // "deny everything" policy IS the reason, so the CNAME walker's
+            // `BlockSource` names the policy, not the incidental rule.
             // `evaluate_attributed` is precise everywhere else; this is the one
             // deliberate coarsening.
             return (
@@ -1924,7 +1924,7 @@ impl FilterEngine {
         }
 
         // Subdomain walk: byte-offset scan for '.' (NOT find('.') + substring
-        // per CLAUDE.md hot-path discipline).
+        // per the project rules hot-path discipline).
         let bytes = domain.as_bytes();
         for (i, &byte) in bytes.iter().enumerate() {
             if byte != b'.' {
@@ -2219,7 +2219,7 @@ impl FilterEngine {
     }
 }
 
-/// Stable audit-log label for a [`RulePattern`].
+/// Stable label for a [`RulePattern`], the payload of `BlockSource::Rule`.
 ///
 /// Used by [`FilterEngine::evaluate_attributed`] to populate
 /// `BlockSource::Rule(label)` in one pass. Moved here from `cname.rs`

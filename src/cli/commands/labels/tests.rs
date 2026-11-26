@@ -44,6 +44,56 @@ fn labels_of(master: &Path) -> Vec<Label> {
         .labels
 }
 
+/// The CLI refuses label text that would act on the terminal, as a plan
+/// does, and writes nothing.
+#[tokio::test]
+async fn label_text_with_a_bidi_mark_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = mk_master(&dir);
+    let sock = fake_socket(&dir);
+    let add = |name: &'static str, description: Option<&'static str>| {
+        run_add(
+            &master,
+            &sock,
+            "home",
+            "department",
+            Some(name),
+            description,
+            None,
+        )
+    };
+    let error = add("Home\u{202e}", None).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "display_name must be non-empty text without control or bidi characters"
+    );
+    let error = add("Home", Some("Rooms\u{2066}")).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "description must be non-empty text without control or bidi characters"
+    );
+    assert!(labels_of(&master).is_empty());
+    add("Home", None).await.unwrap();
+    let error = run_set(
+        &master,
+        &sock,
+        "home",
+        "description",
+        "Rooms\u{2066}",
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "value must be text without control or bidi characters"
+    );
+    let labels = labels_of(&master);
+    assert_eq!(labels[0].display_name, "Home");
+    assert!(labels[0].description.is_none());
+}
+
 #[tokio::test]
 async fn add_label_succeeds() {
     let dir = tempfile::tempdir().unwrap();
@@ -647,68 +697,92 @@ fn upsert_is_keyed_on_the_pair_not_the_id() {
     // The precise failure `upsert_id_keyed` would have caused: two
     // rows sharing an id, the second overwriting the first.
     let mut doc = Value::Table(Default::default());
-    let row = |kind: &str| {
-        let mut t = toml::map::Map::new();
-        t.insert("id".into(), Value::String("personal".into()));
-        t.insert("kind".into(), Value::String(kind.into()));
-        t.insert("display_name".into(), Value::String(kind.into()));
-        Value::Table(t)
+    let add = |kind| LabelOp::Add {
+        id: "personal".into(),
+        kind,
+        display_name: None,
+        description: None,
     };
-    assert!(upsert_label(
-        &mut doc,
-        LabelKind::Department,
-        "personal",
-        row("department")
-    )
-    .unwrap());
-    assert!(upsert_label(
-        &mut doc,
-        LabelKind::DeviceType,
-        "personal",
-        row("device-type")
-    )
-    .unwrap());
+    assert!(add(LabelKind::Department).stage(&mut doc).unwrap());
+    assert!(add(LabelKind::DeviceType).stage(&mut doc).unwrap());
     let arr = doc.get("labels").unwrap().as_array().unwrap();
     assert_eq!(arr.len(), 2, "the department row must survive");
 
     // Same pair again → replace, not append.
-    assert!(!upsert_label(
-        &mut doc,
-        LabelKind::Department,
-        "personal",
-        row("department")
-    )
-    .unwrap());
+    assert!(!add(LabelKind::Department).stage(&mut doc).unwrap());
     assert_eq!(doc.get("labels").unwrap().as_array().unwrap().len(), 2);
 }
 
 #[test]
 fn remove_is_keyed_on_the_pair_too() {
     let mut doc = Value::Table(Default::default());
-    let row = |kind: &str| {
-        let mut t = toml::map::Map::new();
-        t.insert("id".into(), Value::String("personal".into()));
-        t.insert("kind".into(), Value::String(kind.into()));
-        Value::Table(t)
+    for kind in [LabelKind::Department, LabelKind::DeviceType] {
+        let add = LabelOp::Add {
+            id: "personal".into(),
+            kind,
+            display_name: None,
+            description: None,
+        };
+        add.stage(&mut doc).unwrap();
+    }
+    let remove = LabelOp::Remove {
+        id: "personal".into(),
+        kind: LabelKind::DeviceType,
     };
-    upsert_label(
-        &mut doc,
-        LabelKind::Department,
-        "personal",
-        row("department"),
-    )
-    .unwrap();
-    upsert_label(
-        &mut doc,
-        LabelKind::DeviceType,
-        "personal",
-        row("device-type"),
-    )
-    .unwrap();
-    assert!(remove_label(&mut doc, LabelKind::DeviceType, "personal").unwrap());
+    assert!(remove.stage(&mut doc).unwrap());
     let arr = doc.get("labels").unwrap().as_array().unwrap();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0].get("kind").unwrap().as_str(), Some("department"));
+}
+
+/// The CLI writes `owner` labels (`add_label_succeeds`); a plan refuses
+/// every operation that would write or remove one, before staging.
+#[test]
+fn owner_label_is_refused_through_the_engine() {
+    use crate::operator_rules::{ErrorCode, OperatorRulesService, PageRequest, TransportLimits};
+    use crate::policy_write::{PlanView, PolicyOp, PolicyPlan, PolicyRequest, Tier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let service = OperatorRulesService::new(mk_master(&dir));
+    let revision = service
+        .read(PageRequest::default(), TransportLimits::REST)
+        .unwrap()
+        .config_revision;
+    let set = |kind, field: &str, value: &str| LabelOp::Set {
+        id: "dweller".into(),
+        kind,
+        field: field.into(),
+        value: value.into(),
+    };
+    let owner_ops = [
+        LabelOp::Add {
+            id: "dweller".into(),
+            kind: LabelKind::Owner,
+            display_name: None,
+            description: None,
+        },
+        set(LabelKind::Owner, "display_name", "Edo"),
+        set(LabelKind::Department, "kind", "owner"),
+        LabelOp::Remove {
+            id: "dweller".into(),
+            kind: LabelKind::Owner,
+        },
+    ];
+    let unreachable = |_: &PlanView<'_>| -> Tier { panic!("a refused plan is never classified") };
+    for op in owner_ops {
+        let request = PolicyRequest {
+            request_id: "plan".into(),
+            expected_config_revision: revision.clone(),
+            operations: vec![PolicyOp::Label(op.clone())],
+        };
+        let error =
+            PolicyPlan::build(&service, &request, TransportLimits::REST, &unreachable).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{op:?}");
+        assert!(error.message.contains("owner labels"), "{op:?}: {error:?}");
+    }
+    PolicyOp::Label(set(LabelKind::Department, "display_name", "Edo"))
+        .validate()
+        .unwrap();
 }
 
 #[test]

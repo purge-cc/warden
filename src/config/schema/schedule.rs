@@ -38,9 +38,10 @@ pub enum ScheduleTargetType {
 /// that instant (`ParsedSchedule::is_active` checks expiry first), so an
 /// expired row on disk is inert. The validator WARNs on — never refuses —
 /// an already-expired entry: refusing would brick boot/reload/CLI for a
-/// row that no longer does anything. Expired rows are pruned from disk by the daemon's 60-second schedule
-/// tick and by `warden device quiet`'s pre-clean; `warden schedule
-/// remove <id>` drops one on demand.
+/// row that no longer does anything. Nothing prunes expired rows on a
+/// timer: the daemon's 60-second schedule tick only refreshes the
+/// schedules. `warden device quiet` prunes them before it adds its own,
+/// and `warden schedule remove <id>` drops one on demand.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {

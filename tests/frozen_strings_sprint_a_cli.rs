@@ -104,6 +104,6 @@ fn contract_summary_lists_every_verb_that_can_answer_negative() {
 fn contract_summary_byte_for_byte() {
     assert_eq!(
         CONTRACT_SUMMARY,
-        "exit codes: 0 success · 1 failed · 2 config invalid · 3 negative answer (query BLOCKED, resolve REFUSED, config diff DIFFERS)"
+        "exit codes: 0 success · 1 failed · 2 config invalid · 3 negative answer (query BLOCKED, resolve REFUSED, config diff DIFFERS) · 7 degraded (status)"
     );
 }

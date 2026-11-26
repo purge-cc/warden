@@ -212,6 +212,17 @@ pub(crate) struct NodesState {
     pub(crate) sort: NodeSort,
     pub(crate) descending: bool,
     pub(crate) dialog: Option<NodesDialog>,
+    /// The operation behind a sticky error shown with no dialog open.
+    // shortcut: one watch slot, so a second detached error replaces the first watch and the first operation result is not announced; upgrade to a list if operators run parallel Nodes operations.
+    pub(crate) watched: Option<WatchedOperation>,
+}
+
+/// An Apply, Cancel or Resume whose reply came back as an error while the
+/// daemon may still finish it by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WatchedOperation {
+    pub(crate) operation_id: String,
+    pub(crate) error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,7 +332,8 @@ pub(crate) fn mutation_key(leaf: Leaf, key: crossterm::event::KeyCode) -> bool {
         ),
         Leaf::File => matches!(key, KeyCode::Char('e')),
         Leaf::Settings => matches!(key, KeyCode::Char('R')),
-        Leaf::Dashboard | Leaf::Logs | Leaf::Nodes => false,
+        // Credentials are node-local: a secondary changes its own.
+        Leaf::Dashboard | Leaf::Logs | Leaf::Nodes | Leaf::Agents => false,
     }
 }
 
@@ -376,7 +388,7 @@ pub(crate) fn close_replicated_editor_if_locked(app: &mut App) -> bool {
         Leaf::Rules => app.rules.edit_modal.take().is_some() | app.rules.add_modal.take().is_some(),
         Leaf::Labels => app.labels.modal.take().is_some(),
         Leaf::Settings => app.settings.restore_modal.take().is_some(),
-        Leaf::Dashboard | Leaf::File | Leaf::Logs | Leaf::Nodes => false,
+        Leaf::Dashboard | Leaf::File | Leaf::Logs | Leaf::Nodes | Leaf::Agents => false,
     };
     let closed = closed_policy | closed_leaf;
     if closed {
@@ -400,6 +412,19 @@ pub(crate) fn is_legacy_detached_add_recovery(progress: &NodeOperationProgress) 
     progress.kind == NodeOperationKind::Add
         && progress.phase == NodeOperationPhase::Cancelled
         && progress.message == "Review expired; temporary association authorization was revoked."
+}
+
+/// The daemon moves every other non-terminal phase by itself; these wait for
+/// the operator (Apply, Resume or Cancel). PreparingTarget moves only inside a
+/// prepare call; a failed staging stays there until Resume or Cancel.
+fn waits_for_operator(progress: &NodeOperationProgress) -> bool {
+    matches!(
+        progress.phase,
+        NodeOperationPhase::Prepared
+            | NodeOperationPhase::PreparingTarget
+            | NodeOperationPhase::Paused
+            | NodeOperationPhase::Failed
+    ) || is_legacy_detached_add_recovery(progress)
 }
 
 /// Recovery offers Cancel for an Add until its destination applies. The
@@ -754,47 +779,176 @@ async fn dispatch_operation(
                 .await
                 .map_err(|e| e.to_string())
         },
-        move |app, attached, result: Result<NodeControlReply, String>| match result {
-            Ok(reply) => {
-                let progress = reply
-                    .status
-                    .operations
-                    .iter()
-                    .find(|progress| {
-                        (!is_terminal(progress.phase)
-                            || is_cancelled_add_cleanup_pending(&reply.status, progress))
-                            && expected_operation_id.as_deref()
-                                == Some(progress.operation_id.as_str())
-                    })
-                    .cloned();
-                app.node_control_status = Some(reply.status);
-                if !attached {
-                    app.status_info(reply.message);
-                } else if let Some(preview) = reply.preview {
-                    app.nodes.dialog = Some(NodesDialog::Review {
-                        preview,
-                        error: None,
-                    });
-                } else if let Some(progress) = progress {
-                    app.nodes.dialog = Some(NodesDialog::Recovery {
-                        progress,
-                        error: None,
-                    });
-                } else {
-                    app.nodes.dialog = Some(NodesDialog::Outcome {
-                        message: reply.message,
-                    });
-                }
-            }
-            Err(error) if attached => match app.nodes.dialog.as_mut() {
-                Some(NodesDialog::Applying { error: slot, .. }) => *slot = Some(error),
-                Some(NodesDialog::Recovery { error: slot, .. }) => *slot = Some(error),
-                _ => app.status_err(error),
-            },
-            Err(error) => app.status_err(error),
+        move |app, attached, result: Result<NodeControlReply, String>| {
+            apply_operation_reply(app, attached, expected_operation_id.as_deref(), result)
         },
     )
     .await;
+}
+
+/// Apply the reply of an Apply, Cancel or Resume. `attached` is false when the
+/// dialog was closed before the reply came back.
+pub(crate) fn apply_operation_reply(
+    app: &mut App,
+    attached: bool,
+    expected_operation_id: Option<&str>,
+    result: Result<NodeControlReply, String>,
+) {
+    match result {
+        Ok(reply) => {
+            let progress = reply
+                .status
+                .operations
+                .iter()
+                .find(|progress| {
+                    (!is_terminal(progress.phase)
+                        || is_cancelled_add_cleanup_pending(&reply.status, progress))
+                        && expected_operation_id == Some(progress.operation_id.as_str())
+                })
+                .cloned();
+            app.node_control_status = Some(reply.status);
+            if !attached {
+                app.status_info(reply.message);
+            } else if let Some(preview) = reply.preview {
+                app.nodes.dialog = Some(NodesDialog::Review {
+                    preview,
+                    error: None,
+                });
+            } else if let Some(progress) = progress {
+                app.nodes.dialog = Some(NodesDialog::Recovery {
+                    progress,
+                    error: None,
+                });
+            } else {
+                app.nodes.dialog = Some(NodesDialog::Outcome {
+                    message: reply.message,
+                });
+            }
+        }
+        Err(error) if attached => match app.nodes.dialog.as_mut() {
+            Some(NodesDialog::Applying { error: slot, .. }) => *slot = Some(error),
+            Some(NodesDialog::Recovery { error: slot, .. }) => *slot = Some(error),
+            _ => raise_detached_error(app, expected_operation_id, error),
+        },
+        Err(error) => raise_detached_error(app, expected_operation_id, error),
+    }
+}
+
+/// Done: Complete, or Cancelled with no cleanup pending. Paused and Failed are not.
+fn is_done(status: &NodeControlStatus, progress: &NodeOperationProgress) -> bool {
+    is_terminal(progress.phase)
+        && !is_cancelled_add_cleanup_pending(status, progress)
+        && !is_legacy_detached_add_recovery(progress)
+}
+
+fn announce_done(app: &mut App, progress: &NodeOperationProgress) {
+    let text = format!(
+        "{} {}: {}",
+        operation_label(progress.kind),
+        super::node_modal::phase_label(progress.phase),
+        progress.message
+    );
+    if progress.phase == NodeOperationPhase::Complete {
+        app.status_ok(text);
+    } else {
+        app.status_info(text);
+    }
+}
+
+/// The error of a reply nobody is attached to. The daemon may still finish the
+/// operation, so a result the app already holds wins, and `reconcile_after_poll`
+/// follows the operation from here.
+fn raise_detached_error(app: &mut App, operation_id: Option<&str>, error: String) {
+    let held = operation_id.and_then(|id| {
+        let status = control_status_for_display(app)?;
+        let progress = status.operations.iter().find(|p| p.operation_id == id)?;
+        is_done(status, progress).then(|| progress.clone())
+    });
+    if let Some(progress) = held {
+        announce_done(app, &progress);
+        return;
+    }
+    app.nodes.watched = operation_id.map(|id| WatchedOperation {
+        operation_id: id.to_owned(),
+        error: error.clone(),
+    });
+    app.status_err(error);
+}
+
+/// After every successful NodeControlStatus poll: let an open Applying or
+/// Recovery dialog, and a sticky detached error, follow the durable operation.
+/// Never sends a mutation.
+pub(crate) fn reconcile_after_poll(app: &mut App) {
+    let Some(status) = app.node_control_status.as_ref() else {
+        return;
+    };
+    // The operation with this id, and whether it is done, as owned values.
+    let find = |id: &str| {
+        status
+            .operations
+            .iter()
+            .find(|progress| progress.operation_id == id)
+            .map(|progress| (progress.clone(), is_done(status, progress)))
+    };
+    // The mutation reply owns the dialog while one is in flight.
+    let dialog_progress = match &app.nodes.dialog {
+        Some(NodesDialog::Applying { operation_id, .. }) if app.pending_action.is_none() => {
+            find(operation_id)
+        }
+        Some(NodesDialog::Recovery { progress, .. }) if app.pending_action.is_none() => {
+            find(&progress.operation_id)
+        }
+        _ => None,
+    };
+    let watched = app.nodes.watched.clone().and_then(|watch| {
+        find(&watch.operation_id).map(|(progress, done)| (progress, done, watch))
+    });
+    if let Some((progress, done)) = dialog_progress {
+        app.nodes.dialog = Some(if done {
+            NodesDialog::Outcome {
+                message: progress.message,
+            }
+        } else {
+            // Waiting for the operator, the failure that brought the dialog here is still the news.
+            let waits = waits_for_operator(&progress);
+            let kept = match &app.nodes.dialog {
+                Some(NodesDialog::Applying { error, .. }) if waits => error.clone(),
+                Some(NodesDialog::Recovery {
+                    progress: stored,
+                    error,
+                }) if waits || stored.phase == progress.phase => error.clone(),
+                _ => None,
+            };
+            NodesDialog::Recovery {
+                progress,
+                error: kept,
+            }
+        });
+    }
+    let Some((progress, done, watch)) = watched else {
+        return;
+    };
+    let still_shown = app.last_status.as_ref().is_some_and(|line| {
+        line.severity == super::app::StatusSeverity::Error && line.text == watch.error
+    });
+    if done {
+        app.nodes.watched = None;
+        // An unrelated sticky error the operator has not read stays; the Nodes tab shows the result.
+        let other_sticky_error = !still_shown
+            && app
+                .last_status
+                .as_ref()
+                .is_some_and(|line| line.severity.ttl().is_none());
+        if !other_sticky_error {
+            announce_done(app, &progress);
+        }
+    } else if still_shown && !waits_for_operator(&progress) {
+        app.status_info(format!(
+            "{} continues ({}); open Nodes and press u to follow it",
+            operation_label(progress.kind),
+            super::node_modal::phase_label(progress.phase)
+        ));
+    }
 }
 
 pub(crate) fn role_label(role: NodeRole) -> &'static str {

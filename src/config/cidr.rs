@@ -10,7 +10,7 @@
 //!   - `::1/128`, `fe80::/10`, `2001:db8::/32`
 //!   - A bare address (no `/`) is treated as `/32` for IPv4 and `/128` for IPv6.
 //!
-//! Sprint 50 adds a friendly IPv4 surface, [`Cidr::parse_friendly`], for
+//! an earlier release adds a friendly IPv4 surface, [`Cidr::parse_friendly`], for
 //! operators who think in `10.14.0.*` and `10.14.0.0-10.14.0.255` rather
 //! than in CIDR arithmetic. Wildcard / range forms reduce to the same
 //! [`Cidr`] value the strict parser produces, so storage stays canonical
@@ -190,6 +190,21 @@ impl Cidr {
             }
             _ => false,
         }
+    }
+
+    /// True if every address of this block lies in `outer`: same family, a
+    /// prefix at least as long, and the network inside `outer`.
+    pub(crate) fn within(self, outer: Cidr) -> bool {
+        let (network, prefix, outer_prefix) = match (self, outer) {
+            (Cidr::V4 { network, prefix }, Cidr::V4 { prefix: bits, .. }) => {
+                (IpAddr::from(Ipv4Addr::from(network)), prefix, bits)
+            }
+            (Cidr::V6 { network, prefix }, Cidr::V6 { prefix: bits, .. }) => {
+                (IpAddr::from(Ipv6Addr::from(network)), prefix, bits)
+            }
+            _ => return false,
+        };
+        prefix >= outer_prefix && outer.contains(network)
     }
 
     fn v4_mask(prefix: u8) -> u32 {

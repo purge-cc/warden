@@ -2233,6 +2233,9 @@ ip = "192.0.2.50"
         let relisten = secondary_master(true).replace("127.0.0.1:15353", "127.0.0.1:15354");
         write_value_validated_locked(&guard, &node.master, &node.master, &toml_value(&relisten))
             .expect("secondary owns server.listen");
+        let bounded = relisten.replace("[server]\n", "[server]\nmax_in_flight_queries = 512\n");
+        write_value_validated_locked(&guard, &node.master, &node.master, &toml_value(&bounded))
+            .expect("secondary owns server.max_in_flight_queries");
         let renamed = secondary_master(true).replace(
             "role = \"secondary\"",
             "role = \"secondary\"\nnode_name = \"second\"",

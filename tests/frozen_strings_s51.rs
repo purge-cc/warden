@@ -1,4 +1,4 @@
-//! Sprint 51 T3 — Subnets master/detail TUI frozen-strings test.
+//! an earlier release — Subnets master/detail TUI frozen-strings test.
 //!
 //! Pins the operator-facing marker that distinguishes auto-discovered
 //! candidate rows from configured subnets in the master list. The

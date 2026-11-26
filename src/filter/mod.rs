@@ -6,5 +6,6 @@ pub mod evaluator;
 pub mod ip_filter;
 pub mod operator_rules;
 pub mod rules;
+pub mod verdict;
 
 pub use engine::FilterEngine;

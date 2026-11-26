@@ -1,4 +1,4 @@
-# Full v1 multi-file fixture (Sprint 29 — include + merge loader).
+# Full v1 multi-file fixture (an earlier release — include + merge loader).
 # Master file only holds schema_version, the global [server] table,
 # and the `includes` directives. Every entity definition lives in a
 # dedicated `.d/*.toml` file to exercise the merge rules from §7.3.

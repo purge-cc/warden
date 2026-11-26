@@ -1311,6 +1311,30 @@ pub fn action_row(actions: &[Action], width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
+/// `actions` in their order on as few [`action_row`]s of `width` cells as
+/// hold them: a narrow card stacks its buttons instead of clipping the last
+/// ones. A button wider than `width` gets a row of its own.
+pub(crate) fn action_rows(actions: &[Action], width: u16) -> Vec<&[Action]> {
+    let mut rows = Vec::new();
+    let (mut start, mut used) = (0, 0);
+    for (index, action) in actions.iter().enumerate() {
+        let cells = crate::tui::text::width(action_label(action)) + 2;
+        if index > start && used + 2 + cells > usize::from(width) {
+            rows.push(&actions[start..index]);
+            start = index;
+        }
+        used = if index == start {
+            cells
+        } else {
+            used + 2 + cells
+        };
+    }
+    if start < actions.len() {
+        rows.push(&actions[start..]);
+    }
+    rows
+}
+
 /// Rows the hint/error region of an Archetype-F tail always occupies.
 ///
 /// Fixed, never content-derived: validation errors routinely run past one
@@ -1343,6 +1367,7 @@ pub struct FormRows {
     focus_row: Option<usize>,
     hint: Option<String>,
     cursor: Option<(usize, u16)>,
+    local_error: bool,
 }
 
 impl FormRows {
@@ -1364,6 +1389,7 @@ impl FormRows {
             focus_row: None,
             hint: None,
             cursor: None,
+            local_error: false,
         }
     }
 
@@ -1408,12 +1434,21 @@ impl FormRows {
             focus_row: None,
             hint: None,
             cursor: None,
+            local_error: false,
         }
     }
 
     /// Match the caret window to rows using explicit value geometry.
     pub fn with_value_layout(mut self, layout: ValueLayout) -> Self {
         self.value_layout = layout;
+        self
+    }
+
+    /// Mark the form's error as composed by the TUI itself: the CLI never
+    /// prints it, so an overflowing error ends with the bare count of
+    /// hidden rows and does not send the operator to the CLI.
+    pub fn with_local_error(mut self, local: bool) -> Self {
+        self.local_error = local;
         self
     }
 
@@ -1686,7 +1721,7 @@ fn build_form_tail(
 
     let mut tail: Vec<Line<'static>> = Vec::with_capacity(note.rows + 3);
     tail.push(Line::from(""));
-    let mut region = note_rows(width, status, error, hint, note.rows);
+    let mut region = note_rows(width, status, error, hint, note.rows, rows.local_error);
     if note.banded {
         region = region.into_iter().map(|l| band_line(l, width)).collect();
     }
@@ -1736,6 +1771,7 @@ fn note_rows(
     error: Option<&str>,
     hint: &str,
     max_rows: usize,
+    local_error: bool,
 ) -> Vec<Line<'static>> {
     match status.filter(|s| !s.is_empty()) {
         Some(s) if error.is_none() && max_rows > 0 => {
@@ -1751,7 +1787,7 @@ fn note_rows(
             rows.extend(hint_or_error_rows(None, hint, width, max_rows - 1));
             rows
         }
-        _ => hint_or_error_rows(error, hint, width, max_rows),
+        _ => hint_or_error_rows_with(error, local_error, hint, width, max_rows),
     }
 }
 
@@ -1838,7 +1874,7 @@ impl ProseRow {
 /// content cells, then the scrollbar takes one. A notice
 /// narrower than 64 would clip — [`render_body_fixed`] does not wrap — so
 /// that is the floor this constant encodes.
-const VERBATIM_WRAP: usize = 59;
+pub(crate) const VERBATIM_WRAP: usize = 59;
 
 /// How many lines a [`ProseRow`] renders as. A function of the **spec**,
 /// never of the width — see [`VERBATIM_WRAP`].
@@ -2456,6 +2492,19 @@ pub fn hint_or_error_rows(
     width: u16,
     max_rows: usize,
 ) -> Vec<Line<'static>> {
+    hint_or_error_rows_with(error, false, hint, width, max_rows)
+}
+
+/// [`hint_or_error_rows`], told whether `error` was composed by the TUI
+/// itself (`local_error`). Which tail an overflowing error gets depends
+/// on that; see the comment at the tail.
+fn hint_or_error_rows_with(
+    error: Option<&str>,
+    local_error: bool,
+    hint: &str,
+    width: u16,
+    max_rows: usize,
+) -> Vec<Line<'static>> {
     let (text, style) = match error {
         Some(err) => (format!("\u{26a0} {err}"), Style::default().fg(T.error)),
         None => (
@@ -2516,6 +2565,7 @@ pub fn hint_or_error_rows(
             // cut, and for guidance that is all the operator needs.
             let keep = usable.saturating_sub(1);
             let head = crate::tui::text::fit(chunk, keep);
+            let head = head.strip_suffix('\u{2026}').unwrap_or(&head);
             format!("{head}\u{2026}")
         } else if last_row && overflows {
             // STATE the residual, do not merely mark it. A bare `…` says
@@ -2525,15 +2575,25 @@ pub fn hint_or_error_rows(
             // commands. A fixed region with
             // the remainder named rather than hidden.
             let dropped = wrapped.len() - i;
-            // Names a way OUT, not just a fact. An operator who cannot see
-            // the recovery commands needs to know where they are, and the
-            // CLI prints this same refusal in full.
-            let tail = format!("\u{2026} +{dropped} more \u{2014} run in the CLI to read it all");
+            // The tail follows the caller's mark. A refusal its caller marks
+            // as composed by the TUI (`FormRows::with_local_error`) is never
+            // printed by the CLI, so its tail is the bare count and sends
+            // nowhere. Every unmarked refusal is treated as the daemon's:
+            // the CLI prints it in full, so its tail names a way OUT for an
+            // operator who cannot see the recovery commands.
+            let tail = if local_error {
+                format!("\u{2026} +{dropped} more")
+            } else {
+                format!("\u{2026} +{dropped} more \u{2014} run in the CLI to read it all")
+            };
             if crate::tui::text::width(&tail) >= usable {
                 tail
             } else {
                 let keep = usable - crate::tui::text::width(&tail);
                 let head = crate::tui::text::fit(chunk, keep);
+                // `fit` ends a cut head with its own `…`, and the tail
+                // starts with one: keep a single marker.
+                let head = head.strip_suffix('\u{2026}').unwrap_or(&head);
                 format!("{head}{tail}")
             }
         } else {
@@ -2565,6 +2625,34 @@ pub fn scrollable_error_rows(error: &str, width: u16) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Buttons stack in their order only when a row cannot hold the next
+    /// one: 13 + 2 + 12 cells fit in 27, the third goes below.
+    #[test]
+    fn action_rows_stack_in_order_only_when_a_row_is_full() {
+        let button = |label: &str| Action::new(label, false, ActionKind::Neutral, "");
+        let actions = [
+            button(" Journal (j) "),
+            button(" Reject (d) "),
+            button(" Open plan (Enter) "),
+        ];
+        let labels = |rows: Vec<&[Action]>| -> Vec<Vec<String>> {
+            rows.iter()
+                .map(|row| row.iter().map(|a| a.label.trim().to_owned()).collect())
+                .collect()
+        };
+        assert_eq!(labels(action_rows(&actions, 48)).len(), 1);
+        assert_eq!(
+            labels(action_rows(&actions, 47)),
+            [
+                vec!["Journal (j)".to_owned(), "Reject (d)".to_owned()],
+                vec!["Open plan (Enter)".to_owned()],
+            ]
+        );
+        assert_eq!(labels(action_rows(&actions, 26)).len(), 3);
+        assert_eq!(labels(action_rows(&actions, 0)).len(), 3);
+        assert!(action_rows(&[], 40).is_empty());
+    }
 
     #[test]
     fn is_recovery_command_requires_both_the_verb_and_a_flag() {
@@ -2620,6 +2708,34 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// A daemon refusal is printed in full by the CLI, so an overflowing
+    /// one still names it, and the cut row shows one `…`, not two.
+    #[test]
+    fn an_overflowing_daemon_refusal_names_the_cli_with_one_ellipsis() {
+        let refusal = "word ".repeat(60);
+        let rows = hint_or_error_rows(Some(refusal.trim_end()), "", 80, 2);
+        let last = flatten(&rows[1..]);
+        println!("{last}");
+        assert!(
+            last.ends_with("more \u{2014} run in the CLI to read it all"),
+            "{last}"
+        );
+        assert_eq!(last.matches('\u{2026}').count(), 1, "{last}");
+    }
+
+    /// A refusal the TUI composed ends with the bare count: the CLI never
+    /// prints it, so there is nothing to send the operator to.
+    #[test]
+    fn an_overflowing_local_refusal_ends_with_the_bare_count() {
+        let refusal = "word ".repeat(60);
+        let rows = hint_or_error_rows_with(Some(refusal.trim_end()), true, "", 80, 2);
+        let last = flatten(&rows[1..]);
+        println!("{last}");
+        assert!(last.ends_with("\u{2026} +3 more"), "{last}");
+        assert_eq!(last.matches('\u{2026}').count(), 1, "{last}");
+        assert!(!last.contains("CLI"), "{last}");
     }
 
     /// Total cells a row's spans occupy. A `Span`'s background paints only

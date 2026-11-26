@@ -30,13 +30,16 @@
 //! - `/api/cluster/*` — its own cluster token plus a peer-CIDR gate,
 //!   mounted only on a primary with clustering on.
 
+pub mod agent_tls;
 pub mod deprecation;
 pub mod handlers;
+pub mod listener;
+pub mod mcp_gate;
 #[cfg(feature = "cluster")]
 pub mod node_transport;
 pub mod operator_rule_jobs;
 pub mod operator_rules;
 pub mod rate_limit;
 pub mod routes;
-pub mod server;
 pub mod state;
+pub mod tls_pair;

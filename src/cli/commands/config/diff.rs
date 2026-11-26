@@ -1,7 +1,7 @@
 //! `warden config diff <other>` — structured diff between two schema-5 configs.
 //!
 //! S31 implements the offline variant recommended in
-//! `_docs/features/config_architecture.md` §16.3 follow-up #2 option (b):
+//! the design notes §16.3 follow-up #2 option (b):
 //! the CLI re-reads both files from disk, merges via
 //! [`crate::config::loader::load_config_v5`], and renders a per-entity
 //! delta. An online variant (an IPC endpoint that streams the live

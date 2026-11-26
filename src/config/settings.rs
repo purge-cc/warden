@@ -450,7 +450,7 @@ pub struct UpstreamConfig {
     /// pair, so a config that merely omitted `servers` routed the household's
     /// whole query stream to a company warden — not the operator — chose. No
     /// non-empty value is neutral: any address favours someone. Same reasoning
-    /// as `init`'s `NO_DEFAULT_UPSTREAMS`; see CLAUDE.md §Neutrality.
+    /// as `init`'s `NO_DEFAULT_UPSTREAMS`; see the neutrality rule.
     ///
     /// Both default paths must stay empty, and they are reached by different
     /// configs: this attribute fires when `[upstream]` is present but `servers`
@@ -660,7 +660,7 @@ pub struct FallbackConfig {
 /// after the configured policy moved.
 pub const DEFAULT_MAX_LIST_BODY_BYTES: usize = 512 * 1024 * 1024;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ListsConfig {
     #[serde(default)]
     pub sources: Vec<String>,
@@ -1042,9 +1042,10 @@ impl Default for ClientConfig {
 /// hours = "21:00-07:00"
 ///
 /// # Optional one-shot expiry. After this RFC 3339 timestamp passes
-/// # the schedule is treated as inactive AND pruned from the file by
-/// # the next scheduled tick. Used by `warden client quiet --for 15m`
-/// # to time-box block_all overrides.
+/// # the schedule is treated as inactive. It stays in the file until
+/// # `warden device quiet` or `warden schedule remove` drops it.
+/// # Used by `warden device quiet --for 15m` to time-box block_all
+/// # overrides.
 /// [[schedules]]
 /// client = "tablet"
 /// profile = "blocked"
@@ -1066,17 +1067,20 @@ pub struct ScheduleConfig {
     /// (e.g. "22:00-06:00" means 22:00→midnight→06:00).
     pub hours: String,
     /// Optional one-shot expiry — when set, the schedule stops being
-    /// active after this UTC timestamp regardless of `days`/`hours`,
-    /// AND the next `handle_schedule_tick` prunes it from the TOML
-    /// file. Used by `warden client quiet --for 15m` to time-box
-    /// temporary overrides without leaving stale entries around
-    /// forever.
+    /// active after this UTC timestamp regardless of `days`/`hours`.
+    /// Migration copies it to the current `[[schedules]]` row. Nothing
+    /// prunes that row on a timer: the daemon's 60 s schedule tick only
+    /// refreshes the schedules (`handle_schedule_tick` calls
+    /// `refresh_schedules`). `warden device quiet` prunes the expired rows
+    /// before it adds its own, and `warden schedule remove` drops one on
+    /// demand. Used by `warden device quiet --for 15m` to time-box
+    /// temporary overrides.
     ///
-    /// Validator rejects schedules where `expires_at` is in the past
-    /// at create time so a typo can't accidentally land a "schedule
-    /// that's already expired" entry. Stored as `time::OffsetDateTime`
-    /// (per CLAUDE.md "use time, not chrono"); the serde feature on
-    /// the `time` crate handles RFC 3339 wire format.
+    /// The validator warns on an `expires_at` already in the past and
+    /// does not reject it: the row is inert, and a refusal would break
+    /// every load once a one-shot schedule passes its expiry. Stored as
+    /// `time::OffsetDateTime` (per the project rules "use time, not chrono"); the
+    /// serde feature on the `time` crate handles RFC 3339 wire format.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub expires_at: Option<time::OffsetDateTime>,
 }
@@ -1170,8 +1174,8 @@ pub struct TrackingConfig {
     #[serde(default = "default_retention_days")]
     pub retention_days: u32,
     /// How much to log per query. `All` logs everything (desktop /
-    /// server default). `BlockedOnly` logs only queries whose result
-    /// is `BLOCKED` — the small-device recommended setting. `Sampled` always
+    /// server default). `BlockedOnly` logs only blocked queries and security
+    /// refusals — the small-device recommended setting. `Sampled` always
     /// logs blocked queries and a fraction (`allowed_rate`) of allowed
     /// queries.
     #[serde(default)]
@@ -1219,7 +1223,8 @@ pub enum LogMode {
     /// Log every query. Desktop / server default.
     #[default]
     All,
-    /// Log only queries whose `result == "BLOCKED"`. Recommended on small devices.
+    /// Log only blocked queries and security refusals (`BLOCKED`, `REFUSED`,
+    /// `RRL_DROP`). Recommended on small devices.
     BlockedOnly,
     /// Log all blocked queries and a fraction of allowed queries at
     /// the given rate. Validator requires `0.0 <= allowed_rate <= 1.0`.
@@ -1288,12 +1293,17 @@ impl From<LogMode> for LogModeRepr {
 /// the key entirely. Consumers must still check `.is_some()` (or use
 /// `.as_deref()` at the boundary).
 ///
-/// Validator rules (`check_api`; all inert when `enabled = false`):
-/// - `enabled = true` ⇒ `token_hash` must be set and non-blank.
-/// - `enabled = true` + non-loopback `listen` ⇒ both `tls_cert` and
-///   `tls_key` must be set (no cleartext bearer tokens off-host).
+/// Validator rules (`check_api`; all inert when both `enabled` and
+/// `mcp_enabled` are false):
+/// - `enabled = true` ⇒ `token_hash` must be set and non-blank. Agent
+///   access alone (`mcp_enabled`) needs no admin token.
+/// - non-loopback `listen` ⇒ both `tls_cert` and `tls_key` must be set
+///   (no cleartext bearer tokens off-host).
 /// - `tls_cert` / `tls_key` must be set together — a half pair would
 ///   silently fall back to plain HTTP.
+/// - every `allow_from` entry is a CIDR, not a /0 or an IPv6 block
+///   containing `::ffff:0:0/96`, not in the IPv4-mapped form, and without
+///   host bits below its prefix.
 ///
 /// Loopback `listen` without TLS is allowed (plain HTTP stays local).
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1301,6 +1311,12 @@ pub struct ApiConfig {
     /// Enable the REST API server.
     #[serde(default)]
     pub enabled: bool,
+    /// Serve agent access (MCP) on `/mcp` at `listen`. Independent of
+    /// `enabled`: agent-only mode sets this and leaves `enabled` false,
+    /// so it needs no `token_hash`. The listener runs when either flag
+    /// is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_enabled: bool,
     /// Mount the `GET /metrics` OpenMetrics endpoint. Off by default —
     /// opt in to enable Prometheus / Grafana scraping. When `false` the
     /// route is not registered on the router (cleaner than returning 404
@@ -1315,6 +1331,13 @@ pub struct ApiConfig {
     /// fail-fast behaviour of `ServerConfig.listen`.
     #[serde(default = "default_api_listen")]
     pub listen: SocketAddr,
+    /// Source CIDRs allowed to reach `/mcp`, checked before any token
+    /// work. Absent and empty both mean loopback only; a non-empty list
+    /// does not include loopback, so add `127.0.0.1/32` or `::1/128` if a
+    /// local client needs it. REST and the cluster routes on the same
+    /// listener do not read it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_from: Vec<String>,
     /// Path to TLS certificate (required if listen is non-loopback).
     #[serde(
         default,
@@ -1343,18 +1366,26 @@ pub struct ApiConfig {
     /// count against it.
     #[serde(default = "default_api_rate_limit")]
     pub rate_limit_per_minute: u32,
+    /// Agent credentials, `[[api.credentials]]`. Kept as raw tables so an
+    /// unknown key or a bad entry disables only that entry, never the load;
+    /// `crate::mcp::credential::parse_entries` is the one parser.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<toml::Table>,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mcp_enabled: false,
             metrics_enabled: false,
             listen: default_api_listen(),
+            allow_from: Vec::new(),
             tls_cert: None,
             tls_key: None,
             token_hash: None,
             rate_limit_per_minute: default_api_rate_limit(),
+            credentials: Vec::new(),
         }
     }
 }
@@ -1946,6 +1977,54 @@ profile = "default"
         assert!(c.device_type.is_none(), "device must default to None");
         assert!(c.department.is_none(), "department must default to None");
         assert!(c.notes.is_none(), "notes must default to None");
+    }
+
+    #[test]
+    fn api_without_agent_access_keys_is_retrocompat() {
+        // An `[api]` block written before agent access existed loads as
+        // before: agent access off, and an empty `/mcp` source list,
+        // which the listener reads as loopback only.
+        let toml = r#"
+enabled = true
+listen = "10.0.0.1:8053"
+token_hash = "abc"
+tls_cert = "/etc/purge-warden/api.crt"
+tls_key = "/etc/purge-warden/api.key"
+"#;
+        let c: ApiConfig = toml::from_str(toml).expect("legacy [api] should deserialize");
+        assert!(c.enabled);
+        assert_eq!(c.listen, "10.0.0.1:8053".parse::<SocketAddr>().unwrap());
+        assert_eq!(c.token_hash.as_deref(), Some("abc"));
+        assert!(c.tls_cert.is_some() && c.tls_key.is_some());
+        assert!(!c.mcp_enabled, "mcp_enabled must default to false");
+        assert!(c.allow_from.is_empty(), "allow_from must default to empty");
+
+        let toml = r#"
+mcp_enabled = true
+allow_from = ["192.168.1.0/24", "fd00::/64"]
+"#;
+        let c: ApiConfig = toml::from_str(toml).expect("agent-only [api] should deserialize");
+        assert!(c.mcp_enabled);
+        assert!(!c.enabled, "agent access never turns the REST API on");
+        assert_eq!(c.allow_from, ["192.168.1.0/24", "fd00::/64"]);
+    }
+
+    #[test]
+    fn api_without_agent_access_writes_no_agent_access_keys() {
+        // Rewriting a config that never used agent access must not add
+        // keys to it.
+        let out = toml::to_string(&ApiConfig::default()).unwrap();
+        assert!(!out.contains("mcp_enabled"), "{out}");
+        assert!(!out.contains("allow_from"), "{out}");
+
+        let c = ApiConfig {
+            mcp_enabled: true,
+            allow_from: vec!["192.168.1.0/24".into()],
+            ..ApiConfig::default()
+        };
+        let back: ApiConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert!(back.mcp_enabled);
+        assert_eq!(back.allow_from, ["192.168.1.0/24"]);
     }
 
     // ── ScheduleConfig expires_at ────────────────────────────────────

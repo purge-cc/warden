@@ -28,7 +28,8 @@ use crate::profiles::ProfileResolver;
 use crate::tracking::StatsEngine;
 use crate::{
     cli::commands::target::{
-        find_target_for_id_locked, read_or_empty_locked, write_value_validated_locked, EntityClass,
+        find_target_for_id_locked, read_or_empty_locked, read_raw_or_empty_locked,
+        write_value_validated_locked, EntityClass,
     },
     config::{
         loader::load_config_for_schema_under_guard,
@@ -37,7 +38,7 @@ use crate::{
     },
 };
 
-use super::errors::{ipc_error, IpcError};
+use super::errors::{ipc_error, IpcError, IPC_ERROR_CONFIG_UNWRITABLE};
 use super::protocol::{
     CommandTier, CustomListsReadRequest, CustomListsReadResponse, IpcCommand, IpcNotification,
     IpcResponse, LocalRecordsHitEntry, OPERATOR_RULES_MAX_BYTES,
@@ -87,6 +88,7 @@ pub struct DaemonState {
     pub filter: Arc<FilterEngine>,
     pub cache: DnsCache,
     pub profiles: Option<Arc<ProfileResolver>>,
+    pub query_load: Arc<crate::dns::udp::QueryLoad>,
     pub stats: Option<Arc<StatsEngine>>,
     pub listen_addr: String,
     pub upstream_mode: String,
@@ -176,13 +178,12 @@ pub struct DaemonState {
     pub oui_table: Option<Arc<crate::oui::OuiTable>>,
     /// Bit → "scope/topic" label snapshot for
     /// the `top_blocked_lists` IPC field. Length 64; entries are
-    /// `None` for bits without a configured source. Built once at
-    /// `start.rs` from `source_bits.iter_urls()` × `Catalog::entries()`
-    /// (with URL-stem fallback for non-catalog sources). Replaced
-    /// wholesale on hot-reload via the same construction path —
-    /// `DaemonState` is rebuilt on full reload, so no `ArcSwap`
-    /// indirection is needed here.
-    pub list_labels: Arc<Vec<Option<String>>>,
+    /// `None` for bits without a configured source. Built by
+    /// `start::build_list_labels` from `source_bits.iter_urls()` ×
+    /// `Catalog::entries()` (with URL-stem fallback for non-catalog
+    /// sources), at boot and again by each reload that installs new bits:
+    /// a removed list shifts every later bit.
+    pub list_labels: Arc<arc_swap::ArcSwap<Vec<Option<String>>>>,
     /// ArcSwap-wrapped sender for the
     /// [`ListManagerCommand`](crate::lists::manager::ListManagerCommand)
     /// out-of-band channel drained by `ListManager::spawn_refresh_loop`.
@@ -232,6 +233,18 @@ pub struct DaemonState {
     /// Durable local node operations, present even before membership exists.
     #[cfg(feature = "cluster")]
     pub node_controller: Option<Arc<crate::cluster::node_control::NodeController>>,
+    /// Agent credentials, usage and limits for the `/mcp` server. Built
+    /// once at daemon start and kept across reloads; `None` in safe mode
+    /// and in test fixtures.
+    pub mcp: Option<Arc<crate::mcp::hub::Hub>>,
+    /// The DNS source allow list: the same cell the DNS handler reads and a
+    /// reload stores into, so a query check sees the live list. `None` in
+    /// test fixtures.
+    pub dns_allow_from: Option<Arc<arc_swap::ArcSwapOption<Vec<crate::config::cidr::Cidr>>>>,
+    /// The daemon's shared audit writer: the legacy IPC config writers and
+    /// the approval verbs record to it; the REST server holds the same
+    /// writer. `None` in test fixtures, where nothing is recorded.
+    pub audit: Option<crate::config::audit::AuditWriter>,
 }
 
 /// Bind the IPC socket and start the accept loop. Returns the JoinHandle.
@@ -468,14 +481,14 @@ async fn accept_loop(listener: UnixListener, state: Arc<DaemonState>, cap: usize
                     drop(stream);
                     continue;
                 };
-                let peer_uid = peer_uid(&stream);
+                let peer = peer_uid(&stream);
                 let state = state.clone();
                 tokio::spawn(async move {
                     // Move the permit into the spawned task so it stays
                     // held for the entire handler lifetime. Released on
                     // task exit (success, error, or panic).
                     let _permit = permit;
-                    if let Err(e) = handle_connection(stream, peer_uid, &state).await {
+                    if let Err(e) = handle_connection(stream, peer, &state).await {
                         tracing::warn!(error = %e, "IPC connection error");
                     }
                 });
@@ -499,8 +512,23 @@ async fn accept_loop(listener: UnixListener, state: Arc<DaemonState>, cap: usize
     }
 }
 
-/// Extract the peer uid from an accepted Unix socket stream via
-/// `SO_PEERCRED`, for the connection audit trail.
+/// The uid and pid of an IPC peer, as `SO_PEERCRED` names them, and the
+/// login uid of that pid.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerCred {
+    pub(crate) uid: u32,
+    /// `None` when the kernel reports no pid, as for a peer in another
+    /// pid namespace.
+    pub(crate) pid: Option<u32>,
+    /// Read once at accept. A read after the handler's lock waits could
+    /// name another process: the client may have given up and its pid
+    /// been reused.
+    pub(crate) login_uid: Option<u32>,
+}
+
+/// Extract the peer uid and pid from an accepted Unix socket stream via
+/// `SO_PEERCRED`, for the connection audit trail and the record of who
+/// approved an agent plan.
 ///
 /// Returns `None` only if the `getsockopt` call fails — extremely unlikely
 /// on Linux for a freshly-accepted Unix stream. A `None` return is
@@ -509,12 +537,14 @@ async fn accept_loop(listener: UnixListener, state: Arc<DaemonState>, cap: usize
 /// records the refusal so the operator can investigate, but the peer
 /// itself sees ECONNRESET with no `IpcResponse` body.
 ///
-/// For audit emits *inside* a handler — where the gate has already
-/// confirmed `peer_uid == state.daemon_uid` — `None` is structurally
-/// unreachable, but the field type stays `Option<u32>` because the
-/// audit subscribers and the reload-coalescer's last-uid slot also
-/// carry SIGHUP-driven reloads, which have no peer cred.
-fn peer_uid(stream: &UnixStream) -> Option<u32> {
+/// For audit emits *inside* a handler reached over this socket — where the
+/// gate has already confirmed `peer_uid == state.daemon_uid` — `None` is
+/// unreachable. The agent server passes `None` to [`dispatch_authorized`],
+/// and its allowlist reaches only handlers that do not read the uid. The
+/// field type stays `Option<u32>` also because the audit subscribers and
+/// the reload-coalescer's last-uid slot carry SIGHUP-driven reloads, which
+/// have no peer cred.
+fn peer_uid(stream: &UnixStream) -> Option<PeerCred> {
     let fd = stream.as_raw_fd();
     let mut cred = libc::ucred {
         pid: 0,
@@ -562,7 +592,12 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
         )
     };
     if rc == 0 {
-        Some(cred.uid)
+        let pid = u32::try_from(cred.pid).ok().filter(|pid| *pid != 0);
+        Some(PeerCred {
+            uid: cred.uid,
+            pid,
+            login_uid: pid.and_then(crate::mcp::ipc_verbs::login_uid),
+        })
     } else {
         tracing::debug!(
             errno = std::io::Error::last_os_error().raw_os_error(),
@@ -688,9 +723,10 @@ const IPC_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 /// socket FD.
 async fn handle_connection(
     stream: tokio::net::UnixStream,
-    peer_uid: Option<u32>,
+    peer: Option<PeerCred>,
     state: &DaemonState,
 ) -> anyhow::Result<()> {
+    let peer_uid = peer.map(|peer| peer.uid);
     // Peer-uid gate. Fail-closed for ALL verbs (incl.
     // ReadOnly) — the 0o600 socket already blocks non-daemon peers,
     // so keeping ReadOnly open is dead code on production and only
@@ -744,10 +780,7 @@ async fn handle_connection(
             match decode_ipc_command(wire) {
                 Ok(cmd) => {
                     let is_operator_rules = cmd.is_operator_rules();
-                    (
-                        dispatch_command(cmd, peer_uid, state).await,
-                        is_operator_rules,
-                    )
+                    (dispatch_peer(cmd, peer, state).await, is_operator_rules)
                 }
                 Err(error) => error.into_response(),
             }
@@ -787,12 +820,14 @@ async fn handle_connection(
 /// Enforces the three-tier authorization gate before routing to
 /// the per-command handler. ReadOnly commands pass through unchecked;
 /// Mutating and Admin commands must carry a plaintext token that the
-/// daemon verifies against `state.api_token_hash` in constant time.
-async fn dispatch_command(
+/// daemon verifies against `state.api_token_hash` in constant time,
+/// except the commands `admitted_without_token` lets the daemon uid send.
+async fn dispatch_peer(
     cmd: IpcCommand,
-    peer_uid: Option<u32>,
+    peer: Option<PeerCred>,
     state: &DaemonState,
 ) -> IpcResponse {
+    let peer_uid = peer.map(|peer| peer.uid);
     // Lifecycle bootstrap uses the authenticated local socket owner; it must
     // work before an API administration credential has been provisioned.
     #[cfg(feature = "cluster")]
@@ -805,7 +840,10 @@ async fn dispatch_command(
     ) && peer_uid == Some(state.daemon_uid);
     #[cfg(not(feature = "cluster"))]
     let local_node_owner = false;
-    if cmd.tier() != CommandTier::ReadOnly && !local_node_owner {
+    if cmd.tier() != CommandTier::ReadOnly
+        && !local_node_owner
+        && !crate::mcp::ipc_verbs::admitted_without_token(&cmd, peer_uid, state)
+    {
         if let Some(err_resp) = auth_error_for(&cmd, peer_uid, state) {
             if cmd.is_operator_rules() {
                 let message = match err_resp {
@@ -821,6 +859,48 @@ async fn dispatch_command(
         }
     }
 
+    // The approval verbs take the peer pid too, and only a socket peer
+    // reaches them.
+    match cmd {
+        IpcCommand::AgentPending => crate::mcp::ipc_verbs::pending(state).await,
+        IpcCommand::AgentApprove { id, plan_hash, via } => {
+            crate::mcp::ipc_verbs::approve(state, peer, id, plan_hash, via).await
+        }
+        IpcCommand::AgentReject { id, via } => {
+            crate::mcp::ipc_verbs::reject(state, peer, id, via).await
+        }
+        IpcCommand::AgentJournal { before } => crate::mcp::ipc_verbs::journal(state, before).await,
+        cmd => dispatch_authorized(cmd, peer_uid, peer, state).await,
+    }
+}
+
+/// [`dispatch_peer`] for a peer known by its uid only.
+#[cfg(test)]
+async fn dispatch_command(
+    cmd: IpcCommand,
+    peer_uid: Option<u32>,
+    state: &DaemonState,
+) -> IpcResponse {
+    let peer = peer_uid.map(|uid| PeerCred {
+        uid,
+        pid: None,
+        login_uid: None,
+    });
+    dispatch_peer(cmd, peer, state).await
+}
+
+/// Route a command that is already authorized to its handler. Runs no
+/// token check: callers reach it past the tier gate of
+/// [`dispatch_peer`], or past the agent server's own credential check
+/// and read allowlist. A secondary node still refuses policy writes here.
+/// `peer_cred` is the socket peer as accepted, whose pid and login uid the
+/// config writers record.
+pub(crate) async fn dispatch_authorized(
+    cmd: IpcCommand,
+    peer_uid: Option<u32>,
+    peer_cred: Option<PeerCred>,
+    state: &DaemonState,
+) -> IpcResponse {
     #[cfg(feature = "cluster")]
     if state
         .cluster_observe
@@ -877,8 +957,22 @@ async fn dispatch_command(
         IpcCommand::OperatorRulesOperation { operation_id, .. } => {
             handle_operator_rules_operation(state, peer_uid, operation_id).await
         }
+        // `dispatch_peer` answers these for a socket peer; the agent
+        // server, which also lands here, never approves.
+        IpcCommand::AgentPending
+        | IpcCommand::AgentApprove { .. }
+        | IpcCommand::AgentReject { .. }
+        | IpcCommand::AgentJournal { .. } => {
+            tracing::warn!(
+                target: "ipc.error",
+                "agent plans are approved only over the local socket"
+            );
+            ipc_error(IpcError::InvalidCommand)
+        }
         IpcCommand::Status => handle_status(state).await,
-        IpcCommand::Query { domain } => handle_query(&domain, state),
+        IpcCommand::Query { domain, client_ip } => {
+            handle_query(&domain, client_ip.as_deref(), state)
+        }
         IpcCommand::CacheFlush { domain, .. } => {
             handle_cache_flush(domain.as_deref(), peer_uid, state).await
         }
@@ -916,11 +1010,15 @@ async fn dispatch_command(
             )
             .await
         }
-        IpcCommand::DeviceAdd { client, .. } => handle_device_add(state, client, peer_uid).await,
-        IpcCommand::DeviceUpdate { name, patch, .. } => {
-            handle_device_update(state, name, patch, peer_uid).await
+        IpcCommand::DeviceAdd { client, .. } => {
+            handle_device_add(state, client, peer_uid, peer_cred).await
         }
-        IpcCommand::DeviceRemove { name, .. } => handle_device_remove(state, name, peer_uid).await,
+        IpcCommand::DeviceUpdate { name, patch, .. } => {
+            handle_device_update(state, name, patch, peer_uid, peer_cred).await
+        }
+        IpcCommand::DeviceRemove { name, .. } => {
+            handle_device_remove(state, name, peer_uid, peer_cred).await
+        }
         IpcCommand::DevicePromote {
             ip,
             name,
@@ -939,11 +1037,12 @@ async fn dispatch_command(
                 device_type,
                 department,
                 peer_uid,
+                peer_cred,
             )
             .await
         }
         IpcCommand::TrackingConfigUpdate { patch, .. } => {
-            handle_tracking_config_update(state, patch, peer_uid).await
+            handle_tracking_config_update(state, patch, peer_uid, peer_cred).await
         }
         IpcCommand::DaemonLogs {
             limit,
@@ -955,11 +1054,13 @@ async fn dispatch_command(
         IpcCommand::LocalRecordsHits => handle_local_records_hits(state),
         IpcCommand::ProfileCreate {
             id, display_name, ..
-        } => handle_profile_create(state, id, display_name, peer_uid).await,
+        } => handle_profile_create(state, id, display_name, peer_uid, peer_cred).await,
         IpcCommand::ProfileUpdate { id, patch, .. } => {
-            handle_profile_update(state, id, patch, peer_uid).await
+            handle_profile_update(state, id, patch, peer_uid, peer_cred).await
         }
-        IpcCommand::ProfileDelete { id, .. } => handle_profile_delete(state, id, peer_uid).await,
+        IpcCommand::ProfileDelete { id, .. } => {
+            handle_profile_delete(state, id, peer_uid, peer_cred).await
+        }
         #[cfg(feature = "cluster")]
         IpcCommand::ClusterStatus => handle_cluster_status(state),
         #[cfg(feature = "cluster")]
@@ -1020,42 +1121,7 @@ async fn dispatch_command(
         }
         #[cfg(feature = "cluster")]
         IpcCommand::NodesApply { preview_id, .. } => {
-            let Some(path) = state.config_path.as_deref() else {
-                return ipc_error(IpcError::NoConfigPath);
-            };
-            let _sequence = state.config_write_lock.lock().await;
-            let master = path.to_owned();
-            let id = preview_id.clone();
-            let leaving = match tokio::task::spawn_blocking(move || {
-                crate::cluster::lifecycle::preview_operation(&master, &id)
-            })
-            .await
-            {
-                Ok(Ok(operation)) => {
-                    operation == crate::cluster::lifecycle::LifecycleOperation::Leave
-                }
-                Ok(Err(error)) => {
-                    return nodes_request_error(IpcError::NodeApplyFailed, &error);
-                }
-                Err(error) => {
-                    return nodes_request_error(IpcError::NodeApplyFailed, &error);
-                }
-            };
-            let expected = match node_lifecycle_active_pair(state, leaving) {
-                Ok(expected) => expected,
-                Err(kind) => return ipc_error(kind),
-            };
-            match crate::cluster::lifecycle::apply_with_active_pair(path, &preview_id, expected)
-                .await
-            {
-                Ok(mut result) => {
-                    enrich_nodes_runtime(&mut result.status, state);
-                    IpcResponse::NodesResult {
-                        result: Box::new(result),
-                    }
-                }
-                Err(error) => nodes_request_error(IpcError::NodeApplyFailed, &error),
-            }
+            handle_nodes_apply(state, preview_id, peer_uid, peer_cred).await
         }
     }
 }
@@ -1085,6 +1151,62 @@ fn node_lifecycle_active_pair(
         .zip(status.active_corpus)
         .map(Some)
         .ok_or(IpcError::NodeDepartureUnconfirmed)
+}
+
+/// Apply a reviewed node lifecycle preview, and record it once the
+/// lifecycle has released its lock.
+#[cfg(feature = "cluster")]
+async fn handle_nodes_apply(
+    state: &DaemonState,
+    preview_id: String,
+    peer_uid: Option<u32>,
+    peer_cred: Option<PeerCred>,
+) -> IpcResponse {
+    let Some(path) = state.config_path.as_deref() else {
+        return ipc_error(IpcError::NoConfigPath);
+    };
+    let _sequence = state.config_write_lock.lock().await;
+    let master = path.to_owned();
+    let id = preview_id.clone();
+    let operation = match tokio::task::spawn_blocking(move || {
+        crate::cluster::lifecycle::preview_operation(&master, &id)
+    })
+    .await
+    {
+        Ok(Ok(operation)) => operation,
+        Ok(Err(error)) => {
+            return nodes_request_error(IpcError::NodeApplyFailed, &error);
+        }
+        Err(error) => {
+            return nodes_request_error(IpcError::NodeApplyFailed, &error);
+        }
+    };
+    let leaving = operation == crate::cluster::lifecycle::LifecycleOperation::Leave;
+    let expected = match node_lifecycle_active_pair(state, leaving) {
+        Ok(expected) => expected,
+        Err(kind) => return ipc_error(kind),
+    };
+    match crate::cluster::lifecycle::apply_with_active_pair(path, &preview_id, expected).await {
+        Ok(mut result) => {
+            // The lifecycle has released its own lock; only the
+            // sequencer above is held. It keeps its own backup
+            // and receipt, so the record carries no file hashes.
+            let record = ipc_write_record(state, peer_uid, peer_cred, "nodes.apply", "nodes")
+                .with_target_id(preview_id.clone())
+                .with_files([path]);
+            append_ipc_record(state, record).await;
+            if operation == crate::cluster::lifecycle::LifecycleOperation::Revoke {
+                if let Some(observe) = state.cluster_observe.clone() {
+                    observe.refresh_after_revoke().await;
+                }
+            }
+            enrich_nodes_runtime(&mut result.status, state);
+            IpcResponse::NodesResult {
+                result: Box::new(result),
+            }
+        }
+        Err(error) => nodes_request_error(IpcError::NodeApplyFailed, &error),
+    }
 }
 
 #[cfg(feature = "cluster")]
@@ -1149,6 +1271,92 @@ fn operator_rules_actor(peer_uid: Option<u32>) -> crate::operator_rules::Actor {
         identity: format!("uid:{}", peer_uid.unwrap_or(u32::MAX)),
         origin: "ipc".into(),
     }
+}
+
+/// A request id for one IPC request of this daemon: its instance id and a
+/// counter. `None` with no resolver or no instance id.
+pub(crate) fn ipc_request_id_of(state: &DaemonState) -> Option<String> {
+    state
+        .profiles
+        .as_ref()
+        .map(|profiles| profiles.active_policy_identity().daemon_instance_id)
+        .filter(|id| !id.is_empty())
+        .map(|id| crate::config::audit::ipc_request_id(&id))
+}
+
+/// The audit record of one legacy IPC config write: the caller as operator
+/// rules name it, the peer pid and its login uid, and a request id. The
+/// handler adds the target and the files. It never carries field values,
+/// so no owner, note or token reaches the log.
+fn ipc_write_record(
+    state: &DaemonState,
+    peer_uid: Option<u32>,
+    peer_cred: Option<PeerCred>,
+    action: &'static str,
+    scope: &'static str,
+) -> crate::config::audit::AuditRecord {
+    use crate::config::audit::{AuditEvent, AuditRecord, AuditResult, UorAuditOrigin};
+    let request_id = ipc_request_id_of(state);
+    AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+        .with_caller(
+            &operator_rules_actor(peer_uid).identity,
+            UorAuditOrigin::Ipc,
+            request_id.as_deref(),
+            peer_cred.and_then(|peer| peer.pid),
+            peer_cred.and_then(|peer| peer.login_uid),
+        )
+        .with_uid(peer_uid)
+        .with_action(action)
+        .with_scope(scope)
+}
+
+/// Append `record` to the audit log. The caller has released the config
+/// write guard, so the audit lock is never taken under it. The write has
+/// landed either way, so a failure is only logged.
+async fn append_ipc_record(state: &DaemonState, record: crate::config::audit::AuditRecord) {
+    let Some(writer) = state.audit.clone() else {
+        return;
+    };
+    // The write syncs the file, so it runs off the async workers.
+    match tokio::task::spawn_blocking(move || writer.append_cli_mutation(&record)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(
+            error = %error,
+            "IPC config write audit failed (change is applied but UNAUDITED)"
+        ),
+        Err(_) => tracing::warn!("IPC config write audit failed (change is applied but UNAUDITED)"),
+    }
+}
+
+/// Take the OS config write lock for an IPC writer. A held or refused lock
+/// answers the lock's own text, not a read or scan failure; the full error
+/// goes to the daemon log.
+fn lock_for_ipc_write(config_path: &Path, what: &'static str) -> Result<ConfigWriteLock, IpcError> {
+    acquire_for_write(config_path).map_err(|e| {
+        tracing::warn!(
+            target: "ipc.error",
+            path = %config_path.display(),
+            error = %e,
+            "{what}: acquire config write guard failed",
+        );
+        IpcError::ConfigLocked {
+            text: crate::config::write_lock::client_text(&e)
+                .unwrap_or_else(|| IPC_ERROR_CONFIG_UNWRITABLE.into()),
+        }
+    })
+}
+
+/// The hash the audit log keeps of a member's text.
+fn file_hash(raw: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(raw))
+}
+
+/// The hash of `target` as the write just left it, read again under the
+/// guard; `None` when it cannot be read.
+fn written_hash(guard: &ConfigWriteLock, config_path: &Path, target: &Path) -> Option<String> {
+    let (raw, _) = read_raw_or_empty_locked(guard, config_path, target).ok()?;
+    raw.as_deref().map(file_hash)
 }
 
 struct OperatorRulesUnavailable;
@@ -1599,6 +1807,7 @@ async fn handle_status(state: &DaemonState) -> IpcResponse {
         list_count: state.list_count,
         uptime_secs: state.started_at.elapsed().as_secs(),
         query_log_drops,
+        dns_load: Some(state.query_load.snapshot()),
         version: env!("CARGO_PKG_VERSION").to_string(),
         // Not eventually-consistent (a fixed config value, not a moka
         // aggregate) — no flush needed for this one.
@@ -1625,6 +1834,18 @@ async fn handle_status(state: &DaemonState) -> IpcResponse {
                 .is_some_and(|stats| stats.config.enabled),
         ),
         upstream_servers,
+        agent_access: crate::mcp::status::for_daemon(state, time::OffsetDateTime::now_utc()),
+        health: Some(
+            crate::health::evaluate(crate::health::read_inputs(
+                state.list_statuses.as_deref(),
+                &state.filter,
+                state.upstream_runtime.as_deref(),
+                state.operator_rule_jobs.as_ref(),
+                #[cfg(feature = "cluster")]
+                state.node_controller.as_deref(),
+            ))
+            .naming_the_copy(state.list_statuses.as_deref()),
+        ),
     }
 }
 
@@ -1644,7 +1865,7 @@ fn cluster_status_response(
     now: std::time::Instant,
 ) -> IpcResponse {
     use crate::config::schema::ClusterRole;
-    use crate::ipc::protocol::{ClusterStatusDto, RosterEntryDto};
+    use crate::ipc::protocol::{ClusterStatusDto, MemberStatusDto, RosterEntryDto};
 
     let Some(obs) = observe else {
         return IpcResponse::ClusterStatus {
@@ -1659,6 +1880,10 @@ fn cluster_status_response(
                 last_error: None,
                 converged: false,
                 roster: Vec::new(),
+                membership: false,
+                members: Vec::new(),
+                policy_epoch: 0,
+                roster_age_secs: None,
             },
         };
     };
@@ -1708,6 +1933,23 @@ fn cluster_status_response(
             share_pct: r.share_pct,
         })
         .collect();
+    let (membership, members, roster_age_secs) = match obs.members_snapshot(now) {
+        Some((views, age)) => (
+            true,
+            views
+                .into_iter()
+                .map(|member| MemberStatusDto {
+                    name: member.name,
+                    state: member.state,
+                    sync: member.sync,
+                    last_confirmation_secs: member.last_confirmation_secs,
+                    endpoint: member.endpoint,
+                })
+                .collect(),
+            age,
+        ),
+        None => (false, Vec::new(), None),
+    };
 
     IpcResponse::ClusterStatus {
         status: ClusterStatusDto {
@@ -1721,11 +1963,15 @@ fn cluster_status_response(
             last_error: sync.and_then(|view| view.last_error),
             converged,
             roster,
+            membership,
+            members,
+            policy_epoch: obs.policy_epoch(),
+            roster_age_secs,
         },
     }
 }
 
-fn handle_query(domain: &str, state: &DaemonState) -> IpcResponse {
+fn handle_query(domain: &str, client_ip: Option<&str>, state: &DaemonState) -> IpcResponse {
     let normalized = domain.to_ascii_lowercase();
     let normalized = normalized.strip_suffix('.').unwrap_or(&normalized);
 
@@ -1747,32 +1993,40 @@ fn handle_query(domain: &str, state: &DaemonState) -> IpcResponse {
         }
     };
     let normalized = normalized.as_str();
+    let client = match client_ip.map(str::parse::<std::net::IpAddr>).transpose() {
+        Ok(client) => client,
+        Err(reason) => {
+            tracing::warn!(
+                target: "ipc.error",
+                error = %reason,
+                "query: invalid client address rejected at IPC boundary",
+            );
+            return ipc_error(IpcError::InvalidArgument);
+        }
+    };
 
     // This is an on-demand operator probe rather than the DNS hot path.
-    let (blocked, blocked_by) = match &state.profiles {
-        Some(resolver) => match resolver.default_profile() {
-            Some(profile) => {
-                let decision = state
-                    .filter
-                    .evaluate_active_operator_policy(normalized, &profile);
-                (
-                    decision.blocked,
-                    decision.source.map(|s| s.describe(&state.list_labels)),
-                )
-            }
-            // When `default_profile` is unset, every
-            // ambient query would be REFUSED. The IPC probe doesn't have
-            // a client IP to evaluate against, so treat this as "would
-            // be blocked" for the `warden query` CLI output.
-            None => (true, None),
-        },
-        None => (true, None),
-    };
+    // The allow list is loaded on each call, so a reload applies at once.
+    // The probe keeps its own `Arc` of it and holds no load guard, at the
+    // cost of one `Arc` clone per call.
+    let allow_from = state
+        .dns_allow_from
+        .as_ref()
+        .and_then(|acl| acl.load_full());
+    let verdict = crate::filter::verdict::client_verdict(
+        &state.filter,
+        state.profiles.as_deref(),
+        &state.list_labels.load(),
+        allow_from.as_deref().map(Vec::as_slice),
+        normalized,
+        client,
+    );
 
     IpcResponse::QueryResult {
         domain: normalized.to_string(),
-        blocked,
-        blocked_by,
+        blocked: verdict.blocked,
+        blocked_by: verdict.blocked_by,
+        resolution: verdict.resolution,
     }
 }
 
@@ -1913,25 +2167,42 @@ async fn handle_force_list_refresh(peer_uid: Option<u32>, state: &DaemonState) -
     handle_force_list_refresh_with_timeouts(peer_uid, state, FORCE_REFRESH_TIMEOUTS).await
 }
 
-async fn handle_force_list_refresh_with_timeouts(
-    peer_uid: Option<u32>,
+/// A forced refresh the list manager has taken in.
+enum StartedRefresh {
+    /// No source is configured: the registry already shows the cleared cycle.
+    Cleared(crate::lists::status::RegistrySnapshot),
+    /// The manager answers on `completion` when the refresh ends. `waiter`
+    /// holds one waiter slot until it is dropped.
+    Running {
+        completion: tokio::sync::oneshot::Receiver<crate::lists::manager::ForceRefreshCompletion>,
+        waiter: tokio::sync::OwnedSemaphorePermit,
+    },
+}
+
+/// Hand a forced refresh to the list manager and wait only until it accepts
+/// it: the enqueue and the acceptance are bounded by `timeouts`, the refresh
+/// itself is not waited for.
+async fn start_refresh(
     state: &DaemonState,
     timeouts: ForceRefreshTimeouts,
-) -> IpcResponse {
-    use crate::lists::manager::ListManagerCommand;
+) -> Result<
+    (
+        crate::lists::manager::ListManagerCommandDisposition,
+        StartedRefresh,
+    ),
+    IpcError,
+> {
+    use crate::lists::manager::{ListManagerCommand, ListManagerCommandDisposition};
 
-    tracing::info!(target: "audit", action = "list.refresh.force", phase = "requested", uid = ?peer_uid, "IPC list refresh requested");
     let endpoint = state.list_cmd_tx.load();
-    let (tx, _waiter) = match endpoint.as_ref() {
+    let (tx, waiter) = match endpoint.as_ref() {
         ListManagerEndpoint::Running { sender, waiters } => {
             match waiters.clone().try_acquire_owned() {
                 Ok(permit) => (sender.clone(), permit),
-                Err(_) => return force_refresh_terminal(peer_uid, IpcError::ListRefreshBusy),
+                Err(_) => return Err(IpcError::ListRefreshBusy),
             }
         }
-        ListManagerEndpoint::Transitioning => {
-            return force_refresh_terminal(peer_uid, IpcError::ListManagerUnavailable)
-        }
+        ListManagerEndpoint::Transitioning => return Err(IpcError::ListManagerUnavailable),
         ListManagerEndpoint::EmptyStable => {
             let snapshot = state.list_statuses.as_ref().map(|registry| {
                 registry.record_cycle_with_qualifiers_and_served_state(
@@ -1943,16 +2214,11 @@ async fn handle_force_list_refresh_with_timeouts(
                 )
             });
             return match snapshot {
-                Some(snapshot) => {
-                    tracing::info!(target: "audit", action = "list.refresh.force", phase = "accepted", uid = ?peer_uid, disposition = "started", "IPC list refresh accepted");
-                    completed_force_refresh_response(
-                        peer_uid,
-                        crate::lists::manager::ListManagerCommandDisposition::Started,
-                        snapshot,
-                        None,
-                    )
-                }
-                None => force_refresh_terminal(peer_uid, IpcError::ListManagerUnavailable),
+                Some(snapshot) => Ok((
+                    ListManagerCommandDisposition::Started,
+                    StartedRefresh::Cleared(snapshot),
+                )),
+                None => Err(IpcError::ListManagerUnavailable),
             };
         }
     };
@@ -1969,17 +2235,45 @@ async fn handle_force_list_refresh_with_timeouts(
     )
     .await
     {
-        Err(_) => return force_refresh_terminal(peer_uid, IpcError::ListRefreshEnqueueTimeout),
-        Ok(Err(_)) => return force_refresh_terminal(peer_uid, IpcError::ListManagerChannelClosed),
+        Err(_) => return Err(IpcError::ListRefreshEnqueueTimeout),
+        Ok(Err(_)) => return Err(IpcError::ListManagerChannelClosed),
         Ok(Ok(())) => {}
     }
 
     let disposition = match tokio::time::timeout(timeouts.acceptance, accepted_rx).await {
-        Err(_) => return force_refresh_terminal(peer_uid, IpcError::ListRefreshAcceptanceTimeout),
-        Ok(Err(_)) => {
-            return force_refresh_terminal(peer_uid, IpcError::ListRefreshAcceptanceDropped)
-        }
+        Err(_) => return Err(IpcError::ListRefreshAcceptanceTimeout),
+        Ok(Err(_)) => return Err(IpcError::ListRefreshAcceptanceDropped),
         Ok(Ok(disposition)) => disposition,
+    };
+    Ok((
+        disposition,
+        StartedRefresh::Running {
+            completion: completion_rx,
+            waiter,
+        },
+    ))
+}
+
+/// Ask the list manager for a forced refresh and return once it has taken
+/// the request, with how it took it. Unlike the IPC command this does not
+/// wait for the refresh to end: the completion receiver and the waiter slot
+/// are dropped here, and the manager sends each completion with `let _ =`.
+pub(crate) async fn start_force_list_refresh(
+    state: &DaemonState,
+) -> Result<crate::lists::manager::ListManagerCommandDisposition, IpcError> {
+    let (disposition, _started) = start_refresh(state, FORCE_REFRESH_TIMEOUTS).await?;
+    Ok(disposition)
+}
+
+async fn handle_force_list_refresh_with_timeouts(
+    peer_uid: Option<u32>,
+    state: &DaemonState,
+    timeouts: ForceRefreshTimeouts,
+) -> IpcResponse {
+    tracing::info!(target: "audit", action = "list.refresh.force", phase = "requested", uid = ?peer_uid, "IPC list refresh requested");
+    let (disposition, started) = match start_refresh(state, timeouts).await {
+        Ok(started) => started,
+        Err(error) => return force_refresh_terminal(peer_uid, error),
     };
     tracing::info!(
         target: "audit",
@@ -1989,8 +2283,14 @@ async fn handle_force_list_refresh_with_timeouts(
         disposition = disposition.as_str(),
         "IPC list refresh accepted"
     );
+    let (completion, _waiter) = match started {
+        StartedRefresh::Cleared(snapshot) => {
+            return completed_force_refresh_response(peer_uid, disposition, snapshot, None)
+        }
+        StartedRefresh::Running { completion, waiter } => (completion, waiter),
+    };
 
-    match tokio::time::timeout(timeouts.completion, completion_rx).await {
+    match tokio::time::timeout(timeouts.completion, completion).await {
         Err(_) => force_refresh_terminal(peer_uid, IpcError::ListRefreshCompletionTimeout),
         Ok(Err(_)) => force_refresh_terminal(peer_uid, IpcError::ListRefreshCompletionDropped),
         Ok(Ok(completion)) => completed_force_refresh_response(
@@ -2050,8 +2350,9 @@ async fn handle_reload(peer_uid: Option<u32>, state: &DaemonState) -> IpcRespons
     // IPC reloads route through the 250 ms
     // coalescer when one is wired. The actual ResolverMap rebuild
     // happens at most once per window — multiple in-flight requests
-    // collapse into a single `reload_tx` message. SIGHUP keeps the
-    // direct path so signal-driven reloads stay immediate.
+    // collapse into a single batch, and every one of them hears the
+    // outcome of that rebuild. SIGHUP keeps the direct path so
+    // signal-driven reloads stay immediate.
     //
     // Emit `action = "daemon.reload"` audit attribution
     // before handing off to either the coalescer or `reload_tx`. The
@@ -2070,22 +2371,26 @@ async fn handle_reload(peer_uid: Option<u32>, state: &DaemonState) -> IpcRespons
         // will ever service this request. Reporting it as queued would
         // hand the operator a success for a write the daemon will never
         // apply — the one failure this path must not swallow.
-        let Some(pending) = coalescer.request(peer_uid).await else {
+        let Some(reply) = coalescer.request(peer_uid).await else {
             return ipc_error(IpcError::ReloadChannelClosed);
         };
-        return IpcResponse::Ok {
-            message: format!(
-                "reload queued (batch position {pending}; rebuild fires within \
-                 the {} ms coalescing window)",
-                crate::ipc::RELOAD_COALESCE_WINDOW.as_millis()
-            ),
+        use crate::ipc::ReloadReply;
+        return match crate::ipc::await_reply(reply).await {
+            Some(ReloadReply::Applied) => IpcResponse::Ok {
+                message: "config reloaded".into(),
+            },
+            Some(ReloadReply::AppliedWithoutApi(reason)) => IpcResponse::Ok {
+                message: crate::ipc::errors::reload_wire_reason(&reason),
+            },
+            Some(ReloadReply::Rejected(reason)) => ipc_error(IpcError::ReloadRejected { reason }),
+            Some(ReloadReply::Undelivered) => ipc_error(IpcError::ReloadChannelClosed),
+            None => ipc_error(IpcError::ReloadOutcomePending),
         };
     }
+    // Nothing answers a reload sent this way, so its outcome is unknown.
     if let Some(tx) = &state.reload_tx {
         match tx.send(peer_uid).await {
-            Ok(()) => IpcResponse::Ok {
-                message: "reload triggered".into(),
-            },
+            Ok(()) => ipc_error(IpcError::ReloadOutcomePending),
             Err(_) => ipc_error(IpcError::ReloadChannelClosed),
         }
     } else {
@@ -2270,30 +2575,22 @@ fn handle_tracking_stats(state: &DaemonState) -> IpcResponse {
         .global
         .total_cache_negative_hits
         .load(Ordering::Relaxed);
+    let refused = engine.global.total_refused_security.load(Ordering::Relaxed);
 
-    let blocked_pct = if total > 0 {
-        (blocked as f64 / total as f64) * 100.0
-    } else {
-        0.0
-    };
+    let blocked_pct = crate::tracking::engine::net_blocked_pct(total, blocked, refused);
     // The cache can only ever be consulted by queries
     // that survive the block check (handler.rs: evaluate_with_overlay
     // runs before cache.lookup_keyed), and blocked responses are never
     // cached (they're instant to generate). A blocked query is
     // therefore a structural non-hit, not an incidental one; counting it
     // in this denominator only ever understated cache effectiveness, and
-    // understated it more as the blocklist improved. blocked_pct above is
-    // deliberately UNCHANGED — "what fraction of all queries did I
-    // block" is correctly a statement about all queries. Only the
-    // cache-rate family (this, plus the 24h/delta figures below) excludes
-    // blocked queries from the denominator.
-    let cacheable = total.saturating_sub(blocked);
-    let cache_hit_rate = if cacheable > 0 {
-        (cache_hits as f64 / cacheable as f64) * 100.0
-    } else {
-        0.0
-    };
+    // understated it more as the blocklist improved. blocked_pct above
+    // keeps blocked queries in its denominator — "what fraction of the
+    // queries I filtered did I block". Only the cache-rate family (this,
+    // plus the 24h/delta figures below) excludes them.
+    let cache_hit_rate = crate::tracking::engine::cache_hit_pct(total, blocked, cache_hits);
 
+    let now = time::OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
     let top_n = engine.top_n.load();
     // Scope population deferred — the filter engine has the information
     // (source_bits + catalog) but exposing a scope resolver + plumbing
@@ -2306,7 +2603,10 @@ fn handle_tracking_stats(state: &DaemonState) -> IpcResponse {
         .map(|(d, c)| super::protocol::DomainCount {
             domain: d.to_string(),
             count: *c,
-            count_24h: 0,
+            count_24h: engine
+                .domain_blocked_hourly
+                .get(d)
+                .map_or(0, |ring| ring.sum_last_24h(now)),
             scope: None,
         })
         .collect();
@@ -2316,7 +2616,10 @@ fn handle_tracking_stats(state: &DaemonState) -> IpcResponse {
         .map(|(d, c)| super::protocol::DomainCount {
             domain: d.to_string(),
             count: *c,
-            count_24h: 0,
+            count_24h: engine
+                .domain_queries_hourly
+                .get(d)
+                .map_or(0, |ring| ring.sum_last_24h(now)),
             scope: None,
         })
         .collect();
@@ -2341,7 +2644,6 @@ fn handle_tracking_stats(state: &DaemonState) -> IpcResponse {
         })
         .collect();
 
-    let now = time::OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
     let hourly_snapshot = engine.time_series.hourly_snapshot();
     let (qtype_distribution_24h, qtype_blocked_distribution_24h) =
         crate::tracking::time_series::per_type_24h_from_buckets(&hourly_snapshot, now);
@@ -2352,6 +2654,8 @@ fn handle_tracking_stats(state: &DaemonState) -> IpcResponse {
             queries: b.queries,
             blocked: b.blocked,
             cache_hits: b.cache_hits,
+            failed: b.failed,
+            refused: b.refused,
         })
         .collect();
 
@@ -2364,6 +2668,8 @@ fn handle_tracking_stats(state: &DaemonState) -> IpcResponse {
             queries: b.queries,
             blocked: b.blocked,
             cache_hits: b.cache_hits,
+            failed: b.failed,
+            refused: b.refused,
         })
         .collect();
 
@@ -2382,9 +2688,9 @@ fn handle_tracking_stats(state: &DaemonState) -> IpcResponse {
     // labels using the snapshot built at start.rs. The snapshot is
     // length-64 bound; bits in the top-N without a label entry fall
     // back to `list_<bit>` (defensive — never seen in practice).
+    let list_labels = state.list_labels.load();
     let resolve_list_label = |bit: u8| -> String {
-        state
-            .list_labels
+        list_labels
             .get(bit as usize)
             .and_then(|opt| opt.as_ref())
             .cloned()
@@ -2396,7 +2702,10 @@ fn handle_tracking_stats(state: &DaemonState) -> IpcResponse {
         .map(|(bit, count)| super::protocol::ListBlockCount {
             label: resolve_list_label(*bit),
             count: *count,
-            count_24h: 0,
+            count_24h: engine
+                .list_blocked_hourly
+                .get(bit)
+                .map_or(0, |ring| ring.sum_last_24h(now)),
         })
         .collect();
     let top_blocked_lists_24h: Vec<super::protocol::ListBlockCount> = top_n
@@ -2414,6 +2723,8 @@ fn handle_tracking_stats(state: &DaemonState) -> IpcResponse {
         blocked_total: blocked,
         blocked_pct,
         cache_hit_rate,
+        queries_failed: engine.global.total_failed.load(Ordering::Relaxed),
+        refused_security_total: refused,
         cache_negative_hits,
         uptime_secs: state.started_at.elapsed().as_secs(),
         top_blocked,
@@ -2449,8 +2760,12 @@ fn compute_24h_stats(hourly: &[super::protocol::TimeBucketDto], now: u64) -> (f6
         .filter(|b| crate::tracking::time_series::hour_in_24h_window(b.timestamp, now))
     {
         let counts = hours.entry(b.timestamp / 3600 * 3600).or_default();
-        counts.0 = counts.0.saturating_add(u128::from(b.queries));
-        counts.1 = counts.1.saturating_add(u128::from(b.blocked));
+        // A refusal sits in both counts: dropping it from both takes it out
+        // of the block share and leaves the cacheable count as it was.
+        let filtered = b.queries.saturating_sub(b.refused);
+        let content_blocked = b.blocked.saturating_sub(b.refused);
+        counts.0 = counts.0.saturating_add(u128::from(filtered));
+        counts.1 = counts.1.saturating_add(u128::from(content_blocked));
         counts.2 = counts.2.saturating_add(u128::from(b.cache_hits));
     }
     let ratios = |(q, b, h): (u128, u128, u128)| {
@@ -2772,6 +3087,7 @@ async fn handle_query_logs(
     // Read everything off `engine` that the response needs BEFORE the
     // await — `state` is a borrow and cannot cross into the closure.
     let retention_days = engine.config.retention_days;
+    let max_files = engine.config.query_log_max_files;
     let logging_enabled = engine.config.query_log_enabled;
     let capped_limit = limit.min(1000); // cap at 1000 entries
 
@@ -2803,18 +3119,28 @@ async fn handle_query_logs(
     }
 
     let read = tokio::task::spawn_blocking(move || {
-        crate::tracking::query_log::read_log_page(
+        let page = crate::tracking::query_log::read_log_page(
             &path_buf,
             capped_limit,
             &filters,
             retention_days,
             cursor.as_ref(),
-        )
+        );
+        let cut = crate::tracking::query_log::rows_cut_before(&path_buf, retention_days, max_files);
+        (page, cut)
     })
     .await;
 
-    let (entries, file_state, next_cursor, cursor_stale) = match read {
-        Ok(p) => (p.entries, p.file_state, p.next_cursor, p.cursor_stale),
+    let (entries, file_state, next_cursor, cursor_stale, oldest_kept, rows_cut_before) = match read
+    {
+        Ok((p, cut)) => (
+            p.entries,
+            p.file_state,
+            p.next_cursor,
+            p.cursor_stale,
+            p.oldest_kept,
+            cut,
+        ),
         Err(e) => {
             // Panic or cancellation inside the blocking closure. There
             // is no partial result to serve, so report the same
@@ -2829,6 +3155,8 @@ async fn handle_query_logs(
                 crate::ipc::protocol::QueryLogFileState::Unreadable,
                 None,
                 false,
+                None,
+                None,
             )
         }
     };
@@ -2854,6 +3182,8 @@ async fn handle_query_logs(
         file_state,
         next_cursor,
         cursor_stale,
+        oldest_kept,
+        rows_cut_before,
     }
 }
 
@@ -2871,6 +3201,7 @@ async fn handle_device_add(
     state: &DaemonState,
     client: crate::config::settings::ClientConfig,
     peer_uid: Option<u32>,
+    peer_cred: Option<PeerCred>,
 ) -> IpcResponse {
     let Some(config_path) = state.config_path.as_ref() else {
         return ipc_error(IpcError::NoConfigPath);
@@ -2900,17 +3231,9 @@ async fn handle_device_add(
     // Load via the current loader so duplicate-detection sees the merged
     // master+includes view (a device defined in `devices.d/foo.toml`
     // would otherwise be invisible to a single-file parse).
-    let config_guard = match acquire_for_write(config_path) {
+    let config_guard = match lock_for_ipc_write(config_path, "device_add v1") {
         Ok(guard) => guard,
-        Err(e) => {
-            tracing::warn!(
-                target: "ipc.error",
-                path = %config_path.display(),
-                error = %e,
-                "device_add v1: acquire config write guard failed",
-            );
-            return ipc_error(IpcError::ConfigReadFailed);
-        }
+        Err(error) => return ipc_error(error),
     };
 
     let now = time::OffsetDateTime::now_utc();
@@ -2977,7 +3300,7 @@ async fn handle_device_add(
         }
     };
 
-    let (mut doc, _) = match read_or_empty_locked(&config_guard, config_path, &target_path) {
+    let (mut doc, raw) = match read_or_empty_locked(&config_guard, config_path, &target_path) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(
@@ -2989,6 +3312,7 @@ async fn handle_device_add(
             return ipc_error(IpcError::TargetReadFailed);
         }
     };
+    let pre_hash = raw.as_deref().map(file_hash);
     let entry = crate::cli::commands::target::client_to_v1_value(&client, &new_id);
     if let Err(e) = crate::cli::commands::target::upsert_id_keyed(
         &mut doc,
@@ -3017,9 +3341,16 @@ async fn handle_device_add(
         );
         return ipc_error(IpcError::ValidationFailed);
     }
+    let post_hash = written_hash(&config_guard, config_path, &target_path);
 
     drop(config_guard);
     after_config_guard_released(config_path);
+    let record = ipc_write_record(state, peer_uid, peer_cred, "device.add", "device")
+        .with_target_id(new_id.clone())
+        .with_files([config_path.as_path(), target_path.as_path()])
+        .with_pre_hash(pre_hash)
+        .with_post_hash(post_hash);
+    append_ipc_record(state, record).await;
 
     tracing::info!(
         target: "audit",
@@ -3150,6 +3481,7 @@ async fn handle_device_update(
     name: String,
     patch: super::protocol::DevicePatch,
     peer_uid: Option<u32>,
+    peer_cred: Option<PeerCred>,
 ) -> IpcResponse {
     let Some(config_path) = state.config_path.as_ref() else {
         return ipc_error(IpcError::NoConfigPath);
@@ -3173,17 +3505,9 @@ async fn handle_device_update(
         }
     };
 
-    let config_guard = match acquire_for_write(config_path) {
+    let config_guard = match lock_for_ipc_write(config_path, "device_update v1") {
         Ok(guard) => guard,
-        Err(e) => {
-            tracing::warn!(
-                target: "ipc.error",
-                path = %config_path.display(),
-                error = %e,
-                "device_update v1: acquire config write guard failed",
-            );
-            return ipc_error(IpcError::TargetScanFailed);
-        }
+        Err(error) => return ipc_error(error),
     };
 
     let target_path = match find_target_for_id_locked(
@@ -3207,7 +3531,7 @@ async fn handle_device_update(
         }
     };
 
-    let (mut doc, _) = match read_or_empty_locked(&config_guard, config_path, &target_path) {
+    let (mut doc, raw) = match read_or_empty_locked(&config_guard, config_path, &target_path) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(
@@ -3219,6 +3543,7 @@ async fn handle_device_update(
             return ipc_error(IpcError::TargetReadFailed);
         }
     };
+    let pre_hash = raw.as_deref().map(file_hash);
 
     // Locate the entry inside the resolved file and mutate it in
     // place. We deliberately work on the toml::Value directly (not on
@@ -3265,104 +3590,13 @@ async fn handle_device_update(
     // from groups / schedules / rules) — the IPC patch path keeps it
     // simple and refuses an id change here. The TUI / CLI can guide
     // the operator to a dedicated rename flow when it lands.
-    if let Some(new_name) = patch.new_name.as_deref() {
-        table.insert(
-            "display_name".into(),
-            toml::Value::String(new_name.to_string()),
-        );
-    }
-    if let Some(ip) = patch.ip {
-        table.insert("ip".into(), toml::Value::String(ip.to_string()));
-    }
-    if let Some(profile) = patch.profile.as_deref() {
-        table.insert("profile".into(), toml::Value::String(profile.to_string()));
-    }
-    match patch.mac.clone() {
-        Some(Some(m)) if !m.is_empty() => {
-            table.insert("mac".into(), toml::Value::String(m));
-        }
-        Some(_) => {
-            table.remove("mac");
-        }
-        None => {}
-    }
-    match patch.network_name.clone() {
-        Some(Some(n)) if !n.is_empty() => {
-            table.insert("network_name".into(), toml::Value::String(n));
-        }
-        Some(_) => {
-            table.remove("network_name");
-        }
-        None => {}
-    }
-    if let Some(wildcard) = patch.network_name_wildcard {
-        table.insert(
-            "network_name_wildcard".into(),
-            toml::Value::Boolean(wildcard),
-        );
-    }
-    if let Some(aliases) = patch.mac_aliases.clone() {
-        if aliases.is_empty() {
-            table.remove("mac_aliases");
-        } else {
-            table.insert(
-                "mac_aliases".into(),
-                toml::Value::Array(aliases.into_iter().map(toml::Value::String).collect()),
-            );
-        }
-    }
-    match patch.owner.clone() {
-        Some(Some(v)) if !v.is_empty() => {
-            table.insert("owner".into(), toml::Value::String(v));
-        }
-        Some(_) => {
-            table.remove("owner");
-        }
-        None => {}
-    }
-    match patch.device_type.clone() {
-        Some(Some(v)) if !v.is_empty() => {
-            table.insert("device_type".into(), toml::Value::String(v));
-        }
-        Some(_) => {
-            table.remove("device_type");
-        }
-        None => {}
-    }
-    match patch.department.clone() {
-        Some(Some(v)) if !v.is_empty() => {
-            table.insert("department".into(), toml::Value::String(v));
-        }
-        Some(_) => {
-            table.remove("department");
-        }
-        None => {}
-    }
+    crate::policy_write::apply_device_patch(table, &patch);
     // `tags` is retired. It is captured (never applied) purely so that
     // an older client sending it is TOLD, instead of having its intent
     // dropped in silence — the failure mode the tag model itself died of.
     // The rest of the patch still lands, matching the `ip_denylists`
     // strip-and-report precedent in `normalise_deprecated_keys`.
     let retired_tags = patch.retired_tags.clone().filter(|tags| !tags.is_empty());
-    if let Some(groups) = patch.groups.clone() {
-        if groups.is_empty() {
-            table.remove("groups");
-        } else {
-            table.insert(
-                "groups".into(),
-                toml::Value::Array(groups.into_iter().map(toml::Value::String).collect()),
-            );
-        }
-    }
-    match patch.notes.clone() {
-        Some(Some(v)) if !v.is_empty() => {
-            table.insert("notes".into(), toml::Value::String(v));
-        }
-        Some(_) => {
-            table.remove("notes");
-        }
-        None => {}
-    }
 
     let final_name = patch.new_name.clone().unwrap_or_else(|| name.clone());
 
@@ -3375,9 +3609,22 @@ async fn handle_device_update(
         );
         return ipc_error(IpcError::ValidationFailed);
     }
+    let post_hash = written_hash(&config_guard, config_path, &target_path);
 
     drop(config_guard);
     after_config_guard_released(config_path);
+    let record = ipc_write_record(state, peer_uid, peer_cred, "device.update", "device")
+        .with_target_id(current_id.clone())
+        .with_files([config_path.as_path(), target_path.as_path()])
+        .with_pre_hash(pre_hash)
+        .with_post_hash(post_hash);
+    // The opt-out switches filtering off, so its change is named, as
+    // `warden device set-unfiltered` records it.
+    let record = match patch.unfiltered {
+        Some(unfiltered) => record.with_fields_after(format!("unfiltered={unfiltered}")),
+        None => record,
+    };
+    append_ipc_record(state, record).await;
 
     if let Some(tags) = retired_tags {
         tracing::warn!(
@@ -3399,6 +3646,7 @@ async fn handle_device_update(
         id = %current_id,
         from = %name,
         to = %final_name,
+        unfiltered = ?patch.unfiltered,
         target = %target_path.display(),
         "IPC mutation"
     );
@@ -3446,6 +3694,7 @@ async fn handle_device_remove(
     state: &DaemonState,
     name: String,
     peer_uid: Option<u32>,
+    peer_cred: Option<PeerCred>,
 ) -> IpcResponse {
     let Some(config_path) = state.config_path.as_ref() else {
         return ipc_error(IpcError::NoConfigPath);
@@ -3466,17 +3715,9 @@ async fn handle_device_remove(
         }
     };
 
-    let config_guard = match acquire_for_write(config_path) {
+    let config_guard = match lock_for_ipc_write(config_path, "device_remove v1") {
         Ok(guard) => guard,
-        Err(e) => {
-            tracing::warn!(
-                target: "ipc.error",
-                path = %config_path.display(),
-                error = %e,
-                "device_remove v1: acquire config write guard failed",
-            );
-            return ipc_error(IpcError::TargetScanFailed);
-        }
+        Err(error) => return ipc_error(error),
     };
 
     let target_path = match find_target_for_id_locked(
@@ -3500,7 +3741,7 @@ async fn handle_device_remove(
         }
     };
 
-    let (mut doc, _) = match read_or_empty_locked(&config_guard, config_path, &target_path) {
+    let (mut doc, raw) = match read_or_empty_locked(&config_guard, config_path, &target_path) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(
@@ -3512,6 +3753,7 @@ async fn handle_device_remove(
             return ipc_error(IpcError::TargetReadFailed);
         }
     };
+    let pre_hash = raw.as_deref().map(file_hash);
 
     let removed = match crate::cli::commands::target::remove_id_keyed(
         &mut doc,
@@ -3548,9 +3790,16 @@ async fn handle_device_remove(
         );
         return ipc_error(IpcError::ValidatorRejected);
     }
+    let post_hash = written_hash(&config_guard, config_path, &target_path);
 
     drop(config_guard);
     after_config_guard_released(config_path);
+    let record = ipc_write_record(state, peer_uid, peer_cred, "device.remove", "device")
+        .with_target_id(target_id.clone())
+        .with_files([config_path.as_path(), target_path.as_path()])
+        .with_pre_hash(pre_hash)
+        .with_post_hash(post_hash);
+    append_ipc_record(state, record).await;
 
     tracing::info!(
         target: "audit",
@@ -3617,9 +3866,57 @@ async fn handle_device_promote(
     device_type: Option<String>,
     department: Option<String>,
     peer_uid: Option<u32>,
+    peer_cred: Option<PeerCred>,
 ) -> IpcResponse {
-    let Some(profiles) = state.profiles.as_ref() else {
-        return ipc_error(IpcError::NoProfilesResolverPromote);
+    let client = match promoted_client(
+        state.profiles.as_deref(),
+        ip,
+        name,
+        profile,
+        owner,
+        device_type,
+        department,
+    ) {
+        Ok(client) => client,
+        Err(error) => return ipc_error(error),
+    };
+
+    // Emit a dedicated audit line for the promote action
+    // BEFORE delegating to handle_device_add. Without this, the audit
+    // log only carries the inner `client.add` emit, losing the
+    // promote-specific context (which IP was promoted, which MAC the
+    // ARP table actually returned).
+    tracing::info!(
+        target: "audit",
+        action = "device.promote.v1",
+        uid = ?peer_uid,
+        ip = %ip,
+        mac = %client.mac.as_deref().unwrap_or_default(),
+        name = %client.name,
+        profile = %client.profile,
+        "IPC mutation"
+    );
+
+    // Delegate to the add path so we get the same write lock,
+    // validator, dupe checks, and reload semantics — one canonical
+    // path for "client landed in settings", not two.
+    handle_device_add(state, client, peer_uid, peer_cred).await
+}
+
+/// The device a promote of `ip` adds, pinned by the MAC the daemon's ARP
+/// snapshot holds for it. The IPC promote and an agent's plan build it
+/// here, so both refuse an address with no MAC the same way.
+pub(crate) fn promoted_client(
+    profiles: Option<&ProfileResolver>,
+    ip: std::net::IpAddr,
+    name: String,
+    profile: String,
+    owner: Option<String>,
+    device_type: Option<String>,
+    department: Option<String>,
+) -> Result<crate::config::settings::ClientConfig, IpcError> {
+    let Some(profiles) = profiles else {
+        return Err(IpcError::NoProfilesResolverPromote);
     };
 
     // Pull the ARP snapshot from the same consistent view the TUI
@@ -3635,28 +3932,10 @@ async fn handle_device_promote(
 
     let mac = match arp.get(&ip) {
         Some(m) if !m.is_empty() => m.clone(),
-        _ => {
-            return ipc_error(IpcError::NoArpMacForPromote { ip: ip.to_string() });
-        }
+        _ => return Err(IpcError::NoArpMacForPromote { ip: ip.to_string() }),
     };
 
-    // Emit a dedicated audit line for the promote action
-    // BEFORE delegating to handle_device_add. Without this, the audit
-    // log only carries the inner `client.add` emit, losing the
-    // promote-specific context (which IP was promoted, which MAC the
-    // ARP table actually returned).
-    tracing::info!(
-        target: "audit",
-        action = "device.promote.v1",
-        uid = ?peer_uid,
-        ip = %ip,
-        mac = %mac,
-        name = %name,
-        profile = %profile,
-        "IPC mutation"
-    );
-
-    let client = crate::config::settings::ClientConfig {
+    Ok(crate::config::settings::ClientConfig {
         name,
         ip,
         mac: Some(mac),
@@ -3675,12 +3954,7 @@ async fn handle_device_promote(
         device_type,
         department,
         notes: None,
-    };
-
-    // Delegate to the add path so we get the same write lock,
-    // validator, dupe checks, and reload semantics — one canonical
-    // path for "client landed in settings", not two.
-    handle_device_add(state, client, peer_uid).await
+    })
 }
 
 /// Apply a [`TrackingPatch`](crate::ipc::protocol::TrackingPatch) to the `[tracking]`
@@ -3698,6 +3972,7 @@ async fn handle_tracking_config_update(
     state: &DaemonState,
     patch: crate::ipc::protocol::TrackingPatch,
     peer_uid: Option<u32>,
+    peer_cred: Option<PeerCred>,
 ) -> IpcResponse {
     let Some(config_path) = state.config_path.as_ref() else {
         return ipc_error(IpcError::NoConfigPath);
@@ -3709,15 +3984,8 @@ async fn handle_tracking_config_update(
     // these on staged load, but surfacing early keeps the error path
     // clean (no disk rename dance). These read the patch only — no
     // merged tree needed.
-    if let Some(rd) = patch.retention_days {
-        if !(1..=365).contains(&rd) {
-            return ipc_error(IpcError::RetentionDaysOutOfRange);
-        }
-    }
-    if let Some(crate::config::settings::LogMode::Sampled { allowed_rate }) = &patch.log_mode {
-        if !(0.0..=1.0).contains(allowed_rate) || !allowed_rate.is_finite() {
-            return ipc_error(IpcError::LogModeRateOutOfRange);
-        }
+    if let Some(kind) = patch.out_of_range() {
+        return ipc_error(kind);
     }
 
     // Mutate the master's own `[tracking]`
@@ -3732,20 +4000,12 @@ async fn handle_tracking_config_update(
     // preserves the include layout. `write_value_validated_locked` still
     // overlay-validates {master + every include} BEFORE the rename, so
     // a bad result is refused with nothing written.
-    let config_guard = match acquire_for_write(config_path) {
+    let config_guard = match lock_for_ipc_write(config_path, "tracking_config_update") {
         Ok(guard) => guard,
-        Err(e) => {
-            tracing::warn!(
-                target: "ipc.error",
-                path = %config_path.display(),
-                error = %e,
-                "tracking_config_update: acquire config write guard failed",
-            );
-            return ipc_error(IpcError::ConfigReadFailed);
-        }
+        Err(error) => return ipc_error(error),
     };
 
-    let (mut doc, _) = match read_or_empty_locked(&config_guard, config_path, config_path) {
+    let (mut doc, raw) = match read_or_empty_locked(&config_guard, config_path, config_path) {
         Ok(d) => d,
         Err(e) => {
             tracing::warn!(
@@ -3757,53 +4017,17 @@ async fn handle_tracking_config_update(
             return ipc_error(IpcError::ConfigReadFailed);
         }
     };
-    {
-        let Some(table) = doc.as_table_mut() else {
-            tracing::warn!(
-                target: "ipc.error",
-                path = %config_path.display(),
-                "tracking_config_update: config root is not a TOML table",
-            );
-            return ipc_error(IpcError::ConfigWriteFailed);
-        };
-        let tracking = table
-            .entry("tracking".to_string())
-            .or_insert_with(|| toml::Value::Table(Default::default()));
-        let Some(tracking_tbl) = tracking.as_table_mut() else {
-            tracing::warn!(
-                target: "ipc.error",
-                path = %config_path.display(),
-                "tracking_config_update: [tracking] is not a table",
-            );
-            return ipc_error(IpcError::ConfigWriteFailed);
-        };
-        // Partial semantics: only patch-present fields are touched;
-        // every other key in the operator's `[tracking]` table survives.
-        if let Some(flag) = patch.query_log_enabled {
-            tracking_tbl.insert("query_log_enabled".to_string(), toml::Value::Boolean(flag));
-        }
-        if let Some(rd) = patch.retention_days {
-            tracking_tbl.insert(
-                "retention_days".to_string(),
-                toml::Value::Integer(i64::from(rd)),
-            );
-        }
-        if let Some(mode) = patch.log_mode.clone() {
-            match toml::Value::try_from(&mode) {
-                Ok(v) => {
-                    tracking_tbl.insert("log_mode".to_string(), v);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        target: "ipc.error",
-                        path = %config_path.display(),
-                        error = %e,
-                        "tracking_config_update: serialise log_mode failed",
-                    );
-                    return ipc_error(IpcError::ConfigWriteFailed);
-                }
-            }
-        }
+    let pre_hash = raw.as_deref().map(file_hash);
+    // Partial semantics: only patch-present fields are touched;
+    // every other key in the operator's `[tracking]` table survives.
+    if let Err(e) = patch.stage_doc(&mut doc) {
+        tracing::warn!(
+            target: "ipc.error",
+            path = %config_path.display(),
+            error = %e,
+            "tracking_config_update: stage the [tracking] patch failed",
+        );
+        return ipc_error(IpcError::ConfigWriteFailed);
     }
 
     if let Err(e) = write_value_validated_locked(&config_guard, config_path, config_path, &doc) {
@@ -3815,9 +4039,21 @@ async fn handle_tracking_config_update(
         );
         return ipc_error(IpcError::ConfigWriteFailed);
     }
+    let post_hash = written_hash(&config_guard, config_path, config_path);
 
     drop(config_guard);
     after_config_guard_released(config_path);
+    let record = ipc_write_record(
+        state,
+        peer_uid,
+        peer_cred,
+        "tracking.config.update",
+        "tracking",
+    )
+    .with_files([config_path.as_path()])
+    .with_pre_hash(pre_hash)
+    .with_post_hash(post_hash);
+    append_ipc_record(state, record).await;
 
     tracing::info!(
         target: "audit",
@@ -3864,6 +4100,7 @@ async fn handle_profile_create(
     id: String,
     display_name: String,
     peer_uid: Option<u32>,
+    peer_cred: Option<PeerCred>,
 ) -> IpcResponse {
     let Some(config_path) = state.config_path.as_ref() else {
         return ipc_error(IpcError::NoConfigPath);
@@ -3881,17 +4118,9 @@ async fn handle_profile_create(
         return ipc_error(IpcError::InvalidProfileId { id: id.clone() });
     }
 
-    let config_guard = match acquire_for_write(config_path) {
+    let config_guard = match lock_for_ipc_write(config_path, "profile_create") {
         Ok(guard) => guard,
-        Err(e) => {
-            tracing::warn!(
-                target: "ipc.error",
-                path = %config_path.display(),
-                error = %e,
-                "profile_create: acquire config write guard failed",
-            );
-            return ipc_error(IpcError::TargetScanFailed);
-        }
+        Err(error) => return ipc_error(error),
     };
 
     match find_target_for_id_locked(&config_guard, config_path, EntityClass::Profiles, &id) {
@@ -3916,7 +4145,7 @@ async fn handle_profile_create(
         }
     }
 
-    let (mut doc, _) = match read_or_empty_locked(&config_guard, config_path, config_path) {
+    let (mut doc, raw) = match read_or_empty_locked(&config_guard, config_path, config_path) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(
@@ -3928,6 +4157,7 @@ async fn handle_profile_create(
             return ipc_error(IpcError::ConfigReadFailed);
         }
     };
+    let pre_hash = raw.as_deref().map(file_hash);
 
     let mut entry = toml::value::Table::new();
     entry.insert(
@@ -3956,9 +4186,16 @@ async fn handle_profile_create(
         );
         return ipc_error(IpcError::ValidatorRejected);
     }
+    let post_hash = written_hash(&config_guard, config_path, config_path);
 
     drop(config_guard);
     after_config_guard_released(config_path);
+    let record = ipc_write_record(state, peer_uid, peer_cred, "profile.create", "profile")
+        .with_target_id(id.clone())
+        .with_files([config_path.as_path()])
+        .with_pre_hash(pre_hash)
+        .with_post_hash(post_hash);
+    append_ipc_record(state, record).await;
 
     tracing::info!(
         target: "audit",
@@ -3972,11 +4209,22 @@ async fn handle_profile_create(
     let reload_pending = notify_reload(state, peer_uid, &format!("profile create \"{id}\""));
 
     let base = format!("created profile \"{id}\"");
-    let message = if reload_pending {
+    let mut message = if reload_pending {
         format!("{base}{}", crate::ipc::protocol::RELOAD_PENDING_SUFFIX)
     } else {
         base
     };
+    // The installed list map holds per-profile masks and none for a new
+    // profile, so the reload rebuilds it (`profile_list_policies` in the
+    // lists fingerprint), even on a host with a large corpus.
+    let reloads = state.reload_tx.as_ref().is_some_and(|tx| !tx.is_closed());
+    if reloads && !matches!(**state.list_cmd_tx.load(), ListManagerEndpoint::EmptyStable) {
+        message.push_str(&format!(
+            "; the new profile starts a full list rebuild ({} domains), which takes \
+             minutes on a large list set; DNS keeps answering meanwhile",
+            state.filter.domain_count()
+        ));
+    }
     IpcResponse::Ok { message }
 }
 
@@ -4051,6 +4299,7 @@ async fn handle_profile_update(
     id: String,
     patch: super::protocol::ProfileUpdatePatch,
     peer_uid: Option<u32>,
+    peer_cred: Option<PeerCred>,
 ) -> IpcResponse {
     // `admin_rules` is a retired loose-rule transport. `Some` is intent even
     // when both delta arrays are empty: an old client can submit its complete
@@ -4161,17 +4410,9 @@ async fn handle_profile_update(
 
     let _ipc_guard = state.config_write_lock.lock().await;
 
-    let config_guard = match acquire_for_write(config_path) {
+    let config_guard = match lock_for_ipc_write(config_path, "profile_update") {
         Ok(guard) => guard,
-        Err(e) => {
-            tracing::warn!(
-                target: "ipc.error",
-                path = %config_path.display(),
-                error = %e,
-                "profile_update: acquire config write guard failed",
-            );
-            return ipc_error(IpcError::TargetScanFailed);
-        }
+        Err(error) => return ipc_error(error),
     };
 
     let target_path =
@@ -4191,7 +4432,7 @@ async fn handle_profile_update(
             }
         };
 
-    let (mut doc, _) = match read_or_empty_locked(&config_guard, config_path, &target_path) {
+    let (mut doc, raw) = match read_or_empty_locked(&config_guard, config_path, &target_path) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(
@@ -4203,6 +4444,7 @@ async fn handle_profile_update(
             return ipc_error(IpcError::TargetReadFailed);
         }
     };
+    let pre_hash = raw.as_deref().map(file_hash);
 
     let entry = match doc
         .as_table_mut()
@@ -4223,36 +4465,6 @@ async fn handle_profile_update(
         }
     };
 
-    if let Some(name) = patch.display_name {
-        entry.insert("display_name".into(), toml::Value::String(name));
-    }
-    match patch.block_response {
-        Some(Some(v)) => {
-            let s = match v {
-                crate::config::schema::profile::BlockResponseV1::Zero => "zero",
-                crate::config::schema::profile::BlockResponseV1::Nxdomain => "nxdomain",
-                crate::config::schema::profile::BlockResponseV1::Refused => "refused",
-                crate::config::schema::profile::BlockResponseV1::SoaNodata => "soa_nodata",
-            };
-            entry.insert("block_response".into(), toml::Value::String(s.into()));
-        }
-        Some(None) => {
-            entry.remove("block_response");
-        }
-        None => {}
-    }
-    match patch.blocked_ttl_secs {
-        Some(Some(t)) => {
-            entry.insert("blocked_ttl_secs".into(), toml::Value::Integer(t as i64));
-        }
-        Some(None) => {
-            entry.remove("blocked_ttl_secs");
-        }
-        None => {}
-    }
-    if let Some(b) = patch.block_all {
-        entry.insert("block_all".into(), toml::Value::Boolean(b));
-    }
     // A profile `tags` delta is refused, for the same reason as the
     // device path above — see `cli::commands::entity_tags::TAGS_RETIRED`.
     //
@@ -4290,7 +4502,7 @@ async fn handle_profile_update(
     // — `cli::commands::profiles_v1` and `tui::ipc_poller` — so the
     // override has exactly one writer, which is stronger than the usual
     // "one function, many callers" case.
-    if let Some(lists) = patch.lists {
+    if let Some(lists) = &patch.lists {
         // Both halves are `String` on the wire. Validate before anything
         // is staged, for the same reason the tag loop above does: the
         // post-write validator rejects the WHOLE file, so one malformed
@@ -4380,60 +4592,9 @@ async fn handle_profile_update(
                 });
             }
         }
-
-        let mut current: toml::value::Table = entry
-            .get("lists")
-            .and_then(|v| v.as_table())
-            .cloned()
-            .unwrap_or_default();
-        // `set` BEFORE `clear`, frozen: a key in both ends removed.
-        for (list_id, policy) in &lists.set {
-            current.insert(
-                list_id.clone(),
-                toml::Value::String(policy.wire_str().to_string()),
-            );
-        }
-        for list_id in &lists.clear {
-            current.remove(list_id);
-        }
-        // An empty map is REMOVED, never written as `lists = {}`.
-        // `Profile::lists` carries `skip_serializing_if =
-        // BTreeMap::is_empty` precisely so an empty override table never
-        // appears in an operator's file; a handler that inserted one
-        // would put back what that attribute exists to keep out, and an
-        // all-empty patch is documented as a no-op that writes nothing.
-        if current.is_empty() {
-            entry.remove("lists");
-        } else {
-            entry.insert("lists".into(), toml::Value::Table(current));
-        }
     }
 
-    if let Some(ecs_patch) = patch.ecs {
-        if ecs_patch.clear {
-            entry.remove("ecs");
-        } else {
-            let ecs_value = entry
-                .entry("ecs".to_string())
-                .or_insert_with(|| toml::Value::Table(Default::default()));
-            if let toml::Value::Table(ecs_t) = ecs_value {
-                if let Some(mode) = ecs_patch.mode {
-                    let s = match mode {
-                        crate::config::settings::EcsMode::Off => "off",
-                        crate::config::settings::EcsMode::Coarse => "coarse",
-                        crate::config::settings::EcsMode::Subnet => "subnet",
-                    };
-                    ecs_t.insert("mode".into(), toml::Value::String(s.into()));
-                }
-                if let Some(p4) = ecs_patch.source_prefix_v4 {
-                    ecs_t.insert("source_prefix_v4".into(), toml::Value::Integer(p4 as i64));
-                }
-                if let Some(p6) = ecs_patch.source_prefix_v6 {
-                    ecs_t.insert("source_prefix_v6".into(), toml::Value::Integer(p6 as i64));
-                }
-            }
-        }
-    }
+    crate::policy_write::apply_profile_patch(entry, &patch);
 
     if let Err(e) = write_value_validated_locked(&config_guard, config_path, &target_path, &doc) {
         tracing::warn!(
@@ -4444,9 +4605,16 @@ async fn handle_profile_update(
         );
         return ipc_error(IpcError::ValidatorRejected);
     }
+    let post_hash = written_hash(&config_guard, config_path, &target_path);
 
     drop(config_guard);
     after_config_guard_released(config_path);
+    let record = ipc_write_record(state, peer_uid, peer_cred, "profile.update", "profile")
+        .with_target_id(id.clone())
+        .with_files([config_path.as_path(), target_path.as_path()])
+        .with_pre_hash(pre_hash)
+        .with_post_hash(post_hash);
+    append_ipc_record(state, record).await;
 
     tracing::info!(
         target: "audit",
@@ -4472,6 +4640,7 @@ async fn handle_profile_delete(
     state: &DaemonState,
     id: String,
     peer_uid: Option<u32>,
+    peer_cred: Option<PeerCred>,
 ) -> IpcResponse {
     let Some(config_path) = state.config_path.as_ref() else {
         return ipc_error(IpcError::NoConfigPath);
@@ -4479,17 +4648,9 @@ async fn handle_profile_delete(
 
     let _ipc_guard = state.config_write_lock.lock().await;
 
-    let config_guard = match acquire_for_write(config_path) {
+    let config_guard = match lock_for_ipc_write(config_path, "profile_delete") {
         Ok(guard) => guard,
-        Err(e) => {
-            tracing::warn!(
-                target: "ipc.error",
-                path = %config_path.display(),
-                error = %e,
-                "profile_delete: acquire config write guard failed",
-            );
-            return ipc_error(IpcError::TargetScanFailed);
-        }
+        Err(error) => return ipc_error(error),
     };
 
     let target_path =
@@ -4509,7 +4670,7 @@ async fn handle_profile_delete(
             }
         };
 
-    let (mut doc, _) = match read_or_empty_locked(&config_guard, config_path, &target_path) {
+    let (mut doc, raw) = match read_or_empty_locked(&config_guard, config_path, &target_path) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(
@@ -4521,6 +4682,7 @@ async fn handle_profile_delete(
             return ipc_error(IpcError::TargetReadFailed);
         }
     };
+    let pre_hash = raw.as_deref().map(file_hash);
 
     let removed = match crate::cli::commands::target::remove_profile(&mut doc, &id) {
         Ok(b) => b,
@@ -4553,9 +4715,16 @@ async fn handle_profile_delete(
         );
         return ipc_error(IpcError::ValidatorRejected);
     }
+    let post_hash = written_hash(&config_guard, config_path, &target_path);
 
     drop(config_guard);
     after_config_guard_released(config_path);
+    let record = ipc_write_record(state, peer_uid, peer_cred, "profile.delete", "profile")
+        .with_target_id(id.clone())
+        .with_files([config_path.as_path(), target_path.as_path()])
+        .with_pre_hash(pre_hash)
+        .with_post_hash(post_hash);
+    append_ipc_record(state, record).await;
 
     tracing::info!(
         target: "audit",
@@ -4619,6 +4788,7 @@ mod cluster_freshness_tests {
     use super::{cluster_status_response, IpcResponse};
     use crate::cluster::{ClusterObserve, SyncStatus};
     use crate::ipc::protocol::ClusterStatusDto;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     fn wire_status(observe: &ClusterObserve, now: Instant) -> ClusterStatusDto {
@@ -4697,5 +4867,145 @@ mod cluster_freshness_tests {
         assert_eq!(recovered.last_sync_secs, Some(0));
         assert_eq!(recovered.config_hash, "b".repeat(64));
         assert!(recovered.last_error.is_none());
+    }
+
+    #[test]
+    fn cluster_status_on_a_membership_primary_lists_its_secondaries() {
+        use crate::cluster::membership::MemberState;
+        use crate::cluster::state::tests::{acknowledge_member, member, membership_primary};
+        let root = tempfile::tempdir().unwrap();
+        let (state, desired) = membership_primary(root.path());
+        let now = Instant::now();
+        acknowledge_member(&state, "node", &desired, &"e".repeat(64), now);
+        state.set_primary_active_pair(desired.clone(), "e".repeat(64));
+        state.record_membership_roster(vec![member("node", "Secondary", MemberState::Active)]);
+        let epoch = state.policy().epoch;
+        let observe = ClusterObserve::new_primary(Some("Primary".into()), Arc::new(state), 45, 64);
+        let status = wire_status(&observe, now + Duration::from_secs(3));
+        assert!(status.membership);
+        assert!(status.roster.is_empty());
+        assert_eq!(status.policy_epoch, epoch);
+        assert!(epoch > 0);
+        assert!(status.roster_age_secs.is_some());
+        assert_eq!(status.members.len(), 1);
+        let row = &status.members[0];
+        assert_eq!(row.name, "Secondary");
+        assert_eq!(row.state, MemberState::Active);
+        assert_eq!(row.sync.as_deref(), Some("current"));
+        assert_eq!(row.last_confirmation_secs, Some(3));
+        assert_eq!(row.endpoint.as_deref(), Some("192.0.2.20"));
+        let wire = serde_json::to_string(&status.members).unwrap();
+        assert!(
+            !wire.contains("node_id") && !wire.contains(&"f".repeat(64)),
+            "{wire}"
+        );
+    }
+
+    #[tokio::test]
+    async fn revoking_an_active_member_shows_revoked_at_once() {
+        use crate::auth::token::generate_token;
+        use crate::cluster::membership::{now, random_id, MemberState, MembershipStore};
+        use crate::config::write_lock::acquire_for_migration;
+        let root = tempfile::tempdir().unwrap();
+        let master = root.path().join("config.toml");
+        std::fs::write(&master, "schema_version=5\n[server]\ndefault_profile='home'\n[profiles.home]\ndisplay_name='Home'\n[upstream]\nservers=['192.0.2.1:53']\n").unwrap();
+        let (cluster_id, primary_id) = (random_id(), random_id());
+        let mut state = crate::cluster::ClusterState::new(
+            crate::config::schema::ClusterRole::Primary,
+            1,
+            String::new(),
+            Vec::new(),
+        );
+        state
+            .configure_membership(master.clone(), cluster_id.clone(), primary_id.clone())
+            .unwrap();
+        let observe = Arc::new(ClusterObserve::new_primary(None, Arc::new(state), 45, 64));
+        let id = random_id();
+        {
+            let guard = acquire_for_migration(&master).unwrap();
+            MembershipStore::initialize(&guard, &cluster_id, &primary_id, &"a".repeat(64)).unwrap();
+            let mut members = MembershipStore::open(&guard).unwrap();
+            let credential = crate::cluster::membership::SecretString(generate_token().0);
+            members
+                .admit_prepared(
+                    &random_id(),
+                    &id,
+                    "Secondary",
+                    "192.0.2.20:8053".parse().unwrap(),
+                    &credential,
+                    now().unwrap(),
+                )
+                .unwrap();
+            let principal = members.authenticate(&credential.0, now().unwrap()).unwrap();
+            members.activate(&principal, now().unwrap()).unwrap();
+        }
+        observe.refresh_primary_membership().unwrap();
+        let before = wire_status(&observe, Instant::now());
+        assert_eq!(before.members[0].state, MemberState::Active);
+        {
+            let guard = acquire_for_migration(&master).unwrap();
+            MembershipStore::open(&guard).unwrap().revoke(&id).unwrap();
+        }
+        // The lifecycle commit alone leaves the roster as it was.
+        let stale = wire_status(&observe, Instant::now());
+        assert_eq!(stale.members[0].state, MemberState::Active);
+        observe.clone().refresh_after_revoke().await;
+        let after = wire_status(&observe, Instant::now());
+        assert_eq!(after.members[0].state, MemberState::Revoked);
+    }
+
+    #[test]
+    fn a_membership_primary_with_no_member_lists_no_member_row() {
+        use crate::cluster::state::tests::membership_primary;
+        let root = tempfile::tempdir().unwrap();
+        let (state, _) = membership_primary(root.path());
+        state.record_membership_roster(Vec::new());
+        let observe = ClusterObserve::new_primary(None, Arc::new(state), 45, 64);
+        let status = wire_status(&observe, Instant::now());
+        assert!(status.membership);
+        assert!(status.members.is_empty());
+        assert!(status.roster.is_empty());
+    }
+
+    #[test]
+    fn cluster_status_legacy_roster_is_unchanged() {
+        let state = crate::cluster::ClusterState::new(
+            crate::config::schema::ClusterRole::Primary,
+            1,
+            String::new(),
+            Vec::new(),
+        );
+        let observe = ClusterObserve::new_primary(Some("Primary".into()), Arc::new(state), 45, 64);
+        let now = Instant::now();
+        let stats = crate::cluster::dto::ClusterStats {
+            total_queries: 10,
+            total_blocked: 1,
+            cache_hits: 0,
+        };
+        observe.record_peer(
+            "192.0.2.9".parse().unwrap(),
+            Some("Peer".into()),
+            stats.clone(),
+            1,
+            now,
+        );
+        observe.record_self(stats, now);
+        let status = wire_status(&observe, now);
+        assert!(!status.membership);
+        assert!(status.members.is_empty());
+        assert_eq!(status.roster_age_secs, None);
+        assert_eq!(status.roster.len(), 2);
+        assert!(status.roster[0].is_self);
+        assert_eq!(status.roster[1].name, "Peer");
+        assert_eq!(status.roster[1].addr, "192.0.2.9");
+    }
+
+    #[test]
+    fn a_secondary_has_no_membership_rows() {
+        let observe = ClusterObserve::new_secondary(None, "https://192.0.2.10:8080".into(), 45);
+        let status = wire_status(&observe, Instant::now());
+        assert!(!status.membership);
+        assert!(status.members.is_empty());
+        assert_eq!(status.policy_epoch, 0);
     }
 }

@@ -4,11 +4,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::audit_emit::{current_uid, persist_cli_mutation_audit};
-use super::format_config_errors;
-use super::target::{
-    guarded_master_locked, read_or_empty_locked, remove_id_keyed,
-    resolve_existing_target_file_locked, write_value_validated_locked, EntityClass,
-};
+use super::blocklists::{derive_subscription, Existing};
+use super::target::{guarded_master_locked, read_or_empty_locked, write_value_validated_locked};
+use super::{format_config_errors, IPC_TOKEN_HINT};
 use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
 use crate::config::loader::{load_config_for_schema_under_guard, load_current_config};
 use crate::config::schema::Blocklist;
@@ -18,132 +16,7 @@ use crate::ipc::socket_client;
 use crate::lists::catalog::{Catalog, CatalogEntry};
 use crate::lists::manager::merge_sources_with_blocklists;
 use crate::lists::source_key::{canonical_url_key, is_url_source};
-
-/// Turn one operator-typed argument into the `(id, url)` pair a
-/// subscription entry needs.
-///
-/// A list can only ever filter as a `[[blocklists]]` entry, and an entry
-/// needs both a stable id and a fetch URL. The operator types one of two
-/// things, so this resolves both into the same shape:
-///
-/// * a catalog slug (`privacy/ads`) — the id is the slug with its slash
-///   turned into a dash, the URL comes from the catalog. This is exactly
-///   what `warden init` writes for its bundled lists, so a list added
-///   later is indistinguishable from one that shipped with the config.
-/// * a URL — the id is derived from the host and the file name, which is
-///   the closest thing to a name the operator has given us.
-///
-/// The catalog consulted is the built-in one, so this stays offline and
-/// gives the same answer on every run. A slug that is not in it is an
-/// error rather than a warning: without a URL there is nothing to
-/// subscribe to, and the old behaviour of recording the slug anyway
-/// produced an entry that could never download or filter.
-///
-/// **The cost of that choice, recorded.** `warden lists catalog`
-/// renders the *live* index, so the two verbs consult different sources
-/// and the built-in table can fall behind — it did, by
-/// `services/resolvers`, and the operator's report was "the catalog
-/// shows it and `add` says it does not exist". Staying offline is still
-/// right: `add` mutates the config, so a live fetch would let a
-/// purge.cc outage change what the operator can do and a poisoned index
-/// write a URL into their config. The obligations that follow are (a)
-/// `FALLBACK_ENTRIES` tracks the published index — detector:
-/// `lists::catalog::tests::fallback_entries_track_the_live_catalog` —
-/// (b) the catalog display marks rows this binary cannot resolve, and
-/// (c) the error below says which catalog it means. None of those is a
-/// reason to reach for the network here.
-fn derive_subscription(source: &str) -> anyhow::Result<(String, String)> {
-    if is_url_source(source) {
-        let id = id_from_url(source)?;
-        return Ok((id, source.to_string()));
-    }
-
-    let catalog = Catalog::fallback();
-    let url = catalog.resolve(source).ok_or_else(|| {
-        anyhow::anyhow!(
-            "\"{source}\" is not in this binary's built-in catalog. `warden lists add` \
-             resolves slugs offline, so a list published after this build is unknown here \
-             even when `warden lists catalog` — which fetches the live index — shows it. \
-             Those rows are marked [newer than this build] and print the URL to use; \
-             passing a URL directly works for any list."
-        )
-    })?;
-    let id = sanitize_id(&source.replace('/', "-")).ok_or_else(|| {
-        anyhow::anyhow!("cannot build a list id from \"{source}\" — pass the URL instead")
-    })?;
-    Ok((id, url))
-}
-
-/// Build an id for a URL subscription from its host and file name, e.g.
-/// `https://lists.example.org/ads.txt` becomes `lists-example-org-ads`.
-///
-/// Both parts are kept because either alone collides too easily — one
-/// host serves many lists, and `ads.txt` is the file name on half the
-/// list providers in existence.
-fn id_from_url(url: &str) -> anyhow::Result<String> {
-    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    let (authority, path) = match after_scheme.split_once('/') {
-        Some((a, p)) => (a, p),
-        None => (after_scheme, ""),
-    };
-    // Drop any port and userinfo — neither names the list.
-    let host = authority
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or(authority);
-    let host = host.split(':').next().unwrap_or(host);
-
-    let file = path
-        .rsplit('/')
-        .find(|seg| !seg.is_empty())
-        .unwrap_or("")
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("");
-    let stem = file.split('.').next().unwrap_or(file);
-
-    let candidate = if stem.is_empty() {
-        host.to_string()
-    } else {
-        format!("{host}-{stem}")
-    };
-    sanitize_id(&candidate).ok_or_else(|| {
-        anyhow::anyhow!(
-            "cannot build a list id from \"{url}\" — add it with `warden blocklist add \
-             <id> --url {url}` and choose the id yourself"
-        )
-    })
-}
-
-/// Coerce a string into the id charset (lowercase letters, digits and
-/// dashes), or `None` if nothing usable survives.
-///
-/// Runs of rejected characters collapse into one dash so
-/// `127.0.0.1:18080` reads as `127-0-0-1` rather than `127-0-0-1-`.
-fn sanitize_id(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len());
-    for c in raw.chars() {
-        let c = c.to_ascii_lowercase();
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            out.push(c);
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    // Ids are capped at 64 bytes; truncating can re-expose a trailing
-    // dash, so trim again after the cut.
-    let capped = if trimmed.len() > 64 {
-        trimmed[..64].trim_end_matches('-')
-    } else {
-        trimmed
-    };
-    if capped.is_empty() {
-        None
-    } else {
-        Some(capped.to_string())
-    }
-}
+use crate::policy_write::ListSubscriptionOp;
 
 /// What `warden lists add` says about the corpus ceiling before it
 /// writes, or `None` when there is nothing worth saying.
@@ -256,7 +129,7 @@ fn unknown_note(reason: &str) -> String {
 /// to be down, and this one has no such escape hatch, so enforcing it
 /// here would make a transient outage block the subscription outright.
 pub async fn run_add(config_path: &Path, socket_path: &Path, source: &str) -> anyhow::Result<()> {
-    let (id, url) = derive_subscription(source)?;
+    let (id, url) = derive_subscription(source, &Catalog::fallback())?;
     // First, before the duplicate checks: an idempotent provisioning script
     // re-adds every list it already has, and that is the run on which an
     // operator must still be told the corpus is frozen.
@@ -275,48 +148,7 @@ pub async fn run_add(config_path: &Path, socket_path: &Path, source: &str) -> an
         load_config_for_schema_under_guard(&guard, config_path, TARGET_SCHEMA_VERSION_V5, now).ok()
     };
     if let Some(loaded) = &loaded {
-        let canonical = canonical_url_key(&url);
-        if let Some(existing) = loaded
-            .config
-            .blocklists
-            .iter()
-            .find(|b| canonical_url_key(&b.url) == canonical)
-        {
-            println!("already subscribed: {source} (list \"{}\")", existing.id);
-            return Ok(());
-        }
-        // Same derived id, different URL. Two lists can genuinely reduce
-        // to one id — `/ads/list.txt` and `/trackers/list.txt` on one
-        // host both derive `<host>-list`. Treating that as "already
-        // subscribed" would report success and leave the second list
-        // never added, which is the failure this verb exists to end. So
-        // it is refused, and the operator is given the way to name it.
-        if let Some(existing) = loaded
-            .config
-            .blocklists
-            .iter()
-            .find(|b| b.id.as_str() == id)
-        {
-            anyhow::bail!(
-                "\"{source}\" would be named \"{id}\", which is already taken by a \
-                 different list ({}). Add it with a name of your own:\n  \
-                 warden blocklist add <name> --url {url}",
-                existing.url
-            );
-        }
-        if loaded
-            .config
-            .lists
-            .sources
-            .iter()
-            .any(|s| s == source || canonical_url_key(s) == canonical)
-        {
-            println!("already subscribed: {source}");
-            println!(
-                "It is recorded in the older `[lists].sources` form, which downloads but \
-                 never filters. Run `warden lists remove {source}` and add it again to \
-                 convert it."
-            );
+        if already_subscribed(source, &id, &url, &loaded.config)? {
             return Ok(());
         }
     }
@@ -346,42 +178,7 @@ pub async fn run_add(config_path: &Path, socket_path: &Path, source: &str) -> an
         if let Ok(loaded) =
             load_config_for_schema_under_guard(&guard, config_path, TARGET_SCHEMA_VERSION_V5, now)
         {
-            let canonical = canonical_url_key(&url);
-            if let Some(existing) = loaded
-                .config
-                .blocklists
-                .iter()
-                .find(|b| canonical_url_key(&b.url) == canonical)
-            {
-                println!("already subscribed: {source} (list \"{}\")", existing.id);
-                return Ok(());
-            }
-            if let Some(existing) = loaded
-                .config
-                .blocklists
-                .iter()
-                .find(|b| b.id.as_str() == id)
-            {
-                anyhow::bail!(
-                    "\"{source}\" would be named \"{id}\", which is already taken by a \
-                     different list ({}). Add it with a name of your own:\n  \
-                     warden blocklist add <name> --url {url}",
-                    existing.url
-                );
-            }
-            if loaded
-                .config
-                .lists
-                .sources
-                .iter()
-                .any(|s| s == source || canonical_url_key(s) == canonical)
-            {
-                println!("already subscribed: {source}");
-                println!(
-                    "It is recorded in the older `[lists].sources` form, which downloads but \
-                     never filters. Run `warden lists remove {source}` and add it again to \
-                     convert it."
-                );
+            if already_subscribed(source, &id, &url, &loaded.config)? {
                 return Ok(());
             }
         }
@@ -428,6 +225,33 @@ pub async fn run_add(config_path: &Path, socket_path: &Path, source: &str) -> an
     Ok(())
 }
 
+/// Whether `lists add` is done before it writes: the list is already
+/// subscribed, as a row or in the older `[lists].sources` form, and this
+/// says so. A different list that holds the derived `id` is refused.
+fn already_subscribed(
+    source: &str,
+    id: &str,
+    url: &str,
+    config: &crate::config::schema::ConfigV1,
+) -> anyhow::Result<bool> {
+    let blocklists = &config.blocklists;
+    match ListSubscriptionOp::existing(source, id, url, blocklists, &config.lists.sources)? {
+        Some(Existing::Row(existing)) => {
+            println!("already subscribed: {source} (list \"{}\")", existing.id);
+        }
+        Some(Existing::Sources) => {
+            println!("already subscribed: {source}");
+            println!(
+                "It is recorded in the older `[lists].sources` form, which downloads but \
+                 never filters. Run `warden lists remove {source}` and add it again to \
+                 convert it."
+            );
+        }
+        None => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// Unsubscribe from a list.
 ///
 /// Covers both places a subscription can live: the `[[blocklists]]`
@@ -455,12 +279,7 @@ pub async fn run_remove(
     // by URL finds the entry that URL created. Unresolvable arguments
     // (an id typed directly, a slug not in the catalog) are not an error
     // here — they simply contribute no id to match on.
-    let derived = derive_subscription(source).ok();
-    let derived_id = derived.as_ref().map(|(id, _)| id.clone());
-    let canonical = derived
-        .as_ref()
-        .map(|(_, url)| canonical_url_key(url))
-        .unwrap_or_else(|| canonical_url_key(source));
+    let catalog = Catalog::fallback();
 
     // Which entry does this argument name? Matched by id, by the id the
     // argument would derive to, or by URL.
@@ -469,105 +288,89 @@ pub async fn run_remove(
         load_config_for_schema_under_guard(&guard, config_path, TARGET_SCHEMA_VERSION_V5, now)
             .ok()
             .and_then(|loaded| {
-                loaded
-                    .config
-                    .blocklists
-                    .iter()
-                    .find(|b| {
-                        b.id.as_str() == source
-                            || derived_id.as_deref() == Some(b.id.as_str())
-                            || canonical_url_key(&b.url) == canonical
-                    })
+                ListSubscriptionOp::subscribed(source, &loaded.config.blocklists, &catalog)
                     .map(|b| b.id.as_str().to_string())
             });
 
-    // Where the entry lives. On a single-file config this is the master
-    // itself, which is the case worth being careful about: the same
-    // source can be recorded in both shapes at once, and removing it
-    // then means two edits. Doing them as two writes would leave the
-    // config half-converted if the second were rejected — entry gone,
-    // legacy string still there, list filtering nothing. So when both
-    // land in one file they are staged on one document and written once.
-    let entity_target = match &entity_id {
-        Some(id) => Some(resolve_existing_target_file_locked(
-            &guard,
-            config_path,
-            EntityClass::Blocklists,
-            id,
-            None,
-        )?),
-        None => None,
-    };
-    let one_file = match entity_target.as_deref() {
-        Some(path) => master_target.matches_path(&guard, path)?,
-        None => false,
-    };
-
+    // On a single-file config the row lives in the master itself, and the
+    // same source can be recorded in both shapes at once. Removing it then
+    // means two edits. Doing them as two writes would leave the config
+    // half-converted if the second were rejected — entry gone, legacy string
+    // still there, list filtering nothing. So the row, every profile override
+    // of it, and the legacy entry are staged together and written once, the
+    // way `blocklist remove` writes its cascade.
     let mut removed_from: Vec<String> = Vec::new();
-
-    // Master document, carrying the legacy edit and — when they share a
-    // file — the entry removal too.
-    let (mut master, _) = read_or_empty_locked(&guard, config_path, &master_path)?;
-
-    let removed_entity = match (entity_id.as_deref(), entity_target.as_deref()) {
-        (Some(id), Some(_)) if one_file => {
-            remove_id_keyed(&mut master, EntityClass::Blocklists.toml_key(), id)?
-        }
-        (Some(id), Some(target)) => {
-            // Separate file: nothing to stage together, so this is its
-            // own write and its own validation.
-            let (mut doc, _) = read_or_empty_locked(&guard, config_path, target)?;
-            let hit = remove_id_keyed(&mut doc, EntityClass::Blocklists.toml_key(), id)?;
-            if hit {
-                write_value_validated_locked(&guard, config_path, target, &doc)?;
+    let (removed_entity, removed_legacy, row_file, cascade_log, cascaded) =
+        match entity_id.as_deref() {
+            Some(id) => {
+                let mut prepared =
+                    super::blocklists::prepare_remove_locked(&guard, config_path, id, None)?;
+                // A noncanonical spelling may have staged the master under another path.
+                let mut staged_master = None;
+                for path in &prepared.order {
+                    if master_target.matches_path(&guard, path)? {
+                        staged_master = Some(path.clone());
+                        break;
+                    }
+                }
+                // Legacy leftovers, matched byte-exactly and by URL so a trailing
+                // slash cannot strand one.
+                let removed_legacy = match staged_master {
+                    Some(path) => {
+                        let (doc, _) = prepared
+                            .docs
+                            .get_mut(&path)
+                            .ok_or_else(|| anyhow::anyhow!("{} is not staged", path.display()))?;
+                        ListSubscriptionOp::remove_from_sources(doc, source, &catalog)?
+                    }
+                    None => {
+                        let (mut master, raw) =
+                            read_or_empty_locked(&guard, config_path, &master_path)?;
+                        let hit =
+                            ListSubscriptionOp::remove_from_sources(&mut master, source, &catalog)?;
+                        if hit {
+                            prepared.docs.insert(master_path.clone(), (master, raw));
+                            // The row's file stays last: references before row.
+                            prepared.order.insert(0, master_path.clone());
+                        }
+                        hit
+                    }
+                };
+                prepared.write_locked(&guard, config_path)?;
+                (
+                    true,
+                    removed_legacy,
+                    Some(prepared.target),
+                    prepared.staged.cascade_log,
+                    prepared.staged.cascaded,
+                )
             }
-            hit
-        }
-        _ => false,
-    };
-
-    // Legacy leftovers, matched byte-exactly and by URL so a trailing
-    // slash cannot strand one.
-    let removed_legacy = {
-        let table = master
-            .as_table_mut()
-            .ok_or_else(|| anyhow::anyhow!("config root is not a TOML table"))?;
-        match table
-            .get_mut("lists")
-            .and_then(|l| l.as_table_mut())
-            .and_then(|t| t.get_mut("sources"))
-        {
-            Some(sources) => {
-                let arr = sources
-                    .as_array_mut()
-                    .ok_or_else(|| anyhow::anyhow!("`lists.sources` must be an array"))?;
-                let before = arr.len();
-                arr.retain(|v| match v.as_str() {
-                    Some(s) => s != source && canonical_url_key(s) != canonical,
-                    None => true,
-                });
-                arr.len() != before
+            None => {
+                let (mut master, _) = read_or_empty_locked(&guard, config_path, &master_path)?;
+                let removed_legacy =
+                    ListSubscriptionOp::remove_from_sources(&mut master, source, &catalog)?;
+                if removed_legacy {
+                    write_value_validated_locked(&guard, config_path, &master_path, &master)?;
+                }
+                (false, removed_legacy, None, Vec::new(), Vec::new())
             }
-            None => false,
-        }
-    };
-
-    // One write covering whatever was staged on the master.
-    if removed_legacy || (one_file && removed_entity) {
-        write_value_validated_locked(&guard, config_path, &master_path, &master)?;
-    }
+        };
     drop(guard);
 
     if removed_entity {
         let id_for_audit = entity_id.clone().unwrap_or_default();
-        let target_for_audit = entity_target.clone().unwrap_or_else(|| config_path.into());
+        let target_for_audit = row_file.unwrap_or_else(|| config_path.into());
         persist_cli_mutation_audit(config_path, move || {
+            // Every file the removal rewrote, the profiles of the cascade included.
+            let files = [config_path, target_for_audit.as_path()]
+                .into_iter()
+                .chain(cascaded.iter().map(std::path::PathBuf::as_path));
             AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
                 .with_uid(current_uid())
                 .with_action("lists.remove")
                 .with_scope("blocklist")
                 .with_target_id(id_for_audit)
-                .with_files([config_path, target_for_audit.as_path()])
+                .with_files(files)
         });
         removed_from.push(format!("list \"{}\"", entity_id.as_deref().unwrap_or("")));
     }
@@ -590,8 +393,12 @@ pub async fn run_remove(
         return Ok(());
     }
 
+    for line in &cascade_log {
+        println!("{line}");
+    }
     println!("removed: {source} (from {})", removed_from.join(" and "));
-    println!("run `warden lists refresh` or send SIGHUP to the daemon to reload");
+    let reload_outcome = super::ipc_reload::attempt_reload(socket_path).await;
+    super::ipc_reload::report_reload_outcome(&reload_outcome);
     Ok(())
 }
 
@@ -914,7 +721,7 @@ pub async fn run_forget(socket_path: &Path, source: &str) -> anyhow::Result<()> 
                  `warden lists forget` goes through the authenticated IPC socket. Check:\n  \
                  • the daemon is running (`warden status`)\n  \
                  • the socket path matches your config\n  \
-                 • you have a valid token (`warden token generate` if not)"
+                 • {IPC_TOKEN_HINT}"
             );
         }
     }
@@ -937,7 +744,7 @@ mod tests {
     /// the row on the same binary.
     #[test]
     fn n1_services_resolvers_resolves_the_way_the_operator_types_it() {
-        let (id, url) = derive_subscription("services/resolvers")
+        let (id, url) = derive_subscription("services/resolvers", &Catalog::fallback())
             .expect("a slug the catalog displays must resolve");
         assert_eq!(id, "services-resolvers");
         assert_eq!(url, "https://lists.purge.cc/resolvers.txt");
@@ -1121,7 +928,7 @@ mod tests {
     /// they had just read the slug.
     #[test]
     fn n1_unknown_slug_still_fails_and_says_which_catalog() {
-        let err = derive_subscription("services/no-such-list")
+        let err = derive_subscription("services/no-such-list", &Catalog::fallback())
             .expect_err("an unknown slug has no URL to subscribe to");
         let msg = err.to_string();
         assert!(msg.contains("built-in catalog"), "{msg}");
@@ -1390,6 +1197,19 @@ servers = ["192.0.2.1:53"]
         std::fs::remove_file(&path).ok();
     }
 
+    /// A source already in the older `[lists].sources` form is subscribed:
+    /// adding it again is done and writes nothing.
+    #[tokio::test]
+    async fn add_of_a_source_in_the_older_form_writes_nothing() {
+        let path = temp_config(&format!(
+            "{MINIMAL_V1}\n[lists]\nsources = [\"privacy/ads\"]\n"
+        ));
+        let before = std::fs::read(&path).unwrap();
+        run_add(&path, &no_socket(), "privacy/ads").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(&path).ok();
+    }
+
     #[tokio::test]
     async fn add_refuses_a_slug_with_no_known_url() {
         // Recording a slug we cannot resolve used to "succeed" and
@@ -1571,6 +1391,127 @@ servers = ["192.0.2.1:53"]
         std::fs::remove_file(&path).ok();
     }
 
+    /// The daemon talks only to its own user, and `warden token generate`
+    /// refuses once a token exists, so the hint of each IPC verb names both.
+    #[tokio::test]
+    async fn an_unreachable_daemon_hint_names_the_uid_rule_and_both_token_verbs() {
+        let hint = "you run it as the daemon user and have a valid token \
+                    (`warden token generate` if none exists, `warden token regenerate` if \
+                    the token file is lost)";
+        let errors = [
+            crate::cli::commands::cache::run_flush(&no_socket(), &no_socket(), None)
+                .await
+                .unwrap_err(),
+            run_forget(&no_socket(), "privacy/ads").await.unwrap_err(),
+            crate::cli::commands::profiles_v1::run_list_policy_clear(&no_socket(), "kids", "ads")
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            let error = error.to_string();
+            assert!(error.contains(hint), "{error}");
+        }
+    }
+
+    /// A master with an include, the `ads` row, and `default_lists` as the
+    /// `lists` key of its default profile.
+    fn master_with_ads(default_lists: &str) -> String {
+        format!(
+            r#"schema_version = 5
+includes = ["conf.d/*.toml"]
+
+[server]
+default_profile = "default"
+
+[profiles.default]
+display_name = "Default"
+{default_lists}
+[upstream]
+servers = ["192.0.2.1:53"]
+
+[[blocklists]]
+id = "ads"
+display_name = "Ads"
+url = "https://lists.example.invalid/ads.txt"
+"#
+        )
+    }
+
+    /// A profile override of the list, in the master and in an include,
+    /// leaves with the row in the same write.
+    #[tokio::test]
+    async fn remove_drops_each_profile_override_with_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = dir.path().join("config.toml");
+        std::fs::write(&master, master_with_ads("lists = { ads = \"deny\" }\n")).unwrap();
+        let kids = dir.path().join("conf.d/kids.toml");
+        std::fs::create_dir_all(kids.parent().unwrap()).unwrap();
+        std::fs::write(
+            &kids,
+            "[profiles.kids]\ndisplay_name = \"Kids\"\nlists = { ads = \"deny\" }\n",
+        )
+        .unwrap();
+
+        run_remove(&master, &no_socket(), "ads").await.unwrap();
+
+        let after = load_current_config(&master, time::OffsetDateTime::now_utc()).unwrap();
+        assert!(after.config.blocklists.is_empty());
+        for (id, profile) in &after.config.profiles {
+            assert!(
+                !profile.lists.keys().any(|key| key.as_str() == "ads"),
+                "profile {id} still overrides the list"
+            );
+        }
+        let log = crate::cli::commands::audit::audit_log_path_for(&master);
+        let rows = crate::config::audit::tail(&log, 50).expect("audit log must exist");
+        let rec = rows
+            .iter()
+            .filter_map(|(_, r)| r.as_ref().ok())
+            .find(|r| r.action.as_deref() == Some("lists.remove"))
+            .expect("the removal must emit an audit row");
+        for file in ["config.toml", "conf.d/kids.toml"] {
+            let named = rec.files.iter().any(|f| Path::new(f).ends_with(file));
+            assert!(named, "{file} in {:?}", rec.files);
+        }
+    }
+
+    /// The owner lookup finds the profile in a file that holds no override,
+    /// so the removal is refused and no file changes.
+    #[tokio::test]
+    async fn remove_refuses_an_override_it_cannot_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = dir.path().join("config.toml");
+        std::fs::write(&master, master_with_ads("")).unwrap();
+        let kids = dir.path().join("conf.d/kids.toml");
+        std::fs::create_dir_all(kids.parent().unwrap()).unwrap();
+        std::fs::write(
+            &kids,
+            "[profiles.kids]\ndisplay_name = \"Kids\"\nlists = { ads = \"deny\" }\n",
+        )
+        .unwrap();
+        // Not included, but the profile lookup reads this directory first.
+        let stray = dir.path().join("profiles.d/kids.toml");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, "[profiles.kids]\ndisplay_name = \"Stray\"\n").unwrap();
+        let loaded = load_current_config(&master, time::OffsetDateTime::now_utc()).unwrap();
+        assert!(loaded.config.profiles.iter().any(|(id, profile)| {
+            id.as_str() == "kids" && profile.lists.keys().any(|key| key.as_str() == "ads")
+        }));
+        let files = [&master, &kids, &stray];
+        let before = files.map(|path| std::fs::read(path).unwrap());
+
+        let error = run_remove(&master, &no_socket(), "ads")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("refusing to remove the list and leave a reference behind"),
+            "{error}"
+        );
+        assert_eq!(files.map(|path| std::fs::read(path).unwrap()), before);
+    }
+
     #[tokio::test]
     async fn add_leaves_every_other_section_untouched() {
         let path = temp_config(
@@ -1608,57 +1549,5 @@ display_name = "Default"
         assert_eq!(cfg.cache.max_entries, 50_000);
         assert_eq!(cfg.blocklists.len(), 1);
         std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn derived_ids_are_accepted_by_the_id_charset() {
-        // The id goes through the same validation as a hand-typed one,
-        // so anything derived here has to survive it — including from a
-        // URL full of dots and a port number.
-        use crate::config::schema::Id;
-        for url in [
-            "http://127.0.0.1:18080/sentinel.txt",
-            "https://lists.example.org/ads.txt",
-            "https://EXAMPLE.com/Hosts.TXT",
-            "https://example.com",
-            "https://example.com/",
-            "https://user:pw@example.com/list.txt?v=2",
-        ] {
-            let id = id_from_url(url).unwrap_or_else(|e| panic!("{url}: {e}"));
-            Id::new(id.clone()).unwrap_or_else(|e| panic!("{url} produced {id:?}: {e}"));
-        }
-    }
-
-    #[test]
-    fn id_from_url_uses_host_and_file_name() {
-        assert_eq!(
-            id_from_url("http://127.0.0.1:18080/sentinel.txt").unwrap(),
-            "127-0-0-1-sentinel"
-        );
-        assert_eq!(
-            id_from_url("https://lists.example.org/ads.txt").unwrap(),
-            "lists-example-org-ads"
-        );
-        // Credentials name the operator, not the list, so they are dropped.
-        assert_eq!(
-            id_from_url("https://user:pw@example.com/list.txt").unwrap(),
-            "example-com-list"
-        );
-        // No file name to borrow — the host has to carry it alone.
-        assert_eq!(id_from_url("https://example.com/").unwrap(), "example-com");
-    }
-
-    #[test]
-    fn sanitize_id_collapses_runs_and_trims() {
-        assert_eq!(sanitize_id("privacy-ads").unwrap(), "privacy-ads");
-        assert_eq!(sanitize_id("Foo..Bar").unwrap(), "foo-bar");
-        assert_eq!(sanitize_id("--lead-and-trail--").unwrap(), "lead-and-trail");
-        assert_eq!(sanitize_id("///"), None);
-        assert_eq!(sanitize_id(""), None);
-        // Over-length input is cut to the id limit without leaving the
-        // trailing dash the cut can expose.
-        let long = sanitize_id(&format!("{}-x", "a".repeat(70))).unwrap();
-        assert_eq!(long.len(), 64);
-        assert!(!long.ends_with('-'));
     }
 }

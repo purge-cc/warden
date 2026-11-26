@@ -5,6 +5,9 @@
 
 mod action_handlers;
 mod actions;
+mod agent_access;
+mod agent_activity;
+mod agent_state;
 mod app;
 mod backup_restore_modal;
 mod custom_list_modal;
@@ -220,6 +223,7 @@ const POLL_HEARTBEAT: Duration = Duration::from_secs(5);
 pub async fn run(
     socket_path: &Path,
     config_path: &Path,
+    pid_file: &Path,
     startup_warning: Option<DiscoveryWarning>,
 ) -> anyhow::Result<()> {
     use std::io::IsTerminal;
@@ -272,7 +276,14 @@ pub async fn run(
 
     // `_restore_guard` drops on the way out of this scope — whichever way we
     // leave, including the `?` above and any `Err` from `run_app`.
-    run_app(&mut terminal, socket_path, config_path, startup_warning).await
+    run_app(
+        &mut terminal,
+        socket_path,
+        config_path,
+        pid_file,
+        startup_warning,
+    )
+    .await
 }
 
 /// RAII terminal-state guard (tui-06). Armed immediately after
@@ -342,9 +353,11 @@ async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     socket_path: &Path,
     config_path: &Path,
+    pid_file: &Path,
     startup_warning: Option<DiscoveryWarning>,
 ) -> anyhow::Result<()> {
     let mut app = App::new();
+    app.pid_file = pid_file.to_path_buf();
     app.startup_warning = startup_warning;
 
     // Surface the welcome banner on the first launch
@@ -584,8 +597,9 @@ async fn run_app(
                         | Leaf::Groups
                         | Leaf::Labels
                         | Leaf::CustomLists => Duration::from_secs(3600),
-                        // Nodes receives authoritative membership status from
-                        // the heartbeat and therefore needs no separate tick.
+                        // Nodes and Agents receive their status from the
+                        // heartbeat and therefore need no separate tick.
+                        Leaf::Agents => Duration::from_secs(3600),
                         #[cfg(feature = "cluster")]
                         Leaf::Nodes => Duration::from_secs(3600),
                     };
@@ -672,6 +686,10 @@ async fn handle_mouse(
     }
     match action {
         mouse::MouseAction::DetailPanel(leaf) => {
+            // On Agents the details take the focus from the approvals.
+            if leaf == Leaf::Agents {
+                agent_activity::click_details(app);
+            }
             detail_panel::focus(app, leaf);
         }
         mouse::MouseAction::DetailScroll(leaf, code) => {
@@ -879,6 +897,7 @@ fn selected_mouse_identity(app: &App, leaf: Leaf) -> Option<String> {
             .selected
             .as_ref()
             .map(|entry| format!("{entry:?}:{}", app.logs.selected_occurrence)),
+        Leaf::Agents => tabs::agents::selected_identity(app),
         #[cfg(feature = "cluster")]
         Leaf::Nodes => app.nodes.selected_id.clone(),
         _ => None,
@@ -888,7 +907,7 @@ fn selected_mouse_identity(app: &App, leaf: Leaf) -> Option<String> {
 fn select_mouse_row(app: &mut App, leaf: Leaf, index: usize) {
     app.mouse.blur_detail(leaf);
     match leaf {
-        Leaf::Settings => app.settings.selected = index.min(2),
+        Leaf::Settings => app.settings.selected = index.min(tabs::settings::ITEMS.len() - 1),
         Leaf::Logs => tabs::logs::select(app, index),
         Leaf::Devices => {
             let key = tabs::devices::build_display_rows(app)
@@ -941,7 +960,7 @@ fn select_mouse_row(app: &mut App, leaf: Leaf, index: usize) {
                 app.custom_lists.table_state.select(Some(index));
                 app.custom_lists.focus = CustomListsFocus::Lists;
                 app.custom_lists.selected_row_ref = None;
-                request_custom_list_rules(app, false);
+                retry_custom_list_rules(app);
             }
         }
         Leaf::Labels => {
@@ -954,6 +973,7 @@ fn select_mouse_row(app: &mut App, leaf: Leaf, index: usize) {
                 app.labels.table_state.select(Some(index));
             }
         }
+        Leaf::Agents => tabs::agents::select_row(app, index),
         #[cfg(feature = "cluster")]
         Leaf::Nodes => {
             if let Some(row) = tabs::nodes::build_rows(app).get(index) {
@@ -971,6 +991,11 @@ fn is_save_key(key: KeyEvent) -> bool {
 
 /// Returns true if the app should quit.
 async fn handle_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, config_path: &Path) -> bool {
+    // A secret shown once owns every key, ahead of the quit review and the
+    // busy gate: nothing may close it but its own Enter.
+    if app.agent_secret.is_some() {
+        return agent_access::secret::handle_key(app, key);
+    }
     if app.query_log.held.review == Some(query_rule_batch::Review::Quit) {
         return query_rule_batch::handle_key(app, key, poller).await;
     }
@@ -1209,6 +1234,18 @@ async fn handle_key_with_reload(
     // for direct-handler callers (unit tests).
     if app.active_leaf == Leaf::Settings && app.settings.tracking_panel.is_some() {
         handle_tracking_panel_key(app, key, poller).await;
+        return false;
+    }
+
+    // A form, a confirm, a result or the Agent access card of the Agents
+    // leaf, or the dialog, the reject question or a result of its approvals
+    // section, owns every key. A form and the dialog take text, so there `q`
+    // is a letter.
+    if tabs::agents::modal_open(app) {
+        if tabs::agents::quits(app, key) {
+            return query_rule_batch::request_quit(app);
+        }
+        tabs::agents::handle_modal_key(app, key, poller.socket_path(), config_path).await;
         return false;
     }
 
@@ -1693,6 +1730,7 @@ async fn handle_tab_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, config
         Leaf::Groups => handle_groups_key(app, key),
         Leaf::Labels => handle_labels_key(app, key),
         Leaf::CustomLists => handle_custom_lists_key(app, key),
+        Leaf::Agents => tabs::agents::handle_key(app, key, poller.socket_path()).await,
         #[cfg(feature = "cluster")]
         Leaf::Nodes => handle_nodes_key(app, key, poller).await,
     }
@@ -3709,7 +3747,8 @@ fn handle_devices_key(app: &mut App, key: KeyEvent) {
                     app.devices.modal = Some(DeviceModal::Form(
                         edit_form_from(m)
                             .with_options(profiles, groups)
-                            .with_label_vocab(owners, types, depts),
+                            .with_label_vocab(owners, types, depts)
+                            .with_mac_enforcement(device_form_enforces_mac(app)),
                     ));
                 }
                 Some(tabs::devices::DeviceRow::Unmapped(u))
@@ -3744,7 +3783,8 @@ fn handle_devices_key(app: &mut App, key: KeyEvent) {
             app.devices.modal = Some(DeviceModal::Form(
                 DeviceFormState::new_add()
                     .with_options(profiles, groups)
-                    .with_label_vocab(owners, types, depts),
+                    .with_label_vocab(owners, types, depts)
+                    .with_mac_enforcement(device_form_enforces_mac(app)),
             ));
         }
         KeyCode::Char('i') => open_device_inspect(app),
@@ -3994,10 +4034,7 @@ async fn open_catalog_picker(app: &mut App) {
 /// Pure (touches no `App`) so it runs on a spawned task off the UI thread.
 async fn fetch_catalog() -> crate::lists::catalog::Catalog {
     use crate::lists::catalog::Catalog;
-    match reqwest::Client::builder()
-        .user_agent(concat!("purge-warden/", env!("CARGO_PKG_VERSION")))
-        .build()
-    {
+    match crate::lists::http_client::build_list_client(std::time::Duration::from_secs(10)) {
         Ok(client) => Catalog::fetch_unified(&client).await,
         Err(e) => {
             tracing::warn!(error = %e, "could not build reqwest client; using embedded catalog");
@@ -4212,7 +4249,7 @@ async fn toggle_focused_list_kind(app: &mut App, poller: &IpcPoller, config_path
         // - refusing outright would tell the operator to go and edit a
         //   TOML field the interface gives them no way to set — the exact
         //   shape of the unsatisfiable refusal this repo already paid for
-        //   with the TUI consent gate (CLAUDE.md §Neutrality).
+        //   with the TUI consent gate (the neutrality rule).
         //
         // So it moves, and it moves toward MORE filtering, never less:
         // deny needs no consent gate, allow does. The toast names the new
@@ -4437,6 +4474,10 @@ fn visible_rule_rows_count(app: &App) -> usize {
 /// Every mutation path sets `dirty`, so this runs after any data change
 /// and before the operator can see — or act on — the new rows.
 fn reconcile_active_leaf_selection(app: &mut App) {
+    // A frame of another leaf: back on Agents the approvals start over.
+    if app.active_leaf != Leaf::Agents {
+        agent_activity::forget(app);
+    }
     match app.active_leaf {
         Leaf::Lists => reconcile_lists_selection(app),
         Leaf::Rules => reconcile_rules_selection(app),
@@ -4455,7 +4496,7 @@ fn reconcile_active_leaf_selection(app: &mut App) {
             // The rule pane follows the list cursor without a keystroke,
             // so the load belongs on the render reconcile rather than on a
             // key: entering the leaf already has to show the file.
-            request_custom_list_rules(app, false);
+            request_custom_list_rules(app);
         }
         _ => {}
     }
@@ -4820,7 +4861,6 @@ async fn handle_settings_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, c
         handle_tracking_panel_key(app, key, poller).await;
         return;
     }
-
     let mut key = key;
     if detail_panel::handle_detail_key(app, key.code) {
         return;
@@ -4831,7 +4871,8 @@ async fn handle_settings_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, c
             return;
         }
         KeyCode::Down => {
-            app.settings.selected = (app.settings.selected + 1).min(2);
+            app.settings.selected =
+                (app.settings.selected + 1).min(tabs::settings::ITEMS.len() - 1);
             return;
         }
         KeyCode::Home => {
@@ -4839,7 +4880,7 @@ async fn handle_settings_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, c
             return;
         }
         KeyCode::End => {
-            app.settings.selected = 2;
+            app.settings.selected = tabs::settings::ITEMS.len() - 1;
             return;
         }
         KeyCode::Char('i') => {
@@ -4847,8 +4888,7 @@ async fn handle_settings_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, c
             return;
         }
         KeyCode::Enter => {
-            key.code = [KeyCode::Char('t'), KeyCode::Char('b'), KeyCode::Char('R')]
-                [app.settings.selected.min(2)]
+            key.code = KeyCode::Char(tabs::settings::ITEMS[tabs::settings::selected(app)].key)
         }
         _ => {}
     }
@@ -4864,6 +4904,20 @@ async fn handle_settings_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, c
                 .unwrap_or_default();
             app.settings.tracking_panel =
                 Some(crate::tui::app::TrackingPanelState::from_config(&tracking));
+        }
+        // The agent screens have a leaf of their own; the old letters lead
+        // there and say so.
+        KeyCode::Char('a') => {
+            app.active_leaf = Leaf::Agents;
+            app.agents.activity.focus = false;
+            app.agents.access_card = false;
+            app.status_info(tabs::agents::ACCESS_MOVED.into());
+        }
+        KeyCode::Char('A') => {
+            app.active_leaf = Leaf::Agents;
+            app.agents.access_card = false;
+            tabs::agents::open_approvals(app);
+            app.status_info(tabs::agents::ACTIVITY_MOVED.into());
         }
         KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             let socket = poller.socket_path().to_owned();
@@ -5117,29 +5171,46 @@ fn ensure_custom_list_selection_seeded(app: &mut App) {
 
 /// Request a revision-matched daemon page when the list selection changes.
 /// This scheduling hook performs no filesystem or socket I/O while drawing.
-fn request_custom_list_rules(app: &mut App, force: bool) {
-    if !force
-        && app.operator_rules.as_ref().is_some_and(|rules| {
-            app.custom_lists.selected_id.as_deref() == Some(rules.id.as_str())
-                && app.operator_catalog.as_ref().is_some_and(|catalog| {
-                    catalog.lists.iter().any(|list| {
-                        list.id == rules.id
-                            && list.config_revision == rules.config_revision
-                            && list.pack_revision == rules.pack_revision
-                    })
+///
+/// Only the rules slot: this runs on every dirty frame, and a catalog read
+/// queued from here would run again as soon as the last one ended.
+fn request_custom_list_rules(app: &mut App) {
+    if app.operator_rules.as_ref().is_some_and(|rules| {
+        app.custom_lists.selected_id.as_deref() == Some(rules.id.as_str())
+            && app.operator_catalog.as_ref().is_some_and(|catalog| {
+                catalog.lists.iter().any(|list| {
+                    list.id == rules.id
+                        && list.config_revision == rules.config_revision
+                        && list.pack_revision == rules.pack_revision
                 })
-        })
+            })
+    }) {
+        return;
+    }
+    let Some(request) = reads::operator_rules_request(app) else {
+        return;
+    };
+    // The page that just failed stays failed until something changes: another
+    // list, a new revision, or the operator asking again.
+    if app
+        .operator_rules_failed
+        .as_ref()
+        .is_some_and(|failed| failed.same_selection(&request))
     {
         return;
     }
-    reads::request_active(
-        app,
-        if force {
-            jobs::ReadReason::Explicit
-        } else {
-            jobs::ReadReason::Automatic
-        },
-    );
+    // Dependent survives pause, so a cursor move still loads its list, and it
+    // leaves a running read for the same list and revisions alone.
+    if let Some(scheduler) = app.read_jobs.as_mut() {
+        scheduler.request(request, jobs::ReadReason::Dependent);
+    }
+}
+
+/// An operator action reads again even after a failure; the frame reconcile
+/// does not.
+fn retry_custom_list_rules(app: &mut App) {
+    app.operator_rules_failed = None;
+    request_custom_list_rules(app);
 }
 
 /// Return only a revision-matched rule snapshot from the daemon.
@@ -5390,7 +5461,7 @@ fn handle_custom_lists_key(app: &mut App, key: KeyEvent) {
             };
             if app.custom_lists.focus == CustomListsFocus::Rules {
                 ensure_custom_list_rule_seeded(app);
-                request_custom_list_rules(app, false);
+                retry_custom_list_rules(app);
             }
         }
         KeyCode::Left | KeyCode::Esc if app.custom_lists.focus == CustomListsFocus::Rules => {
@@ -5407,7 +5478,7 @@ fn handle_custom_lists_key(app: &mut App, key: KeyEvent) {
                 // The rule pane FOLLOWS the list cursor with no keystroke:
                 // that is what makes the selection legible at a glance,
                 // and it is the answer to "which list holds this domain".
-                request_custom_list_rules(app, false);
+                retry_custom_list_rules(app);
                 app.custom_lists.selected_row_ref = None;
             }
             CustomListsFocus::Rules => step_custom_list_rule(app, key.code),
@@ -6845,7 +6916,7 @@ async fn handle_file_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, confi
             let edit = run_file_editor_guarded(app, config_path, &editor);
             refresh_auto_backup_view(app, config_path);
 
-            use crate::cli::commands::ipc_reload::{attempt_reload, ReloadOutcome};
+            use crate::cli::commands::ipc_reload::attempt_reload;
 
             if let Some(msg) = edit.step_error {
                 app.status_err(msg);
@@ -6864,35 +6935,61 @@ async fn handle_file_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, confi
                 actions::Surface::Global,
                 "Reloading edited configuration",
                 async move { attempt_reload(&socket).await },
-                move |app, _, outcome| match outcome {
-                    ReloadOutcome::Reloaded => match refresh_error {
-                        Some(error) => app.status_err(format!("{error}; config reloaded")),
-                        None => app.status_ok("config reloaded".into()),
-                    },
-                    ReloadOutcome::DaemonUnreachable => app.status_err(match refresh_error {
-                        Some(error) => {
-                            format!("{error}; daemon not running, will apply on next start")
-                        }
-                        None => "edit saved — daemon not running, will apply on next start".into(),
-                    }),
-                    ReloadOutcome::NoToken { .. } => app.status_err(match refresh_error {
-                        Some(error) => {
-                            format!("{error}; no admin token is available to request a reload")
-                        }
-                        None => {
-                            "edit saved but no admin token is available to request a reload".into()
-                        }
-                    }),
-                    ReloadOutcome::ReloadFailed(msg) => app.status_err(match refresh_error {
-                        Some(error) => format!("{error}; daemon rejected reload: {msg}"),
-                        None => format!("edit saved but daemon rejected reload: {msg}"),
-                    }),
-                },
+                move |app, _, outcome| report_edit_reload(app, refresh_error, outcome),
             )
             .await;
         }
 
         _ => app.leaf_key_unhandled = true,
+    }
+}
+
+fn report_edit_reload(
+    app: &mut App,
+    refresh_error: Option<String>,
+    outcome: crate::cli::commands::ipc_reload::ReloadOutcome,
+) {
+    use crate::cli::commands::ipc_reload::ReloadOutcome;
+
+    match outcome {
+        ReloadOutcome::Reloaded => match refresh_error {
+            Some(error) => app.status_err(format!("{error}; config reloaded")),
+            None => app.status_ok("config reloaded".into()),
+        },
+        ReloadOutcome::ReloadedWithoutApi(reason) => {
+            let reloaded = format!("config reloaded, but the API is down and retrying ({reason})");
+            app.status_err(match refresh_error {
+                Some(error) => format!("{error}; {reloaded}"),
+                None => reloaded,
+            });
+        }
+        ReloadOutcome::ReloadedNeedsRestart(reason) => {
+            let reloaded = format!("config reloaded. {reason}");
+            app.status_err(match refresh_error {
+                Some(error) => format!("{error}; {reloaded}"),
+                None => reloaded,
+            });
+        }
+        ReloadOutcome::Pending => app.status_err(match refresh_error {
+            Some(error) => format!("{error}; reload still running, may still apply"),
+            None => "edit saved; reload still running, may still apply".into(),
+        }),
+        ReloadOutcome::DaemonUnreachable => app.status_err(match refresh_error {
+            Some(error) => {
+                format!("{error}; daemon not running, will apply on next start")
+            }
+            None => "edit saved — daemon not running, will apply on next start".into(),
+        }),
+        ReloadOutcome::NoToken { .. } => app.status_err(match refresh_error {
+            Some(error) => {
+                format!("{error}; no admin token is available to request a reload")
+            }
+            None => "edit saved but no admin token is available to request a reload".into(),
+        }),
+        ReloadOutcome::ReloadFailed(msg) => app.status_err(match refresh_error {
+            Some(error) => format!("{error}; daemon rejected reload: {msg}"),
+            None => format!("edit saved but daemon rejected reload: {msg}"),
+        }),
     }
 }
 
@@ -6955,10 +7052,14 @@ fn run_file_editor_guarded(app: &mut App, config_path: &Path, editor: &str) -> F
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
+    use sha2::{Digest, Sha256};
+
+    use crate::cli::commands::audit_emit::{current_uid, persist_cli_mutation_audit};
     use crate::cli::commands::target::{
         commit_prevalidated_single_write, prepare_raw_validated_single_locked,
         read_raw_or_empty_locked, ConfigCommitDisposition,
     };
+    use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
 
     let guard = match crate::config::write_lock::acquire_for_write(config_path) {
         Ok(guard) => guard,
@@ -7099,6 +7200,10 @@ fn run_file_editor_guarded(app: &mut App, config_path: &Path, editor: &str) -> F
             };
         }
     };
+    let hashes = (
+        hex::encode(Sha256::digest(&original)),
+        hex::encode(Sha256::digest(&edited)),
+    );
     let save_state = if edited != original {
         let prepared = match prepare_raw_validated_single_locked(
             &guard,
@@ -7146,19 +7251,28 @@ fn run_file_editor_guarded(app: &mut App, config_path: &Path, editor: &str) -> F
         FileEditorSaveState::Unchanged
     };
 
-    if let Err(error) = install_file_editor_caches(
+    let refreshed = install_file_editor_caches(
         app,
         refresh_file_editor_caches_locked(&guard, &canonical_master),
-    ) {
-        drop(staged);
-        drop(staging_dir);
-        drop(guard);
-        return FileEditorOutcome::refresh_failed(step_error, save_state, error);
-    }
-
+    );
     drop(staged);
     drop(staging_dir);
     drop(guard);
+    if save_state == FileEditorSaveState::Saved {
+        let (pre_hash, post_hash) = hashes;
+        persist_cli_mutation_audit(&canonical_master, || {
+            AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+                .with_uid(current_uid())
+                .with_action("config.tui_edit")
+                .with_files([&canonical_master])
+                .with_pre_hash(Some(pre_hash))
+                .with_post_hash(Some(post_hash))
+        });
+    }
+    if let Err(error) = refreshed {
+        return FileEditorOutcome::refresh_failed(step_error, save_state, error);
+    }
+
     FileEditorOutcome {
         step_error,
         edit_error: None,
@@ -7582,6 +7696,40 @@ async fn execute_restore(
     execute_restore_with_reload(archive, config_path, poller.send_reload()).await
 }
 
+/// What the result line adds: where the replaced config went, and the
+/// restart-only sections the restore changed, then each warning the restore
+/// returned (the screen is the TUI's, so none is printed to stderr).
+fn restore_result_tail(
+    pre_restore: Option<&Path>,
+    repair: bool,
+    restart_sections: Option<&[&str]>,
+    warnings: &[String],
+) -> String {
+    let copy = match pre_restore {
+        Some(path) => format!("; previous config saved as {}", path.display()),
+        None if repair => "; no copy taken".to_owned(),
+        None => String::new(),
+    };
+    let mut tail = match restart_sections {
+        Some(sections) if !sections.is_empty() => format!(
+            "{copy}; sections changed that need a restart: {}. Unless the daemon already runs \
+             these values, it refuses every reload until `systemctl restart purge-warden`.",
+            sections.join(", ")
+        ),
+        _ => copy,
+    };
+    for warning in warnings {
+        // The restart sentence and a warning can end with a full stop; a
+        // `;` follows them, not `.;`.
+        if tail.ends_with('.') {
+            tail.pop();
+        }
+        tail.push_str("; warning: ");
+        tail.push_str(warning);
+    }
+    tail
+}
+
 async fn execute_restore_with_reload(
     archive: PathBuf,
     config_path: PathBuf,
@@ -7613,15 +7761,38 @@ async fn execute_restore_with_reload(
 
     let mut reload_error = None;
     let outcome = match extracted {
-        Ok(Ok(RestoreOutcome::Restored { .. })) => match reload.await {
-            Ok(_) => SubmitOutcome::Ok(format!("restored {name} and reloaded the daemon")),
-            Err(error) => {
-                reload_error = Some(error.to_string());
+        Ok(Ok(RestoreOutcome::Restored {
+            pre_restore,
+            changed,
+            repair,
+            restart_sections,
+            warnings,
+            ..
+        })) => {
+            let tail = restore_result_tail(
+                pre_restore.as_deref(),
+                repair,
+                restart_sections.as_deref(),
+                &warnings,
+            );
+            if !changed {
                 SubmitOutcome::Ok(format!(
-                    "restored {name}; reload failed ({error}) — run `systemctl reload purge-warden`"
+                    "config already matches {name}; no reload requested{tail}"
                 ))
+            } else {
+                match reload.await {
+                    Ok(_) => {
+                        SubmitOutcome::Ok(format!("restored {name} and reloaded the daemon{tail}"))
+                    }
+                    Err(error) => {
+                        reload_error = Some(error.to_string());
+                        SubmitOutcome::Ok(format!(
+                            "restored {name}; reload not confirmed: {error}{tail}"
+                        ))
+                    }
+                }
             }
-        },
+        }
         Ok(Ok(RestoreOutcome::ValidationFailed(errs))) => SubmitOutcome::Failed(format!(
             "{name} failed validation ({} error(s)); live config untouched",
             errs.len()
@@ -7793,6 +7964,7 @@ const MAX_PASTE: usize = 256;
 fn handle_paste(app: &mut App, pasted: String) {
     // A dialog that owns input must not let a paste edit a hidden form behind it.
     if app.pending_action.is_some()
+        || app.agent_secret.is_some()
         || app.query_log.held.review.is_some()
         || app.operator_policy.is_some()
     {
@@ -8681,7 +8853,8 @@ async fn poll_active_leaf_inline(app: &mut App, poller: &IpcPoller) {
         | Leaf::File
         | Leaf::Groups
         | Leaf::Labels
-        | Leaf::CustomLists => {} // no polling
+        | Leaf::CustomLists
+        | Leaf::Agents => {} // no polling
         #[cfg(feature = "cluster")]
         Leaf::Nodes => {}
     }
@@ -8723,6 +8896,7 @@ fn apply_config_snapshot(app: &mut App, snapshot: app::ConfigSnapshot) {
     app.operator_rules = None;
     app.operator_catalog_error = None;
     app.operator_rules_error = None;
+    app.operator_rules_failed = None;
     app.custom_lists.selected_row_ref = None;
     app.custom_lists.pack = None;
     app.custom_lists.selected_line = None;
@@ -8930,6 +9104,7 @@ async fn handle_modal_key(app: &mut App, key: KeyEvent, poller: &IpcPoller) {
                     // form instead of saving, whatever the buffer holds.
                     DeviceFormFocus::Field(f) if empty_vocab_guide(&form, f).is_some() => {
                         form.error_message = empty_vocab_guide(&form, f).map(str::to_owned);
+                        form.error_is_local = true;
                         app.devices.modal = Some(DeviceModal::Form(form));
                     }
                     // A select-only field opens the popup picker instead of
@@ -9117,11 +9292,13 @@ fn apply_catalog_picker_changes(
     config_path: &Path,
     dirty: &[app::CatalogPickerRow],
 ) -> Result<(usize, usize), String> {
+    use crate::cli::commands::audit_emit::{current_uid, persist_cli_mutation_audit};
     use crate::cli::commands::target::{
         read_or_empty_locked, resolve_target_file_locked, upsert_id_keyed,
         write_values_validated_locked, EntityClass, StagedWrite,
     };
     use crate::cli::commands::toml_write::render_preserving;
+    use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
     use crate::lists::source_key::canonical_url_key;
 
     let guard = crate::config::write_lock::acquire_for_write(config_path)
@@ -9275,6 +9452,25 @@ fn apply_catalog_picker_changes(
         .collect::<Result<_, String>>()?;
     write_values_validated_locked(&guard, config_path, &writes)
         .map_err(|error| format!("validator: {error}"))?;
+    drop(guard);
+    for row in dirty {
+        persist_cli_mutation_audit(config_path, || {
+            let record = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+                .with_uid(current_uid())
+                .with_scope("blocklist")
+                .with_target_id(row.canonical_id.clone())
+                .with_files(writes.iter().map(|write| &write.final_path));
+            if row.original.is_subscribed() {
+                record
+                    .with_action("blocklist.tui_catalog_set_enabled")
+                    .with_fields_after(format!("enabled={}", row.staged_enabled))
+            } else {
+                record
+                    .with_action("blocklist.tui_catalog_add")
+                    .with_fields_after(row.url.clone())
+            }
+        });
+    }
     Ok((added, updated))
 }
 
@@ -10082,10 +10278,12 @@ fn apply_list_edit(
     creates_new_entry: bool,
     promote_source: Option<&str>,
 ) -> Result<Option<String>, String> {
+    use crate::cli::commands::audit_emit::{current_uid, persist_cli_mutation_audit};
     use crate::cli::commands::target::{
         read_or_empty_locked, resolve_target_file_locked, upsert_id_keyed,
         write_value_validated_locked, EntityClass,
     };
+    use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
     use crate::lists::source_key::canonical_url_key;
 
     let guard = crate::config::write_lock::acquire_for_write(config_path)
@@ -10171,6 +10369,30 @@ fn apply_list_edit(
             .map(|error| {
                 format!("list saved but could not remove orphan source '{source}': {error}")
             })
+    });
+    drop(guard);
+    // The before value is the promoted source once it left `[lists].sources`,
+    // else the URL an edit replaced.
+    let before = match promote_source {
+        Some(source) if promote_warning.is_none() => Some(source.to_string()),
+        _ => (!creates_new_entry).then(|| rebased_modal.original.url.clone()),
+    };
+    persist_cli_mutation_audit(config_path, || {
+        let record = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+            .with_uid(current_uid())
+            .with_action(match (promote_source, creates_new_entry) {
+                (Some(_), _) => "blocklist.tui_promote",
+                (None, true) => "blocklist.tui_add",
+                (None, false) => "blocklist.tui_edit",
+            })
+            .with_scope("blocklist")
+            .with_target_id(blocklist_id)
+            .with_fields_after(rebased_modal.url.trim())
+            .with_files([config_path, target_path.as_path()]);
+        match before {
+            Some(before) => record.with_fields_before(before),
+            None => record,
+        }
     });
     Ok(promote_warning)
 }
@@ -10261,8 +10483,21 @@ fn remove_source_from_master_locked(
 /// Standalone Discard-source route. It owns one guard only for its
 /// synchronous read-modify-write; callers reload after this returns.
 fn remove_source_from_master(master_path: &Path, source: &str) -> anyhow::Result<()> {
+    use crate::cli::commands::audit_emit::{current_uid, persist_cli_mutation_audit};
+    use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
+
     let guard = crate::config::write_lock::acquire_for_write(master_path)?;
-    remove_source_from_master_locked(&guard, master_path, source)
+    remove_source_from_master_locked(&guard, master_path, source)?;
+    drop(guard);
+    persist_cli_mutation_audit(master_path, || {
+        AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+            .with_uid(current_uid())
+            .with_action("lists.tui_source_remove")
+            .with_scope("global")
+            .with_record_value(source)
+            .with_files([master_path])
+    });
+    Ok(())
 }
 
 /// Delete flow: the typed-id ConfirmDelete already passed in the caller.
@@ -11201,43 +11436,57 @@ async fn submit_local_dns_modal(
 /// is re-polled so the table reflects the new state immediately. On
 /// validation or IPC failure the modal stays open with the error
 /// message in `form.error_message`, and `submitting` is reset.
+///
+/// An Edit Save that changed nothing is a third outcome: the form closes
+/// with a `device ID unchanged` status and nothing is sent.
 async fn submit_form(app: &mut App, form: DeviceFormState, poller: &IpcPoller) {
     action_handlers::device(app, form, poller).await;
 }
 
-/// Build the `Edit` mode patch from a parsed form.
+/// Build the `Edit` mode patch: the form sends a field only when its
+/// buffer differs from the value it opened with. Buffers compare trimmed.
 ///
-/// Patches every editable field. The daemon's validator catches
-/// duplicate name/IP/(owner, device); the partial semantics let the
-/// operator clear nullable fields by emptying them in the form (empty
-/// string → `Some(None)`).
+/// The form opens on the listed row, and two of its values are derived:
+/// the profile can be a group's, a subnet's or the default, and the
+/// address can be one seen on the network. Sending them back on every Save
+/// would write a direct profile and a fixed address the operator never
+/// chose. The daemon's validator catches duplicate name/IP/(owner,
+/// device); a changed nullable field that is now empty is sent as a clear
+/// (`Some(None)`).
 ///
-/// `groups` carries the form's **whole** membership list. It used to
-/// carry `vec![first]`, and since `DevicePatch.groups` is a full-list
-/// replacement, a Save that only renamed the device deleted every extra
-/// membership from the file. The list is passed through in
-/// buffer order, so a Save the operator did not mean as a reorder never
-/// emits one.
-fn edit_patch_from(parsed: &ParsedForm) -> DevicePatch {
+/// `groups` and `mac_aliases` are full-list replacements, so a changed
+/// buffer sends its whole parsed list. The list keeps buffer order, so a
+/// Save the operator did not mean as a reorder never emits one.
+fn edit_patch_from(
+    original: &app::OriginalSnapshot,
+    form: &DeviceFormState,
+    parsed: &ParsedForm,
+) -> DevicePatch {
+    let changed = |was: &str, now: &str| was.trim() != now.trim();
     DevicePatch {
-        new_name: Some(parsed.name.clone()),
-        ip: Some(parsed.ip),
-        profile: Some(parsed.profile.clone()),
-        mac: Some(parsed.mac.clone()),
-        mac_aliases: Some(parsed.mac_aliases.clone()),
-        owner: Some(parsed.owner.clone()),
-        device_type: Some(parsed.device_type.clone()),
-        department: Some(parsed.department.clone()),
-        groups: Some(parsed.groups.clone()),
-        notes: Some(parsed.notes.clone()),
-        // Unconditionally `Some(...)`: the Edit form always holds the
-        // field's whole intended value, so an empty buffer means "clear
-        // it", never "leave it alone". The leave-alone arm of
-        // `Option<Option<_>>` exists for the wire's other callers.
-        network_name: Some(parsed.network_name.clone()),
-        // Already `Option<bool>` on `DevicePatch` — it has no
-        // clear state — so this passes straight through with no wrapper.
-        network_name_wildcard: parsed.network_name_wildcard,
+        new_name: changed(&original.name, &form.name).then(|| parsed.name.clone()),
+        ip: parsed.ip.filter(|_| changed(&original.ip, &form.ip)),
+        profile: changed(&original.profile, &form.profile).then(|| parsed.profile.clone()),
+        mac: changed(&original.mac, &form.mac).then(|| parsed.mac.clone()),
+        mac_aliases: changed(&original.mac_aliases, &form.mac_aliases)
+            .then(|| parsed.mac_aliases.clone()),
+        owner: changed(&original.owner, &form.owner).then(|| parsed.owner.clone()),
+        device_type: changed(&original.device_type, &form.device_type)
+            .then(|| parsed.device_type.clone()),
+        department: changed(&original.department, &form.department)
+            .then(|| parsed.department.clone()),
+        groups: changed(&original.groups, &form.groups).then(|| parsed.groups.clone()),
+        notes: changed(&original.notes, &form.notes).then(|| parsed.notes.clone()),
+        // An emptied buffer that held a name is a clear, `Some(None)`.
+        network_name: changed(&original.network_name, &form.network_name)
+            .then(|| parsed.network_name.clone()),
+        // A plain bool with no clear state. `parse_form` refuses an empty
+        // buffer on Edit, so a changed one always parses to `Some`.
+        network_name_wildcard: parsed
+            .network_name_wildcard
+            .filter(|_| changed(&original.network_name_wildcard, &form.network_name_wildcard)),
+        // The form does not edit the opt-out, so the field is left alone.
+        unfiltered: None,
         // ALWAYS `None`, and it is not a placeholder. `retired_tags` is a
         // capture slot for a key only a legacy client sends; the daemon
         // WARNs when it arrives. This binary is not that client, so a
@@ -11245,6 +11494,16 @@ fn edit_patch_from(parsed: &ParsedForm) -> DevicePatch {
         // outdated CLI.
         retired_tags: None,
     }
+}
+
+/// The `Edit` patch of a parsed form. Refused when the form lost the values
+/// it opened with: without them every field would read as changed.
+fn edit_patch(form: &DeviceFormState, parsed: &ParsedForm) -> Result<DevicePatch, String> {
+    let original = form
+        .original
+        .as_ref()
+        .ok_or("internal error: edit modal lost its original snapshot")?;
+    Ok(edit_patch_from(original, form, parsed))
 }
 
 /// Parse an `Edit` form and build the `DevicePatch` its Save would send.
@@ -11259,7 +11518,7 @@ fn edit_patch_from(parsed: &ParsedForm) -> DevicePatch {
 /// holds a parsed form at this point and must not parse it twice.
 #[cfg(test)]
 pub(crate) fn device_update_patch(form: &DeviceFormState) -> Result<DevicePatch, String> {
-    Ok(edit_patch_from(&parse_form(form)?))
+    edit_patch(form, &parse_form(form)?)
 }
 
 /// Parsed-and-typed form values, ready for IPC dispatch. Parsing
@@ -11268,7 +11527,9 @@ pub(crate) fn device_update_patch(form: &DeviceFormState) -> Result<DevicePatch,
 #[derive(Debug)]
 struct ParsedForm {
     name: String,
-    ip: std::net::IpAddr,
+    /// `None` only on an Edit form that opened with no address and still
+    /// has none.
+    ip: Option<std::net::IpAddr>,
     mac: Option<String>,
     /// Parsed from the comma-separated `Aliases` field. Each entry is
     /// a validated MAC (XX:XX:XX:XX:XX:XX) — daemon re-validates, but
@@ -11284,8 +11545,8 @@ struct ParsedForm {
     department: Option<String>,
     notes: Option<String>,
     /// Bare network name, or `None` for "no resolvable name". On an Edit
-    /// form `None` is an explicit clear, not a leave-alone — the form
-    /// always carries the field's whole intended value.
+    /// form whose buffer changed, `None` is an explicit clear; an unchanged
+    /// buffer is not sent at all.
     network_name: Option<String>,
     /// `None` only on an untouched Add / Promote form. An Edit form's
     /// buffer is seeded concrete and `parse_form` REFUSES it empty —
@@ -11328,9 +11589,22 @@ fn parse_form(form: &DeviceFormState) -> Result<ParsedForm, String> {
         return Err("name is required".into());
     }
     let ip_str = form.ip.trim();
-    let ip: std::net::IpAddr = ip_str
-        .parse()
-        .map_err(|_| format!("ip \"{ip_str}\" is not a valid address"))?;
+    let ip = match (form.mode, ip_str, form.original.as_ref()) {
+        (DeviceFormMode::Edit, "", Some(original)) if original.ip.trim().is_empty() => None,
+        // The listed address can be one seen on the network rather than a
+        // fixed one, so an emptied field cannot say which to remove.
+        (DeviceFormMode::Edit, "", Some(_)) => {
+            let id = form.original_id.as_deref().unwrap_or(name);
+            return Err(format!(
+                "`warden device set {id} ip none` removes a fixed address; not saved"
+            ));
+        }
+        _ => Some(
+            ip_str
+                .parse()
+                .map_err(|_| format!("ip \"{ip_str}\" is not a valid address"))?,
+        ),
+    };
     let profile = form.profile.trim();
     if profile.is_empty() {
         return Err("profile is required".into());
@@ -11553,6 +11827,12 @@ fn device_form_label_vocab(app: &App) -> (Vec<String>, Vec<String>, Vec<String>)
         pick(LabelKind::DeviceType),
         pick(LabelKind::Department),
     )
+}
+
+fn device_form_enforces_mac(app: &App) -> bool {
+    app.loaded_config
+        .as_ref()
+        .is_some_and(|loaded| loaded.config.server.enforce_device_mac)
 }
 
 fn device_form_option_lists(app: &App) -> (Vec<String>, Vec<String>) {
@@ -11819,9 +12099,9 @@ pub(crate) fn edit_form_from(row: &crate::ipc::protocol::MappedDeviceDto) -> Dev
         row.department.clone().unwrap_or_default(),
         row.notes.clone().unwrap_or_default(),
         row.network_name.clone().unwrap_or_default(),
-        // Always concrete, never empty — the Edit submit sends whatever
-        // this shows, so a blank here would read as "leave alone" on a
-        // field the operator can see a definite state for.
+        // Always concrete, never empty: `parse_form` refuses an empty
+        // wildcard on an Edit form, so a blank seed would refuse a Save
+        // that left the field alone.
         row.network_name_wildcard.to_string(),
     )
     .with_original_id(Some(original_id))
@@ -11829,7 +12109,7 @@ pub(crate) fn edit_form_from(row: &crate::ipc::protocol::MappedDeviceDto) -> Dev
 
 /// Build a Promote form from an unmapped device. Returns an error
 /// string when the row's MAC is empty (stale ARP) — IP-only
-/// identification is bypassable per CLAUDE.md, so promotion requires
+/// identification is bypassable per the project rules, so promotion requires
 /// a MAC pin so DHCP can't move the IP to a different device.
 fn promote_form_from(
     row: &crate::ipc::protocol::UnmappedDeviceDto,

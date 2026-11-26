@@ -99,16 +99,25 @@ macro_rules! layout_table {
     };
 }
 
+// Agents sits before Settings: the operator looks for who may use agent
+// access next to Nodes, the other leaf about who reaches this host.
 #[cfg(feature = "cluster")]
 const CONFIGURATION_LEAVES: &[Leaf] = &[
     Leaf::Labels,
     Leaf::Nodes,
+    Leaf::Agents,
     Leaf::Settings,
     Leaf::File,
     Leaf::Logs,
 ];
 #[cfg(not(feature = "cluster"))]
-const CONFIGURATION_LEAVES: &[Leaf] = &[Leaf::Labels, Leaf::Settings, Leaf::File, Leaf::Logs];
+const CONFIGURATION_LEAVES: &[Leaf] = &[
+    Leaf::Labels,
+    Leaf::Agents,
+    Leaf::Settings,
+    Leaf::File,
+    Leaf::Logs,
+];
 
 /// **Single source of truth for the TUI navigation hierarchy.**
 ///
@@ -293,6 +302,9 @@ pub enum Leaf {
     /// which answers "what did clients ask for". Labelled **Log Messages**
     /// so the two are not read as the same thing at a glance.
     Logs,
+    /// Agent access: the agents that may connect, each with its own key and
+    /// level, and the plans that wait for the operator's approval.
+    Agents,
     /// Local node identity, membership lifecycle and cluster observability.
     /// It remains visible while standalone so operators can create or join a
     /// cluster from the same place they later monitor it.
@@ -375,6 +387,7 @@ impl Leaf {
             // and reads distinctly next to "Query Log".
             Leaf::Logs => "Log Messages",
             Leaf::Labels => "Labels",
+            Leaf::Agents => "Agents",
             #[cfg(feature = "cluster")]
             Leaf::Nodes => "Nodes",
         }
@@ -443,6 +456,7 @@ impl Leaf {
             // Labels takes `b` (laBels) — the second-strong-consonant rule
             // this table uses throughout.
             'b' => Some(Leaf::Labels),
+            'a' => Some(Leaf::Agents),
             #[cfg(feature = "cluster")]
             'n' => Some(Leaf::Nodes),
             _ => None,
@@ -475,6 +489,7 @@ impl Leaf {
             Leaf::File => 'f',
             Leaf::Logs => 'm',
             Leaf::Labels => 'b',
+            Leaf::Agents => 'a',
             #[cfg(feature = "cluster")]
             Leaf::Nodes => 'n',
         }
@@ -1081,8 +1096,8 @@ pub struct DeviceFormState {
     /// Free-form operator memo. Single-line for now (multi-line would
     /// need a textarea primitive that this TUI doesn't yet have).
     pub notes: String,
-    /// Bare network name, as typed. Empty means "no resolvable name",
-    /// which the Edit submit sends as an explicit clear.
+    /// Bare network name, as typed. Empty means "no resolvable name"; an
+    /// Edit form that opened with a name sends the emptied field as a clear.
     pub network_name: String,
     /// `"true"` / `"false"` as typed, parsed at submit. Empty on an Add
     /// form; an Edit form always carries the device's concrete current
@@ -1092,6 +1107,11 @@ pub struct DeviceFormState {
     /// failed submit (validation or IPC error). Cleared when the user
     /// edits any field.
     pub error_message: Option<String>,
+    /// True when `error_message` holds a text the TUI composed itself, so
+    /// the CLI never prints it; false for a refusal from the daemon. Read
+    /// only while `error_message` is `Some`: every place that stores an
+    /// error sets it.
+    pub error_is_local: bool,
     /// Set on a Promote form: the original name field is empty
     /// (operator must type a friendly name) but the IP is locked. The
     /// renderer uses this to mark the IP field as non-editable.
@@ -1130,11 +1150,33 @@ pub struct DeviceFormState {
     pub owners_snapshot: Vec<String>,
     pub device_types_snapshot: Vec<String>,
     pub departments_snapshot: Vec<String>,
+    /// `[server] enforce_device_mac` at modal-open. Off when no config is
+    /// loaded, so the form warns only when it knows.
+    pub enforce_device_mac: bool,
     /// Open popup-radio picker when the operator is choosing a value for a
     /// select-only field (Profile / Group / the three metadata kinds).
     /// `None` in normal field-editing mode.
     pub picker: Option<FieldPicker>,
     pub(crate) picker_focus: super::query_log_controls::FilterFocus,
+    /// Set on an Edit form only. The Save sends the fields that differ from it.
+    pub(crate) original: Option<OriginalSnapshot>,
+}
+
+/// The buffers the edit form opened with.
+#[derive(Debug, Clone)]
+pub(crate) struct OriginalSnapshot {
+    pub(crate) name: String,
+    pub(crate) ip: String,
+    pub(crate) mac: String,
+    pub(crate) mac_aliases: String,
+    pub(crate) profile: String,
+    pub(crate) groups: String,
+    pub(crate) owner: String,
+    pub(crate) device_type: String,
+    pub(crate) department: String,
+    pub(crate) notes: String,
+    pub(crate) network_name: String,
+    pub(crate) network_name_wildcard: String,
 }
 
 /// State for the device-form popup picker (Profile / Group / the three
@@ -1201,6 +1243,7 @@ impl DeviceFormState {
             network_name: String::new(),
             network_name_wildcard: String::new(),
             error_message: None,
+            error_is_local: false,
             ip_locked: false,
             mac_locked: false,
             submitting: false,
@@ -1209,8 +1252,10 @@ impl DeviceFormState {
             owners_snapshot: Vec::new(),
             device_types_snapshot: Vec::new(),
             departments_snapshot: Vec::new(),
+            enforce_device_mac: false,
             picker: None,
             picker_focus: super::query_log_controls::FilterFocus::Value,
+            original: None,
         }
     }
 
@@ -1231,6 +1276,20 @@ impl DeviceFormState {
         network_name: String,
         network_name_wildcard: String,
     ) -> Self {
+        let original = OriginalSnapshot {
+            name: name.clone(),
+            ip: ip.clone(),
+            mac: mac.clone(),
+            mac_aliases: mac_aliases.clone(),
+            profile: profile.clone(),
+            groups: groups.clone(),
+            owner: owner.clone(),
+            device_type: device_type.clone(),
+            department: department.clone(),
+            notes: notes.clone(),
+            network_name: network_name.clone(),
+            network_name_wildcard: network_name_wildcard.clone(),
+        };
         Self {
             mode: DeviceFormMode::Edit,
             original_id: None,
@@ -1248,6 +1307,7 @@ impl DeviceFormState {
             network_name,
             network_name_wildcard,
             error_message: None,
+            error_is_local: false,
             ip_locked: false,
             mac_locked: false,
             submitting: false,
@@ -1256,8 +1316,10 @@ impl DeviceFormState {
             owners_snapshot: Vec::new(),
             device_types_snapshot: Vec::new(),
             departments_snapshot: Vec::new(),
+            enforce_device_mac: false,
             picker: None,
             picker_focus: super::query_log_controls::FilterFocus::Value,
+            original: Some(original),
         }
     }
 
@@ -1284,6 +1346,7 @@ impl DeviceFormState {
             network_name: String::new(),
             network_name_wildcard: String::new(),
             error_message: None,
+            error_is_local: false,
             ip_locked: true,
             mac_locked: true,
             submitting: false,
@@ -1292,8 +1355,10 @@ impl DeviceFormState {
             owners_snapshot: Vec::new(),
             device_types_snapshot: Vec::new(),
             departments_snapshot: Vec::new(),
+            enforce_device_mac: false,
             picker: None,
             picker_focus: super::query_log_controls::FilterFocus::Value,
+            original: None,
         }
     }
 
@@ -1319,6 +1384,12 @@ impl DeviceFormState {
         self.owners_snapshot = owners;
         self.device_types_snapshot = device_types;
         self.departments_snapshot = departments;
+        self
+    }
+
+    /// Seed the setting that decides whether an empty MAC gets the warning.
+    pub fn with_mac_enforcement(mut self, enforced: bool) -> Self {
+        self.enforce_device_mac = enforced;
         self
     }
 
@@ -1790,6 +1861,8 @@ impl TrackingPanelState {
 
 #[derive(Debug, Clone, Default)]
 pub struct DaemonStatus {
+    /// The daemon's sentence while it serves the last good copy.
+    pub last_known_good: Option<String>,
     #[allow(dead_code)] // will be displayed in status details
     pub pid: u32,
     pub listen: String,
@@ -1861,6 +1934,9 @@ pub struct DaemonStatus {
     /// report it; the System card falls back to the legacy
     /// `upstream_mode (upstream_count)` rendering in that case.
     pub upstream_servers: Vec<crate::ipc::protocol::UpstreamServerInfo>,
+    /// The agent-access block of the daemon's status. `None` from a daemon
+    /// that keeps no agent state (safe mode) or predates it.
+    pub agent_access: Option<crate::ipc::protocol::AgentAccessStatus>,
 }
 
 /// Daemon-reported tracking metrics mirrored into TUI state.
@@ -2128,6 +2204,9 @@ pub struct App {
     pub(crate) operator_catalog_error: Option<String>,
     pub(crate) operator_rules: Option<super::operator_policy::PolicyRules>,
     pub(crate) operator_rules_error: Option<String>,
+    /// The rules request behind `operator_rules_error`, so the frame reconcile
+    /// does not ask for the same page again and again.
+    pub(crate) operator_rules_failed: Option<super::jobs::ReadRequest>,
     pub active_leaf: Leaf,
     pub paused: bool,
     pub show_help: bool,
@@ -2208,6 +2287,10 @@ pub struct App {
     pub(crate) pending_action: Option<super::actions::PendingAction>,
     pub(crate) action_serial: u64,
     pub(crate) read_jobs: Option<super::jobs::ReadScheduler>,
+    /// Agent plans and notices read from the daemon.
+    pub(crate) agent: super::agent_state::AgentState,
+    /// The Configuration › Agents leaf.
+    pub(crate) agents: crate::tui::tabs::agents::AgentsState,
 
     // Per-tab state
     pub dashboard: DashboardState,
@@ -2272,6 +2355,12 @@ pub struct App {
     /// once at startup in `run_app`; `None` in tests and other non-loop
     /// contexts, where the catalog open falls back to the inline await.
     pub job_tx: Option<tokio::sync::mpsc::UnboundedSender<UiJob>>,
+    /// The daemon's PID file, the one the CLI reloads through. Empty until
+    /// `run_app` sets it.
+    pub(crate) pid_file: std::path::PathBuf,
+    /// A new credential's secret, shown once. It lives here, not in a panel
+    /// state that is cloned and printed, and every key goes to it first.
+    pub(crate) agent_secret: Option<crate::tui::agent_access::secret::SecretDialog>,
 
     /// Latest successful cluster view. A failed status poll clears this;
     /// `cluster` retains the previous observation separately for stale display.
@@ -2340,6 +2429,7 @@ impl App {
                 self.node_control_status = Some(status);
                 self.nodes.last_control_observation = None;
                 self.nodes.last_poll_error = None;
+                super::nodes::reconcile_after_poll(self);
             }
             Err(error) => {
                 if let Some(status) = self.node_control_status.take() {
@@ -2539,6 +2629,7 @@ impl App {
             operator_catalog_error: None,
             operator_rules: None,
             operator_rules_error: None,
+            operator_rules_failed: None,
             active_leaf: Leaf::Dashboard,
             paused: false,
             show_help: false,
@@ -2563,6 +2654,8 @@ impl App {
             pending_action: None,
             action_serial: 0,
             read_jobs: None,
+            agent: super::agent_state::AgentState::default(),
+            agents: crate::tui::tabs::agents::AgentsState::default(),
             query_log: QueryLogState::default(),
             devices: DevicesState::default(),
             subnets: SubnetsState::default(),
@@ -2584,6 +2677,8 @@ impl App {
             resolver_modal: None,
             catalog_cache: None,
             job_tx: None,
+            pid_file: std::path::PathBuf::new(),
+            agent_secret: None,
             #[cfg(feature = "cluster")]
             cluster_status: None,
             #[cfg(feature = "cluster")]
@@ -4375,7 +4470,13 @@ mod tests {
         #[cfg(not(feature = "cluster"))]
         assert_eq!(
             Section::Configuration.leaves(),
-            &[Leaf::Labels, Leaf::Settings, Leaf::File, Leaf::Logs]
+            &[
+                Leaf::Labels,
+                Leaf::Agents,
+                Leaf::Settings,
+                Leaf::File,
+                Leaf::Logs
+            ]
         );
         #[cfg(feature = "cluster")]
         assert_eq!(
@@ -4383,6 +4484,7 @@ mod tests {
             &[
                 Leaf::Labels,
                 Leaf::Nodes,
+                Leaf::Agents,
                 Leaf::Settings,
                 Leaf::File,
                 Leaf::Logs
@@ -4456,6 +4558,7 @@ mod tests {
             Leaf::Logs,
             Leaf::Groups,
             Leaf::Labels,
+            Leaf::Agents,
         ];
         #[cfg(feature = "cluster")]
         leaves.push(Leaf::Nodes);
@@ -4475,7 +4578,8 @@ mod tests {
                 | Leaf::File
                 | Leaf::Logs
                 | Leaf::Groups
-                | Leaf::Labels => {}
+                | Leaf::Labels
+                | Leaf::Agents => {}
                 #[cfg(feature = "cluster")]
                 Leaf::Nodes => {}
             }
@@ -4613,17 +4717,19 @@ mod tests {
     #[cfg(feature = "cluster")]
     #[test]
     fn next_in_section_wraps_within_configuration_with_nodes() {
-        // Standard builds include the five-leaf ring:
-        // Labels → Nodes → Settings → File → Logs → Labels.
+        // Standard builds include the six-leaf ring:
+        // Labels → Nodes → Agents → Settings → File → Logs → Labels.
         assert_eq!(Leaf::Labels.next_in_section(), Leaf::Nodes);
-        assert_eq!(Leaf::Nodes.next_in_section(), Leaf::Settings);
+        assert_eq!(Leaf::Nodes.next_in_section(), Leaf::Agents);
+        assert_eq!(Leaf::Agents.next_in_section(), Leaf::Settings);
         assert_eq!(Leaf::Settings.next_in_section(), Leaf::File);
         assert_eq!(Leaf::File.next_in_section(), Leaf::Logs);
         assert_eq!(Leaf::Logs.next_in_section(), Leaf::Labels);
         assert_eq!(Leaf::Labels.prev_in_section(), Leaf::Logs);
         assert_eq!(Leaf::Logs.prev_in_section(), Leaf::File);
         assert_eq!(Leaf::File.prev_in_section(), Leaf::Settings);
-        assert_eq!(Leaf::Settings.prev_in_section(), Leaf::Nodes);
+        assert_eq!(Leaf::Settings.prev_in_section(), Leaf::Agents);
+        assert_eq!(Leaf::Agents.prev_in_section(), Leaf::Nodes);
         assert_eq!(Leaf::Nodes.prev_in_section(), Leaf::Labels);
 
         // The letter Tags freed has been taken by Custom Lists. This line
@@ -4637,15 +4743,17 @@ mod tests {
     #[test]
     fn next_in_section_wraps_within_configuration_without_nodes() {
         // A custom minimal build omits Nodes but keeps the remaining ring:
-        // Labels → Settings → File → Logs → Labels.
-        assert_eq!(Leaf::Labels.next_in_section(), Leaf::Settings);
+        // Labels → Agents → Settings → File → Logs → Labels.
+        assert_eq!(Leaf::Labels.next_in_section(), Leaf::Agents);
+        assert_eq!(Leaf::Agents.next_in_section(), Leaf::Settings);
         assert_eq!(Leaf::Settings.next_in_section(), Leaf::File);
         assert_eq!(Leaf::File.next_in_section(), Leaf::Logs);
         assert_eq!(Leaf::Logs.next_in_section(), Leaf::Labels);
         assert_eq!(Leaf::Labels.prev_in_section(), Leaf::Logs);
         assert_eq!(Leaf::Logs.prev_in_section(), Leaf::File);
         assert_eq!(Leaf::File.prev_in_section(), Leaf::Settings);
-        assert_eq!(Leaf::Settings.prev_in_section(), Leaf::Labels);
+        assert_eq!(Leaf::Settings.prev_in_section(), Leaf::Agents);
+        assert_eq!(Leaf::Agents.prev_in_section(), Leaf::Labels);
         assert_eq!(Leaf::from_mnemonic('t'), Some(Leaf::CustomLists));
     }
 
@@ -4728,37 +4836,6 @@ mod tests {
         // the leaf was promoted to a global modal (`s` from anywhere);
         // `g p` (Profiles) was added.
         #[cfg(not(feature = "cluster"))]
-        let pairs: [(char, Leaf); 14] = [
-            ('d', Leaf::Dashboard),
-            ('q', Leaf::QueryLog),
-            ('v', Leaf::Devices),
-            ('s', Leaf::Subnets),
-            ('o', Leaf::Groups),
-            ('l', Leaf::LocalDns),
-            ('p', Leaf::Profiles),
-            ('i', Leaf::Lists),
-            ('t', Leaf::CustomLists),
-            ('u', Leaf::Rules),
-            ('e', Leaf::Settings),
-            ('f', Leaf::File),
-            ('b', Leaf::Labels),
-            ('m', Leaf::Logs),
-        ];
-        // The `cluster` build adds `g n` → Nodes as one more
-        // mnemonic; the inverse coverage check below then also sees that
-        // leaf in `Leaf::ALL`.
-        //
-        // **FOURTEEN and FIFTEEN.** `('t', Leaf::Tags)` is gone
-        // with the tab; `('m', Leaf::Logs)` was added. `t` is taken again now, by
-        // Custom Lists — the letter being free was a fact about one
-        // moment, not a property of the letter.
-        //
-        // **The cluster array is gated and the default build cannot see
-        // it.** `cargo check --all-targets` and the entire default suite
-        // were green once while this line was wrong; only
-        // `--features cluster` catches it. That is why the feature configs
-        // are a gate leg and not an afterthought.
-        #[cfg(feature = "cluster")]
         let pairs: [(char, Leaf); 15] = [
             ('d', Leaf::Dashboard),
             ('q', Leaf::QueryLog),
@@ -4774,6 +4851,39 @@ mod tests {
             ('f', Leaf::File),
             ('b', Leaf::Labels),
             ('m', Leaf::Logs),
+            ('a', Leaf::Agents),
+        ];
+        // The `cluster` build adds `g n` → Nodes as one more
+        // mnemonic; the inverse coverage check below then also sees that
+        // leaf in `Leaf::ALL`.
+        //
+        // **FIFTEEN and SIXTEEN.** `('t', Leaf::Tags)` is gone
+        // with the tab; `('m', Leaf::Logs)` was added. `t` is taken again now, by
+        // Custom Lists — the letter being free was a fact about one
+        // moment, not a property of the letter.
+        //
+        // **The cluster array is gated and the default build cannot see
+        // it.** `cargo check --all-targets` and the entire default suite
+        // were green once while this line was wrong; only
+        // `--features cluster` catches it. That is why the feature configs
+        // are a gate leg and not an afterthought.
+        #[cfg(feature = "cluster")]
+        let pairs: [(char, Leaf); 16] = [
+            ('d', Leaf::Dashboard),
+            ('q', Leaf::QueryLog),
+            ('v', Leaf::Devices),
+            ('s', Leaf::Subnets),
+            ('o', Leaf::Groups),
+            ('l', Leaf::LocalDns),
+            ('p', Leaf::Profiles),
+            ('i', Leaf::Lists),
+            ('t', Leaf::CustomLists),
+            ('u', Leaf::Rules),
+            ('e', Leaf::Settings),
+            ('f', Leaf::File),
+            ('b', Leaf::Labels),
+            ('m', Leaf::Logs),
+            ('a', Leaf::Agents),
             ('n', Leaf::Nodes),
         ];
         for (ch, expected) in pairs {

@@ -1,4 +1,4 @@
-//! `warden audit …` subcommands (Sprint 32, N1).
+//! `warden audit …` subcommands.
 //!
 //! Read-only surface on top of the append-only audit log written by the
 //! daemon. Operator does not need bulk read rights on
@@ -11,16 +11,14 @@ use std::path::{Path, PathBuf};
 
 use crate::config::audit::{self, AuditEvent, AuditResult};
 
-/// Resolve the audit log path relative to a master config file. Mirrors
+/// Resolve the audit log path relative to a master config file. Shares
+/// [`audit::audit_log_path_of_master`] with
 /// [`crate::cli::commands::start::audit_log_path`] so `warden audit tail`
 /// reads from the same path the daemon writes to — including the FHS v1
 /// redirection that sends `/etc/<pkg>/config.toml` to
 /// `/var/lib/<pkg>/audit/audit.log`.
 pub fn audit_log_path_for(config_path: &Path) -> PathBuf {
-    let dir = config_path.parent().unwrap_or_else(|| Path::new("."));
-    crate::cli::commands::start::state_dir_for(dir)
-        .join(audit::AUDIT_DIR_NAME)
-        .join(audit::AUDIT_FILE_NAME)
+    audit::audit_log_path_of_master(config_path)
 }
 
 /// Cap on the most recent audit lines scanned by
@@ -105,33 +103,64 @@ pub fn run_tail(config_path: &Path, n: usize) -> anyhow::Result<i32> {
     );
     let mut any_bad = false;
     for (raw, parsed) in &records {
-        match parsed {
-            Ok(rec) => {
-                let uid = rec.uid.map(|u| u.to_string()).unwrap_or_else(|| "-".into());
-                let event = rec.event.as_tag();
-                let result = rec.result.as_tag();
-                let detail = format_detail(rec);
-                println!(
-                    "{:<20}  {:<9}  {:<5}  {:<9}  {}",
-                    rec.ts, event, uid, result, detail
-                );
-            }
-            Err(err) => {
-                any_bad = true;
-                println!("# malformed record: {err}");
-                println!("  raw: {raw}");
-            }
-        }
+        any_bad |= parsed.is_err();
+        println!("{}", tail_row(raw, parsed));
     }
     Ok(if any_bad { 2 } else { 0 })
 }
 
+/// One printed row of `warden audit tail`. Every string from the log goes
+/// through `terminal_safe`: serde decodes an escaped ESC back to a live one,
+/// and a serde error quotes the bytes it refused.
+fn tail_row(raw: &str, parsed: &Result<audit::AuditRecord, String>) -> String {
+    use crate::tui::text::terminal_safe;
+    match parsed {
+        Ok(rec) => {
+            let uid = rec.uid.map(|u| u.to_string()).unwrap_or_else(|| "-".into());
+            format!(
+                "{:<20}  {:<9}  {:<5}  {:<9}  {}",
+                terminal_safe(&rec.ts),
+                rec.event.as_tag(),
+                uid,
+                rec.result.as_tag(),
+                terminal_safe(&format_detail(rec))
+            )
+        }
+        Err(err) => format!(
+            "# malformed record: {}\n  raw: {}",
+            terminal_safe(err),
+            terminal_safe(raw)
+        ),
+    }
+}
+
+/// ` errors=[A; B]`, or nothing when the record has no errors.
+fn errors_suffix(rec: &audit::AuditRecord) -> String {
+    if rec.errors.is_empty() {
+        String::new()
+    } else {
+        format!(" errors=[{}]", rec.errors.join("; "))
+    }
+}
+
 fn format_detail(rec: &audit::AuditRecord) -> String {
-    // T6: CLI mutations carry the action / scope / target_id / domain
-    // / rule_id / rule_action / override_used fields instead of the
-    // lifecycle file/hash/errors trio.
+    // CLI mutations print the action, scope, target, domain and rule fields
+    // in place of the file and hash fields. Their errors still print.
     if rec.event == AuditEvent::CliMutation {
-        return format_cli_mutation_detail(rec);
+        return format!("{}{}", format_cli_mutation_detail(rec), errors_suffix(rec));
+    }
+    // An agent read names its filter in the same fields, plus the rows it
+    // sent and the credential that read them.
+    if rec.event == AuditEvent::AgentAccess {
+        let mut detail = format_cli_mutation_detail(rec);
+        if let Some(rows) = rec.rows {
+            detail.push_str(&format!(" rows={rows}"));
+        }
+        if let Some(actor) = rec.actor.as_deref() {
+            detail.push_str(&format!(" by={actor}"));
+        }
+        detail.push_str(&errors_suffix(rec));
+        return detail;
     }
 
     let files = if rec.files.is_empty() {
@@ -154,14 +183,9 @@ fn format_detail(rec: &audit::AuditRecord) -> String {
         .as_deref()
         .map(|h| format!(" hash={}", h.chars().take(12).collect::<String>()))
         .unwrap_or_default();
-    let err_msg = if rec.errors.is_empty() {
-        String::new()
-    } else {
-        format!(" errors=[{}]", rec.errors.join("; "))
-    };
     let _ = AuditEvent::Boot; // keep import stable
     let _ = AuditResult::Ok;
-    format!("{files}{post}{err_msg}")
+    format!("{files}{post}{}", errors_suffix(rec))
 }
 
 fn format_cli_mutation_detail(rec: &audit::AuditRecord) -> String {
@@ -273,6 +297,69 @@ mod tests {
         );
         // Override was false → no `override` token in the output.
         assert!(!detail.contains("override"), "detail: {detail}");
+    }
+
+    #[test]
+    fn format_detail_renders_agent_read_record() {
+        use crate::config::audit::UorAuditOrigin;
+
+        let rec = AuditRecord::new(AuditEvent::AgentAccess, AuditResult::Ok)
+            .with_caller("mcp:a1b2c3d4e5f6", UorAuditOrigin::Mcp, None, None, None)
+            .with_action("agent.log_read")
+            .with_rows(20)
+            .with_scope("client")
+            .with_target_id("192.0.2.5")
+            .with_domain("example.com");
+        assert_eq!(
+            format_detail(&rec),
+            "agent.log_read scope=client:192.0.2.5 example.com rows=20 by=mcp:a1b2c3d4e5f6"
+        );
+    }
+
+    #[test]
+    fn format_detail_renders_a_refused_agent_call_with_its_reason() {
+        use crate::config::audit::UorAuditOrigin;
+
+        let rec = AuditRecord::new(AuditEvent::AgentAccess, AuditResult::Rejected)
+            .with_caller("mcp:a1b2c3d4e5f6", UorAuditOrigin::Mcp, None, None, None)
+            .with_action("agent.submit")
+            .with_target_id("plan-1")
+            .with_errors(["plan_conflict".to_string()]);
+        assert_eq!(
+            format_detail(&rec),
+            "agent.submit target=plan-1 by=mcp:a1b2c3d4e5f6 errors=[plan_conflict]"
+        );
+    }
+
+    #[test]
+    fn format_detail_renders_a_rejected_cli_mutation_with_its_errors() {
+        let rec = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Rejected)
+            .with_action("blocklist.set_kind")
+            .with_target_id("ads")
+            .with_errors(["unsigned allow list refused".to_string()]);
+        assert_eq!(
+            format_detail(&rec),
+            "blocklist.set_kind target=ads errors=[unsigned allow list refused]"
+        );
+    }
+
+    #[test]
+    fn tail_row_cleans_an_escape_in_agent_errors() {
+        use crate::config::audit::UorAuditOrigin;
+
+        let rec = AuditRecord::new(AuditEvent::AgentAccess, AuditResult::Rejected)
+            .with_caller("mcp:a1b2c3d4e5f6", UorAuditOrigin::Mcp, None, None, None)
+            .with_action("agent.submit")
+            .with_errors(["RAW-ERROR".to_string()]);
+        let raw = serde_json::to_string(&rec)
+            .unwrap()
+            .replace("RAW-ERROR", "bad\\u001b[2K");
+        let parsed: Result<AuditRecord, String> =
+            serde_json::from_str(&raw).map_err(|e| e.to_string());
+        let row = tail_row(&raw, &parsed);
+        assert!(!row.contains('\x1b'), "row: {row:?}");
+        assert!(row.contains('\u{FFFD}'), "row: {row:?}");
+        assert!(row.contains("errors=["), "row: {row:?}");
     }
 
     /// `post_hash` comes off disk, so it can hold anything — and the
@@ -427,6 +514,81 @@ mod tests {
         assert_eq!(recs[0].1.as_ref().unwrap().event, AuditEvent::Boot);
         assert_eq!(recs[1].1.as_ref().unwrap().event, AuditEvent::CliMutation);
         assert_eq!(recs[2].1.as_ref().unwrap().event, AuditEvent::Reload);
+        let _ = fs::remove_dir_all(config.parent().unwrap());
+    }
+
+    #[test]
+    fn run_tail_scrubs_terminal_unsafe_strings() {
+        let config = tmp_config("scrub");
+        let path = audit_log_path_for(&config);
+        let w = AuditWriter::open(path.clone()).unwrap();
+        let erase = "\x1b[2K";
+        let link = "\x1b]8;;http://link.invalid\x1b\\click\x1b]8;;\x1b\\";
+        let flip = "\u{202E}";
+        w.append_cli_mutation(
+            &AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+                .with_action("rule.add")
+                .with_scope("device")
+                .with_target_id(format!("pc{erase}{flip}"))
+                .with_domain(format!("{link}.example")),
+        )
+        .unwrap();
+        w.append(
+            &AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
+                .with_errors([format!("bad {erase} value {link} {flip}")]),
+        )
+        .unwrap();
+        // An agent read adds its actor and keeps the domain of its filter.
+        w.append(
+            &AuditRecord::new(AuditEvent::AgentAccess, AuditResult::Ok)
+                .with_caller(
+                    &format!("mcp:{erase}{flip}"),
+                    crate::config::audit::UorAuditOrigin::Mcp,
+                    None,
+                    None,
+                    None,
+                )
+                .with_action("agent.log_read")
+                .with_rows(1)
+                .with_domain(format!("{link}.example")),
+        )
+        .unwrap();
+        let mut log = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(
+            &mut log,
+            b"{\"event\":\"\\u001b[2Kforged\"}\nnot json \x1b[2K\n",
+        )
+        .unwrap();
+        // The builders scrub what this binary writes; a record another
+        // writer stored raw still reaches the screen scrubbed.
+        let raw = serde_json::to_string(
+            &AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+                .with_action("rule.add")
+                .with_target_id("RAW-TARGET"),
+        )
+        .unwrap()
+        .replace("RAW-TARGET", "pc\\u001b[2K\\u202e");
+        std::io::Write::write_all(&mut log, format!("{raw}\n").as_bytes()).unwrap();
+
+        let rows: Vec<String> = audit::tail(&path, 10)
+            .unwrap()
+            .iter()
+            .map(|(raw, parsed)| tail_row(raw, parsed))
+            .collect();
+        assert_eq!(rows.len(), 6, "rows: {rows:?}");
+        for row in &rows {
+            assert!(row.contains('\u{FFFD}'), "row: {row:?}");
+            assert!(!row.contains('\x1b') && !row.contains(flip), "row: {row:?}");
+        }
+        assert!(rows[2].contains(" by=mcp:"), "agent read: {:?}", rows[2]);
+        assert!(rows[3].contains("forged"), "serde error: {:?}", rows[3]);
+        assert!(rows[4].contains("not json"), "raw line: {:?}", rows[4]);
+        assert!(
+            rows[5].contains("pc\u{FFFD}[2K\u{FFFD}"),
+            "raw record: {:?}",
+            rows[5]
+        );
+        assert_eq!(run_tail(&config, 10).unwrap(), 2);
         let _ = fs::remove_dir_all(config.parent().unwrap());
     }
 

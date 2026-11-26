@@ -16,6 +16,8 @@ fn reserved_names_are_rejected_for_masters_and_members_after_alias_resolution() 
         ".warden-policy-transactions",
         ".warden-policy-receipts",
         ".warden-node-control",
+        ".warden-agent-tls",
+        ".warden-agent-env-STAMP",
         ".warden-write-",
         ".warden-write-stale",
     ]
@@ -39,6 +41,54 @@ fn reserved_names_are_rejected_for_masters_and_members_after_alias_resolution() 
     ] {
         assert!(ConfigTreeIdentity::resolve(&dir.path().join(name)).is_ok());
         assert!(guard.resolve_member(&dir.path().join(name)).is_ok());
+    }
+}
+
+#[test]
+fn the_agent_pair_directory_is_reserved() {
+    assert!(AGENT_TLS_DIR.starts_with(AGENT_PREFIX));
+    for name in [AGENT_TLS_DIR, ".warden-agent-env-STAMP"] {
+        assert!(reserved_component(OsStr::new(name)), "{name}");
+    }
+    // The prefix ends in a hyphen: a sibling name that merely starts like it
+    // is still the operator's.
+    for name in [".warden-agent", "warden-agent-tls", "agent-tls"] {
+        assert!(!reserved_component(OsStr::new(name)), "{name}");
+    }
+}
+
+#[test]
+fn a_staged_file_of_a_reserved_name_is_reserved() {
+    assert!(AGENT_ENV_PREFIX.starts_with(AGENT_PREFIX));
+    for name in [
+        "..warden-agent-restore.json.tmp-1-2",
+        "..warden-tui-uor.tmp-1-2",
+    ] {
+        assert!(reserved_component(OsStr::new(name)), "{name}");
+    }
+    // The operator's own staged files, an unfinished or non-numeric stamp, and
+    // a second strip are not reserved.
+    for name in [
+        "..config.toml.tmp-1-2",
+        "..warden-agent-x.tmp-",
+        "..warden-agent-x.tmp-1",
+        "..warden-agent-x.tmp-1-x",
+        "..warden-agent-x.tmp--2",
+        "...warden-agent-x.tmp-1-2.tmp-3-4",
+    ] {
+        assert!(!reserved_component(OsStr::new(name)), "{name}");
+    }
+}
+
+#[test]
+fn the_agent_state_names_and_the_tui_store_are_reserved() {
+    let state_directory = crate::mcp::usage::STATE_FILE.split('/').next().unwrap();
+    for name in [
+        state_directory,
+        crate::mcp::status::RESTORE_MARKER,
+        ".warden-tui-uor",
+    ] {
+        assert!(reserved_component(OsStr::new(name)), "{name}");
     }
 }
 
@@ -397,7 +447,161 @@ fn root_created_lock_inherits_master_owner_and_rejects_existing_wrong_owner() {
         0
     );
     drop(guard);
-    assert!(acquire_for_write(&master).is_err());
+    let err = acquire_for_write(&master).unwrap_err();
+    let message = format!("{err}");
+    assert!(
+        message.contains(&format!("chown 0:0 {}", master.display())),
+        "{message}"
+    );
+    assert!(message.contains("65534:65534"), "{message}");
+    assert!(!message.contains("move it aside"), "{message}");
+    assert_eq!(
+        client_text(&err).as_deref(),
+        Some("the config lock failed its safety check; see the daemon log; nothing was written")
+    );
+}
+
+#[test]
+fn owner_mismatch_names_both_owners_and_the_chown_that_fixes_it() {
+    let text = owner_mismatch(
+        (990, 991),
+        (0, 0),
+        Path::new("/etc/purge-warden/config.toml"),
+        Path::new("/etc/purge-warden/.warden-config.lock"),
+    );
+    assert!(
+        text.contains("/etc/purge-warden/.warden-config.lock is owned by 990:991"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/etc/purge-warden/config.toml is owned by 0:0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("chown 990:991 /etc/purge-warden/config.toml"),
+        "{text}"
+    );
+    assert!(
+        text.contains("stop the daemon, then run: chown 0:0 /etc/purge-warden/.warden-config.lock"),
+        "{text}"
+    );
+    assert!(!text.contains("move it aside"), "{text}");
+}
+
+#[test]
+fn lock_holders_reads_flock_owners_of_one_inode() {
+    let locks = "\
+1: FLOCK  ADVISORY  WRITE 4242 fd:01:1234 0 EOF
+1: -> FLOCK  ADVISORY  WRITE 5555 fd:01:1234 0 EOF
+2: FLOCK  ADVISORY  READ  4343 00:2a:1234 0 EOF
+3: FLOCK  ADVISORY  READ  4343 00:2a:1234 0 EOF
+4: POSIX  ADVISORY  WRITE 6666 fd:01:1234 0 EOF
+5: FLOCK  ADVISORY  WRITE 0 fd:01:1234 0 EOF
+6: FLOCK  ADVISORY  WRITE 7777 fd:01:12345 0 EOF
+7: OFDLCK ADVISORY  READ  -1 fd:01:1234 0 EOF
+";
+    assert_eq!(lock_holders(locks, 1234), vec![4242, 4343]);
+    assert!(lock_holders(locks, 99).is_empty());
+    assert!(lock_holders("", 1234).is_empty());
+}
+
+#[test]
+fn proc_locks_is_read_in_one_call() {
+    struct OneLinePerRead {
+        lines: Vec<&'static str>,
+        calls: usize,
+    }
+    impl io::Read for OneLinePerRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.lines.is_empty() {
+                return Ok(0);
+            }
+            let line = self.lines.remove(0).as_bytes();
+            buf[..line.len()].copy_from_slice(line);
+            Ok(line.len())
+        }
+    }
+    let mut reader = OneLinePerRead {
+        lines: vec![
+            "1: FLOCK  ADVISORY  WRITE 4242 fd:01:1234 0 EOF\n",
+            "2: FLOCK  ADVISORY  WRITE 4343 fd:01:1234 0 EOF\n",
+        ],
+        calls: 0,
+    };
+    assert_eq!(lock_holders(&first_page(&mut reader), 1234), vec![4242]);
+    assert_eq!(reader.calls, 1);
+}
+
+#[test]
+fn a_lock_timeout_names_the_lock_path_and_its_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("config.toml");
+    let identity = ConfigTreeIdentity::resolve(&master).unwrap();
+    let wait = Duration::from_millis(20);
+    let own_pid = format!("held by PID {} (", std::process::id());
+
+    let held = acquire_for_write(&master).unwrap();
+    let err = acquire_read_with_deadline(&master, wait).unwrap_err();
+    let message = format!("{err}");
+    assert!(
+        message.contains(&format!(
+            "lock config directory {}",
+            identity.root.display()
+        )),
+        "{message}"
+    );
+    assert!(message.contains("holds the config tree lock"), "{message}");
+    assert!(message.contains(&own_pid), "{message}");
+    drop(held);
+
+    // A side-lock-only holder, as an older binary takes it.
+    let side = OpenOptions::new()
+        .read(true)
+        .open(&identity.lock_path)
+        .unwrap();
+    flock_until(&side, true, Duration::ZERO).unwrap();
+    let err = acquire_write_with_deadline(&master, wait).unwrap_err();
+    let message = format!("{err}");
+    assert!(
+        message.contains(&format!(
+            "lock config tree via {}",
+            identity.lock_path.display()
+        )),
+        "{message}"
+    );
+    assert!(message.contains(&own_pid), "{message}");
+    assert_eq!(
+        client_text(&err).as_deref(),
+        Some("another warden process holds the config tree lock (waited 0s); nothing was written")
+    );
+}
+
+#[test]
+fn a_lock_failure_other_than_a_timeout_names_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(WRITE_LOCK_FILE);
+    let file = File::create(&path).unwrap();
+    let reason = io::Error::from_raw_os_error(libc::ENOLCK).to_string();
+    let err = lock_wait_error(
+        io::Error::from_raw_os_error(libc::ENOLCK),
+        "config tree via",
+        &path,
+        &file,
+        Duration::ZERO,
+    );
+    let message = format!("{err}");
+    assert_eq!(
+        message,
+        format!(
+            "lock config tree via {}: {reason}; Nothing was written",
+            path.display()
+        )
+    );
+    assert_eq!(
+        client_text(&err).as_deref(),
+        Some("the config lock failed its safety check; see the daemon log; nothing was written")
+    );
 }
 
 #[test]
@@ -564,4 +768,349 @@ fn relocate_probe_holds_existing_locks_and_creates_nothing() {
     let probe = probe_for_relocate(&master).unwrap().unwrap();
     assert!(acquire_write_with_deadline(&master, Duration::ZERO).is_err());
     drop(probe);
+}
+
+#[test]
+fn lock_step_failures_name_the_lock_path_and_the_reason() {
+    let refused =
+        "the config lock failed its safety check; see the daemon log; nothing was written";
+    let enoent = io::Error::from_raw_os_error(libc::ENOENT).to_string();
+
+    // The config directory vanishes after its flock, before the side lock is created.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let master = root.join("config.toml");
+    let identity = ConfigTreeIdentity::resolve(&master).unwrap();
+    let err = with_test_hook(
+        move |event| {
+            if event == TestEvent::BeforeMasterCapture && root.exists() {
+                fs::remove_dir(&root).unwrap();
+            }
+        },
+        || acquire_for_write(&master).unwrap_err(),
+    );
+    assert_eq!(
+        format!("{err}"),
+        format!(
+            "create config lock {}: {enoent}",
+            identity.lock_path.display()
+        )
+    );
+    assert_eq!(client_text(&err).as_deref(), Some(refused));
+
+    // The side lock is moved aside after its inspection, then is missing at
+    // the final check, or is replaced by a new file.
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let master = dir.path().join("config.toml");
+        let identity = ConfigTreeIdentity::resolve(&master).unwrap();
+        drop(acquire_for_write(&master).unwrap());
+        let (lock, aside) = (identity.lock_path.clone(), dir.path().join("aside"));
+        let mut moved = false;
+        let err = with_test_hook(
+            move |event| {
+                if event == TestEvent::BeforeDataOpen && !moved {
+                    moved = true;
+                    fs::rename(&lock, &aside).unwrap();
+                    if replace {
+                        fs::write(&lock, b"").unwrap();
+                        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+                    }
+                }
+            },
+            || acquire_for_write(&master).unwrap_err(),
+        );
+        let expected = if replace {
+            format!(
+                "acquire config lock {}: its inode changed during acquisition",
+                identity.lock_path.display()
+            )
+        } else {
+            format!(
+                "inspect config lock {}: {enoent}",
+                identity.lock_path.display()
+            )
+        };
+        assert_eq!(format!("{err}"), expected);
+        assert_eq!(client_text(&err).as_deref(), Some(refused));
+    }
+
+    // The steps no fault reaches without root or a race share this text.
+    let eperm = io::Error::from_raw_os_error(libc::EPERM);
+    let err: anyhow::Error = lock_refused(
+        "set the mode of config lock",
+        Path::new("/etc/purge-warden/.warden-config.lock"),
+        &eperm,
+    )
+    .into();
+    assert_eq!(
+        format!("{err}"),
+        format!("set the mode of config lock /etc/purge-warden/.warden-config.lock: {eperm}")
+    );
+    assert_eq!(client_text(&err).as_deref(), Some(refused));
+
+    // The master appears while it is captured, or while the writer opens
+    // its side lock.
+    for (event, step, race) in [
+        (
+            TestEvent::BeforeMasterCapture,
+            "capture config master",
+            "between identity verification and capture",
+        ),
+        (
+            TestEvent::BeforeDataOpen,
+            "lock config master",
+            "while acquiring the side lock",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let master = dir.path().join("config.toml");
+        let identity = ConfigTreeIdentity::resolve(&master).unwrap();
+        drop(acquire_for_write(&master).unwrap());
+        let created = master.clone();
+        let err = with_test_hook(
+            move |seen| {
+                if seen == event && !created.exists() {
+                    fs::write(&created, "").unwrap();
+                }
+            },
+            || acquire_for_write(&master).unwrap_err(),
+        );
+        assert_eq!(
+            format!("{err}"),
+            format!(
+                "{step} {}: canonical master changed {race}",
+                identity.canonical_master.display()
+            )
+        );
+        assert_eq!(client_text(&err).as_deref(), Some(refused));
+    }
+}
+
+#[test]
+fn a_config_directory_the_lock_cannot_open_names_its_path_and_reason() {
+    let unavailable =
+        "the config directory cannot be opened; see the daemon log; nothing was written";
+
+    // A reader does not create a missing config directory.
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("missing/config.toml");
+    let identity = ConfigTreeIdentity::resolve(&master).unwrap();
+    let expected = format!(
+        "open config directory {} without following symlinks: {}",
+        identity.root.display(),
+        io::Error::from_raw_os_error(libc::ENOENT)
+    );
+    let err = acquire_for_read(&master).unwrap_err();
+    assert_eq!(format!("{err}"), expected);
+    assert_eq!(client_text(&err).as_deref(), Some(unavailable));
+    // The helper's other callers get the same text, once, and keep the io kind.
+    let err = identity.open_root(false).unwrap_err();
+    assert_eq!(format!("{err}"), expected);
+    assert_eq!(format!("{err:#}"), expected);
+    assert_eq!(
+        err.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::NotFound)
+    );
+
+    // A writer must create the directory, but its parent is not writable.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("root/config.toml");
+    let identity = ConfigTreeIdentity::resolve(&master).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let err = acquire_for_write(&master).unwrap_err();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        format!("{err}"),
+        format!(
+            "create config directory {}: {}",
+            identity.root.display(),
+            io::Error::from_raw_os_error(libc::EACCES)
+        )
+    );
+    assert_eq!(client_text(&err).as_deref(), Some(unavailable));
+}
+
+#[test]
+fn a_master_the_lock_cannot_resolve_names_the_step_and_its_path() {
+    let unavailable =
+        "the config directory cannot be opened; see the daemon log; nothing was written";
+
+    // A parent of the master is a regular file.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("file"), "").unwrap();
+    let master = dir.path().join("file/config.toml");
+    let err = acquire_for_read(&master).unwrap_err();
+    let shown = format!("{err}");
+    assert!(
+        shown.starts_with(&format!("resolve config master {}: ", master.display()))
+            && shown.ends_with(&io::Error::from_raw_os_error(libc::ENOTDIR).to_string()),
+        "{shown}"
+    );
+    assert_eq!(client_text(&err).as_deref(), Some(unavailable));
+
+    // The working directory is gone. The thread gets its own, so the other
+    // tests keep theirs.
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("config.toml");
+    let joined = std::thread::spawn(move || {
+        if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
+            // A seccomp filter, as in a container, may refuse it.
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            return None;
+        }
+        let gone = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(gone.path()).unwrap();
+        drop(gone);
+        let relative = Path::new("config.toml");
+        let locks = [
+            acquire_for_read(&master).unwrap_err(),
+            acquire_for_write(&master).unwrap_err(),
+        ]
+        .map(|err| (format!("{err}"), client_text(&err)));
+        let shared = [
+            ConfigTreeIdentity::resolve(relative).unwrap_err(),
+            resolve_path(relative).unwrap_err(),
+        ]
+        .map(|err| {
+            (
+                format!("{err:#}"),
+                err.downcast_ref::<io::Error>().map(io::Error::kind),
+            )
+        });
+        Some((locks, shared))
+    })
+    .join()
+    .unwrap();
+    let Some((locks, shared)) = joined else {
+        return;
+    };
+    let master = dir.path().join("config.toml");
+    let enoent = io::Error::from_raw_os_error(libc::ENOENT);
+    for (shown, client) in locks {
+        assert_eq!(
+            shown,
+            format!(
+                "read the current directory to resolve config master {}: {enoent}",
+                master.display()
+            )
+        );
+        assert_eq!(client.as_deref(), Some(unavailable));
+    }
+    // The shared resolvers gain the step and keep the io kind.
+    for (shown, kind) in shared {
+        assert_eq!(shown, format!("read the current directory: {enoent}"));
+        assert_eq!(kind, Some(io::ErrorKind::NotFound));
+    }
+}
+
+#[test]
+fn a_guard_check_of_another_master_spelling_names_its_step_and_path() {
+    let refused =
+        "the config lock failed its safety check; see the daemon log; nothing was written";
+    let unavailable =
+        "the config directory cannot be opened; see the daemon log; nothing was written";
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("config.toml");
+    fs::write(dir.path().join("file"), "").unwrap();
+    let unresolvable = dir.path().join("file/config.toml");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = elsewhere.path().join("config.toml");
+
+    let write = acquire_for_write(&master).unwrap();
+    let canonical = write.canonical_master().to_path_buf();
+    let mut errors = vec![(
+        write.verify_master(&other).unwrap_err(),
+        write.verify_master(&unresolvable).unwrap_err(),
+    )];
+    drop(write);
+    let read = acquire_for_read(&master).unwrap();
+    errors.push((
+        read.verify_master(&other).unwrap_err(),
+        read.verify_master(&unresolvable).unwrap_err(),
+    ));
+    for (foreign, unresolved) in errors {
+        assert_eq!(
+            format!("{foreign}"),
+            format!(
+                "config guard belongs to {}, not {}",
+                canonical.display(),
+                other.display()
+            )
+        );
+        assert_eq!(client_text(&foreign).as_deref(), Some(refused));
+        assert_eq!(
+            format!("{unresolved}"),
+            format!(
+                "resolve config master {}: {}",
+                unresolvable.display(),
+                io::Error::from_raw_os_error(libc::ENOTDIR)
+            )
+        );
+        assert_eq!(client_text(&unresolved).as_deref(), Some(unavailable));
+        // The loader still reads the OS error number.
+        assert_eq!(
+            unresolved
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::ENOTDIR)
+        );
+    }
+}
+
+#[test]
+fn a_config_root_swapped_before_its_open_is_a_safety_refusal() {
+    // The root is replaced while the writer waits for its flock, so the
+    // writer's reopen of the root finds another directory.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let master = root.join("config.toml");
+    let anchor = ConfigTreeIdentity::resolve(&master).unwrap().anchor;
+    let mut holder = Some(acquire_for_read(&master).unwrap());
+    let aside = dir.path().join("old");
+    let err = with_test_hook(
+        move |event| {
+            if event == TestEvent::Contended {
+                if let Some(holder) = holder.take() {
+                    fs::rename(&root, &aside).unwrap();
+                    fs::create_dir(&root).unwrap();
+                    drop(holder);
+                }
+            }
+        },
+        || acquire_for_write(&master).unwrap_err(),
+    );
+    assert_eq!(
+        format!("{err}"),
+        format!(
+            "config root changed while acquiring its lock: {}",
+            anchor.display()
+        )
+    );
+    assert_eq!(
+        client_text(&err).as_deref(),
+        Some("the config lock failed its safety check; see the daemon log; nothing was written")
+    );
+}
+
+#[test]
+fn a_short_migration_wait_answers_with_a_lock_error_at_its_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("config.toml");
+    let holder = acquire_for_write(&master).unwrap();
+    let started = Instant::now();
+    let error = acquire_for_migration_within(&master, Duration::ZERO).unwrap_err();
+    assert!(client_text(&error).is_some(), "{error:#}");
+    let waited = acquire_for_migration_within(&master, Duration::from_millis(200)).unwrap_err();
+    assert!(client_text(&waited).is_some(), "{waited:#}");
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    drop(holder);
+    assert!(acquire_for_migration_within(&master, Duration::ZERO).is_ok());
 }

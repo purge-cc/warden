@@ -11,7 +11,7 @@
 //! That placement is enforced by a source lint, not by the doctests below,
 //! which cannot see a module boundary; see their corrected doc comment for why.
 //!
-//! See `_docs/features/boot_list_persistence.md` §2.4 for why the gate is
+//! See the design notes §2.4 for why the gate is
 //! one-way, why it is seeded in `start.rs` rather than in the manager, and
 //! why the hot-path load is `Relaxed`.
 

@@ -358,7 +358,7 @@ fn field_hint(draft: &NodeDraft, index: usize) -> &'static str {
         _ => "Default 8053; change only when the destination uses another Nodes HTTPS port",
     }
 }
-fn phase_label(phase: NodeOperationPhase) -> &'static str {
+pub(crate) fn phase_label(phase: NodeOperationPhase) -> &'static str {
     match phase {
         NodeOperationPhase::Prepared => "prepared",
         NodeOperationPhase::ApplyingPrimary => "applying primary",

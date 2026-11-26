@@ -73,6 +73,7 @@ async fn spawn_fixture() -> Fixture {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -94,7 +95,7 @@ async fn spawn_fixture() -> Fixture {
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             purge_warden::ipc::socket_server::ListManagerEndpoint::EmptyStable,
         )),
@@ -107,6 +108,9 @@ async fn spawn_fixture() -> Fixture {
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     };
 
     let handle = spawn_ipc_server(socket_path.clone(), Arc::new(state))
@@ -372,3 +376,205 @@ async fn roundtrip_remove_clears_named_map() {
         "default profile must not be collateral damage. Master content:\n{toml}",
     );
 }
+
+/// A line diff over the longest common subsequence; each hunk names its
+/// first line in the new master.
+fn line_diff(out: &mut String, before: &str, after: &str) {
+    if before == after {
+        return;
+    }
+    let old: Vec<&str> = before.split_inclusive('\n').collect();
+    let new: Vec<&str> = after.split_inclusive('\n').collect();
+    let mut common = vec![vec![0usize; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            common[i][j] = if old[i] == new[j] {
+                common[i + 1][j + 1] + 1
+            } else {
+                common[i + 1][j].max(common[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut in_hunk) = (0, 0, false);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i] == new[j] {
+            (i, j, in_hunk) = (i + 1, j + 1, false);
+            continue;
+        }
+        if !in_hunk {
+            out.push_str(&format!("master @@ line {}\n", j + 1));
+            in_hunk = true;
+        }
+        if i < old.len() && (j == new.len() || common[i + 1][j] >= common[i][j + 1]) {
+            out.push_str(&format!("-{}\n", old[i].trim_end_matches('\n')));
+            i += 1;
+        } else {
+            out.push_str(&format!("+{}\n", new[j].trim_end_matches('\n')));
+            j += 1;
+        }
+    }
+}
+
+/// Pins the reply and the master bytes of every IPC policy write, so a
+/// handler that moves onto a shared stage function keeps both. To print
+/// the transcript instead of comparing it, set `WARDEN_PIN_PRINT=1`.
+#[tokio::test]
+async fn ipc_writes_pin_replies_and_master_diffs() {
+    let fx = spawn_fixture().await;
+    let token = Some(fx.token.clone());
+    let steps = vec![
+        IpcCommand::ProfileCreate {
+            id: "kids".into(),
+            display_name: "Kids".into(),
+            token: token.clone(),
+        },
+        IpcCommand::ProfileUpdate {
+            id: "kids".into(),
+            patch: ProfileUpdatePatch {
+                display_name: Some("Kids room".into()),
+                blocked_ttl_secs: Some(Some(120)),
+                ..Default::default()
+            },
+            token: token.clone(),
+        },
+        IpcCommand::DeviceAdd {
+            client: purge_warden::config::settings::ClientConfig {
+                name: "tv".into(),
+                ip: "192.0.2.20".parse().unwrap(),
+                mac: Some("02:00:00:00:00:20".into()),
+                mac_aliases: vec![],
+                profile: "kids".into(),
+                owner: None,
+                device_type: Some("TV".into()),
+                department: None,
+                group: None,
+                notes: None,
+            },
+            token: token.clone(),
+        },
+        IpcCommand::DeviceUpdate {
+            name: "tv".into(),
+            patch: purge_warden::ipc::protocol::DevicePatch {
+                ip: Some("192.0.2.21".parse().unwrap()),
+                profile: Some("default".into()),
+                ..Default::default()
+            },
+            token: token.clone(),
+        },
+        IpcCommand::DevicePromote {
+            ip: "192.0.2.30".parse().unwrap(),
+            name: "phone".into(),
+            profile: "default".into(),
+            owner: None,
+            device_type: None,
+            department: None,
+            token: token.clone(),
+        },
+        IpcCommand::TrackingConfigUpdate {
+            patch: purge_warden::ipc::protocol::TrackingPatch {
+                query_log_enabled: Some(false),
+                retention_days: Some(7),
+                log_mode: None,
+            },
+            token: token.clone(),
+        },
+        IpcCommand::DeviceRemove {
+            name: "tv".into(),
+            token: token.clone(),
+        },
+        IpcCommand::ProfileDelete {
+            id: "default".into(),
+            token: token.clone(),
+        },
+        IpcCommand::ProfileDelete {
+            id: "kids".into(),
+            token: token.clone(),
+        },
+    ];
+    let mut actual = String::new();
+    for cmd in steps {
+        let before = read_master(&fx);
+        let verb = format!("{cmd:?}");
+        let verb = verb.split([' ', '{']).next().unwrap_or_default();
+        let reply = socket_client::send_command(&fx.socket_path, &cmd)
+            .await
+            .expect("send_command");
+        actual.push_str(&format!("> {verb}\n"));
+        match reply {
+            IpcResponse::Ok { message } => actual.push_str(&format!("< ok: {message}\n")),
+            IpcResponse::Error { message } => actual.push_str(&format!("< error: {message}\n")),
+            other => actual.push_str(&format!("< {other:?}\n")),
+        }
+        line_diff(&mut actual, &before, &read_master(&fx));
+    }
+    let actual = actual.replace(&fx._tmp.path().display().to_string(), "$ROOT");
+    if std::env::var_os("WARDEN_PIN_PRINT").is_some() {
+        println!(">>> ipc_writes\n{actual}<<< ipc_writes");
+        return;
+    }
+    assert_eq!(actual, IPC_WRITES, "the pinned IPC transcript changed");
+}
+
+const IPC_WRITES: &str = r#"> ProfileCreate
+< ok: created profile "kids"
+master @@ line 9
++[profiles.kids]
++display_name = "Kids"
++
+> ProfileUpdate
+< ok: updated profile "kids"
+master @@ line 10
+-display_name = "Kids"
++display_name = "Kids room"
++blocked_ttl_secs = 120
+> DeviceAdd
+< ok: added client "tv" (192.0.2.20)
+master @@ line 15
++
++[[devices]]
++device_type = "TV"
++display_name = "tv"
++id = "tv"
++ip = "192.0.2.20"
++mac = "02:00:00:00:00:20"
++profile = "kids"
+> DeviceUpdate
+< ok: updated client "tv"
+master @@ line 20
+-ip = "192.0.2.20"
++ip = "192.0.2.21"
+master @@ line 22
+-profile = "kids"
++profile = "default"
+> DevicePromote
+< error: no profile resolver wired into this daemon — promote needs access to the live ARP table to pin a MAC, and that lives on the resolver. Restart the daemon via `warden --config <path> start`.
+> TrackingConfigUpdate
+< ok: tracking config updated
+master @@ line 23
++
++[tracking]
++query_log_enabled = false
++retention_days = 7
+> DeviceRemove
+< ok: removed client "tv"
+master @@ line 2
++devices= []
+master @@ line 17
+-[[devices]]
+-device_type = "TV"
+-display_name = "tv"
+-id = "tv"
+-ip = "192.0.2.21"
+-mac = "02:00:00:00:00:20"
+-profile = "default"
+-
+> ProfileDelete
+< error: the change would leave the configuration invalid; see daemon log for the validator's full report. The change was NOT saved — the original file is unchanged.
+> ProfileDelete
+< ok: removed profile "kids"
+master @@ line 10
+-[profiles.kids]
+-display_name = "Kids room"
+-blocked_ttl_secs = 120
+-
+"#;

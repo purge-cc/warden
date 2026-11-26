@@ -2,16 +2,19 @@ use super::dto::*;
 use super::error::{ErrorCode, OperatorRulesError as Error};
 use super::plan;
 use crate::config::{
+    audit::UorAuditReplication,
     custom_list::PackOverlay,
     loader::{self, GuardedLoadFailure, LoadedConfigV5, LoaderOverlay},
     policy_revision::{
         self, PolicyMemberKind, PolicyMemberState, PolicyRevisionInventory, PolicyRevisionSnapshot,
     },
     policy_transaction::{
-        self, BaseReceipt, Persistence, PrepareOutcome, ReceiptStore, TransactionRequest,
+        self, BaseReceipt, Persistence, PreIntentRefusal, PrepareOutcome, ReceiptStore,
+        TransactionRequest,
     },
     write_lock,
 };
+use crate::policy_write::{ApprovalGuard, PlanView, PolicyOp};
 use base64::Engine;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -213,6 +216,16 @@ impl OperatorRulesService {
         })
     }
 
+    /// What an agent may read of the config, from one load: the profiles,
+    /// groups and labels, and by kind the subnets, schedules, local DNS
+    /// records, rewrites and the security and tracking settings.
+    pub fn policy_objects(&self) -> Result<super::PolicyObjects, Error> {
+        self.with_read(|_, snapshot, loaded| {
+            let revision = snapshot.revision().to_string();
+            Ok(super::policy_objects::build(&loaded.config, &revision))
+        })
+    }
+
     pub fn read(&self, request: PageRequest, limits: TransportLimits) -> Result<ListPage, Error> {
         self.with_read(|_, snapshot, loaded| {
             let revision = snapshot.revision().to_string();
@@ -375,8 +388,29 @@ impl OperatorRulesService {
     }
 
     pub fn plan(&self, request: &BatchRequest, limits: TransportLimits) -> Result<Plan, Error> {
+        self.plan_with(request, None, limits, |_| ())
+            .map(|(plan, ())| plan)
+    }
+
+    /// The current config revision, read without the write lock.
+    pub(crate) fn config_revision(&self) -> Result<String, Error> {
+        self.with_read(|_, snapshot, _| Ok(snapshot.revision().to_string()))
+    }
+
+    /// [`Self::plan`] with the operations of a policy plan, when given,
+    /// staged in place of the operations of `request`; those are then only
+    /// its custom list operations. `staged` sees the plan with the trees
+    /// before and after it under the read guard, so what it derives from
+    /// them matches the revision the plan binds to.
+    pub(crate) fn plan_with<T>(
+        &self,
+        request: &BatchRequest,
+        ops: Option<&[PolicyOp]>,
+        limits: TransportLimits,
+        staged: impl FnOnce(&PlanView<'_>) -> T,
+    ) -> Result<(Plan, T), Error> {
         self.with_read(|guard, snapshot, loaded| {
-            let mut candidate = plan::build(request, snapshot, loaded, limits)?;
+            let mut candidate = plan::build(request, ops, snapshot, loaded, limits)?;
             let (toml, packs) =
                 overlays(guard.tree_io(), snapshot.inventory(), &candidate.inventory)?;
             let validated = loader::load_config_v5_with_policy_overlays_under_service_read_guard(
@@ -388,6 +422,12 @@ impl OperatorRulesService {
             )
             .map_err(guarded_load_error)?;
             validate_closed(&candidate.inventory, &validated)?;
+            preflight_sources(
+                &loaded.master_path,
+                snapshot.inventory(),
+                &candidate.inventory,
+                &validated,
+            )?;
             let semantic = super::diff_policy_inventories(
                 snapshot.inventory(),
                 &loaded.config,
@@ -400,7 +440,13 @@ impl OperatorRulesService {
                 &semantic,
                 request.expected_plan_hash.as_deref(),
             )?;
-            Ok(candidate.plan)
+            let derived = staged(&PlanView {
+                operations: ops.unwrap_or(&[]),
+                rules: &candidate.plan,
+                before: loaded,
+                after: &validated,
+            });
+            Ok((candidate.plan, derived))
         })
     }
 
@@ -411,13 +457,36 @@ impl OperatorRulesService {
         limits: TransportLimits,
         on_prepared: impl FnOnce(&Receipt),
     ) -> Result<Receipt, Error> {
-        plan::validate_request(request, limits)?;
+        self.apply_bound(actor, request, None, None, limits, None, on_prepared)
+    }
+
+    /// [`Self::apply_with_prepared`] with `binding`, when given, as the
+    /// transaction payload in place of the request digest. An agent plan
+    /// binds its receipt to its plan hash and tier this way; a replay of the
+    /// same key must carry the same binding. `ops` rebuild the plan as in
+    /// [`Self::plan_with`]. `admit`, when given, reads the tree loaded under
+    /// the write lock before the plan stages on it, and may refuse it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_bound(
+        &self,
+        actor: &Actor,
+        request: &BatchRequest,
+        ops: Option<&[PolicyOp]>,
+        binding: Option<&[u8]>,
+        limits: TransportLimits,
+        admit: Option<&ApprovalGuard>,
+        on_prepared: impl FnOnce(&Receipt),
+    ) -> Result<Receipt, Error> {
+        plan::validate_request(request, ops, limits)?;
         validate_actor(actor)?;
         let guard = write_lock::acquire_for_migration(&self.master).map_err(Error::storage)?;
         let data = crate::config::state_dir::open_for_migration(&guard).map_err(Error::storage)?;
         let receipts = ReceiptStore::open(&data, &guard).map_err(Error::storage)?;
         recover_before_service_access(&guard, &receipts)?;
-        let payload = transaction_payload(request)?;
+        let payload = match binding {
+            Some(binding) => binding.to_vec(),
+            None => transaction_payload(request)?,
+        };
         if let Some(receipt) = policy_transaction::lookup_receipt(
             &guard,
             &receipts,
@@ -426,10 +495,19 @@ impl OperatorRulesService {
         )
         .map_err(Error::storage)?
         {
-            return verified_replay(request, receipt);
+            return match binding {
+                None => verified_replay(request, receipt),
+                Some(_) if receipt.payload_hash == plan::digest(&payload) => {
+                    Ok(public_receipt(receipt))
+                }
+                Some(_) => Err(Error::new(
+                    ErrorCode::IdempotencyConflict,
+                    "request_id was already used with a different plan",
+                )),
+            };
         }
         let now = OffsetDateTime::now_utc();
-        let loaded = loader::load_config_v5_with_policy_overlays_under_service_migration_guard(
+        let first = loader::load_config_v5_with_policy_overlays_under_service_migration_guard(
             &guard,
             guard.canonical_master(),
             now,
@@ -438,8 +516,10 @@ impl OperatorRulesService {
         )
         .map_err(guarded_load_error)?;
         let (snapshot, loaded) =
-            policy_revision::capture_coherent_loaded_v5_under_migration_guard(&guard, &loaded, now)
+            policy_revision::capture_coherent_loaded_v5_under_migration_guard(&guard, &first, now)
                 .map_err(policy_revision_error)?;
+        // The capture returned its own reparse; free the first load now.
+        drop(first);
         plan::primary_only(&loaded)?;
         #[cfg(feature = "cluster")]
         if !crate::cluster::lifecycle::policy_edit_allowed_under_migration_guard(&guard)
@@ -450,7 +530,12 @@ impl OperatorRulesService {
                 "node transition is pending; policy editing is temporarily locked",
             ));
         }
-        let mut candidate = plan::build(request, &snapshot, &loaded, limits)?;
+        // An approval re-checks on the tree read from disk under this lock,
+        // so a change that no reload applied, such as a revoke, still counts.
+        if let Some(admit) = admit {
+            admit(&loaded)?;
+        }
+        let mut candidate = plan::build(request, ops, &snapshot, &loaded, limits)?;
         let (toml, packs) = overlays(guard.tree_io(), snapshot.inventory(), &candidate.inventory)?;
         let validated = loader::load_config_v5_with_policy_overlays_under_service_migration_guard(
             &guard,
@@ -461,6 +546,12 @@ impl OperatorRulesService {
         )
         .map_err(guarded_load_error)?;
         validate_closed(&candidate.inventory, &validated)?;
+        preflight_sources(
+            guard.canonical_master(),
+            snapshot.inventory(),
+            &candidate.inventory,
+            &validated,
+        )?;
         let semantic = super::diff_policy_inventories(
             snapshot.inventory(),
             &loaded.config,
@@ -541,7 +632,13 @@ impl OperatorRulesService {
                 semantic: policy_transaction::ReceiptSemanticContext {
                     before_policy_hash: Some(candidate.plan.base_operator_policy_hash.clone()),
                     after_policy_hash: Some(candidate.plan.candidate_operator_policy_hash.clone()),
-                    audit: receipt_audit_context(&candidate.plan),
+                    // A policy plan counts its entity operations too; the
+                    // plan request holds only its custom list operations.
+                    audit: policy_transaction::ReceiptAuditContext {
+                        operations: u32::try_from(ops.map_or(request.operations.len(), <[_]>::len))
+                            .unwrap_or(u32::MAX),
+                        ..receipt_audit_context(&candidate.plan)
+                    },
                 },
                 operation_manifest,
             },
@@ -670,7 +767,7 @@ impl OperatorRulesService {
         request: &BatchRequest,
         limits: TransportLimits,
     ) -> Result<Option<Receipt>, Error> {
-        plan::validate_request(request, limits)?;
+        plan::validate_request(request, None, limits)?;
         validate_actor(actor)?;
         let guard = write_lock::acquire_for_migration(&self.master).map_err(Error::storage)?;
         let data = crate::config::state_dir::open_for_migration(&guard).map_err(Error::storage)?;
@@ -742,13 +839,7 @@ impl OperatorRulesService {
             return Ok(public_receipt(base));
         }
         let event = audit_event(&base);
-        let audit_path = crate::config::state_dir::for_config_parent(
-            self.master
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(".")),
-        )
-        .join(crate::config::audit::AUDIT_DIR_NAME)
-        .join(crate::config::audit::AUDIT_FILE_NAME);
+        let audit_path = crate::config::audit::audit_log_path_of_master(&self.master);
         let delivery = crate::config::audit::AuditWriter::open(audit_path)
             .and_then(|writer| writer.operator_rules_sink())
             .map_err(|error| error.to_string())
@@ -862,7 +953,7 @@ impl OperatorRulesService {
         validate_actor(actor)?;
         if request_id.is_empty()
             || request_id.len() > 128
-            || request_id.chars().any(char::is_control)
+            || crate::tui::text::terminal_safe(request_id) != request_id
         {
             return Err(Error::new(
                 ErrorCode::InvalidRequest,
@@ -969,7 +1060,7 @@ impl OperatorRulesService {
     ) -> Result<T, Error> {
         let guard = write_lock::acquire_for_read(&self.master).map_err(Error::storage)?;
         let now = OffsetDateTime::now_utc();
-        let loaded = loader::load_config_v5_with_policy_overlays_under_service_read_guard(
+        let first = loader::load_config_v5_with_policy_overlays_under_service_read_guard(
             &guard,
             &self.master,
             now,
@@ -978,8 +1069,10 @@ impl OperatorRulesService {
         )
         .map_err(guarded_load_error)?;
         let (snapshot, loaded) =
-            policy_revision::capture_coherent_loaded_v5_under_read_guard(&guard, &loaded, now)
+            policy_revision::capture_coherent_loaded_v5_under_read_guard(&guard, &first, now)
                 .map_err(policy_revision_error)?;
+        // The capture returned its own reparse; free the first load now.
+        drop(first);
         read(&guard, &snapshot, &loaded)
     }
 
@@ -1008,6 +1101,362 @@ impl OperatorRulesService {
         .map_err(budget_error)?;
         VerifiedPolicyCandidate::compile(revision, policy_hash, config, pack_bodies, &admission)
             .map_err(target_v5_error)
+    }
+
+    /// [`Self::plan`] for a candidate that `stage` builds from the current
+    /// tree under the write lock, after recovery: a restore reads its point
+    /// there. The plan bases on the tree `stage` saw; `staged` sees it as in
+    /// [`Self::plan_with`], with no operations.
+    pub(crate) fn plan_staged<T>(
+        &self,
+        request: &BatchRequest,
+        stage: impl FnOnce(
+            &write_lock::MigrationWriteLock,
+            &ReceiptStore,
+            &PolicyRevisionSnapshot,
+            &LoadedConfigV5,
+        ) -> Result<
+            (PolicyRevisionInventory, BTreeSet<String>, BTreeSet<String>),
+            Error,
+        >,
+        staged: impl FnOnce(&PlanView<'_>) -> T,
+    ) -> Result<(Plan, T), Error> {
+        let guard = write_lock::acquire_for_migration(&self.master).map_err(Error::storage)?;
+        let data = crate::config::state_dir::open_for_migration(&guard).map_err(Error::storage)?;
+        let receipts = ReceiptStore::open(&data, &guard).map_err(Error::storage)?;
+        recover_before_service_access(&guard, &receipts)?;
+        let now = OffsetDateTime::now_utc();
+        let (_, loaded, candidate, validated) =
+            self.stage_candidate(&guard, &receipts, request, now, stage)?;
+        let derived = staged(&PlanView {
+            operations: &[],
+            rules: &candidate.plan,
+            before: &loaded,
+            after: &validated,
+        });
+        Ok((candidate.plan, derived))
+    }
+
+    /// [`Self::apply_bound`] for a candidate that `stage` builds as in
+    /// [`Self::plan_staged`], with `binding` as the transaction payload.
+    /// `restores` is the actor and request id of the point this write
+    /// restores: agent eviction never takes it.
+    // shortcut: a copy of the apply_bound tail with the stage in place of
+    // plan::build; fold apply_bound into this when service.rs opens for edits.
+    pub(crate) fn apply_staged(
+        &self,
+        actor: &Actor,
+        request: &BatchRequest,
+        binding: &[u8],
+        restores: (&str, &str),
+        stage: impl FnOnce(
+            &write_lock::MigrationWriteLock,
+            &ReceiptStore,
+            &PolicyRevisionSnapshot,
+            &LoadedConfigV5,
+        ) -> Result<
+            (PolicyRevisionInventory, BTreeSet<String>, BTreeSet<String>),
+            Error,
+        >,
+        on_prepared: impl FnOnce(&Receipt),
+    ) -> Result<Receipt, Error> {
+        validate_actor(actor)?;
+        let guard = write_lock::acquire_for_migration(&self.master).map_err(Error::storage)?;
+        let data = crate::config::state_dir::open_for_migration(&guard).map_err(Error::storage)?;
+        let receipts = ReceiptStore::open(&data, &guard).map_err(Error::storage)?;
+        recover_before_service_access(&guard, &receipts)?;
+        if let Some(receipt) = policy_transaction::lookup_receipt(
+            &guard,
+            &receipts,
+            &actor.identity,
+            &request.request_id,
+        )
+        .map_err(Error::storage)?
+        {
+            if receipt.payload_hash != plan::digest(binding) {
+                return Err(Error::new(
+                    ErrorCode::IdempotencyConflict,
+                    "request_id was already used with a different plan",
+                ));
+            }
+            return Ok(public_receipt(receipt));
+        }
+        #[cfg(feature = "cluster")]
+        if !crate::cluster::lifecycle::policy_edit_allowed_under_migration_guard(&guard)
+            .map_err(Error::storage)?
+        {
+            return Err(Error::new(
+                ErrorCode::PolicyOwnedByPrimary,
+                "node transition is pending; policy editing is temporarily locked",
+            ));
+        }
+        let now = OffsetDateTime::now_utc();
+        #[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
+        let (snapshot, loaded, candidate, validated) =
+            self.stage_candidate(&guard, &receipts, request, now, stage)?;
+        let verified_candidate = candidate.plan.changed.then(|| {
+            self.compile_candidate(
+                candidate.inventory.revision().to_string(),
+                candidate.plan.candidate_operator_policy_hash.clone(),
+                &validated.config,
+                &validated.pack_bodies,
+            )
+        });
+        let verified_candidate = verified_candidate.transpose()?;
+        let transaction = TransactionRequest {
+            request_id: request.request_id.clone(),
+            actor: actor.identity.clone(),
+            origin: actor.origin.clone(),
+            operation: "operator_rules.batch.v1".into(),
+            payload: binding.to_vec(),
+            expected_revision: snapshot.revision(),
+            source_schema: 5,
+            target_schema: 5,
+        };
+        #[cfg(feature = "cluster")]
+        let publication = if loaded.config.cluster.enabled
+            && loaded.config.cluster.role == crate::config::schema::ClusterRole::Primary
+            && candidate.plan.changed
+        {
+            let snapshot_for_publication =
+                crate::cluster::artifact::PolicySnapshot::from_verified_candidate(
+                    verified_candidate
+                        .as_ref()
+                        .expect("changed primary candidate was compiled"),
+                )
+                .map_err(Error::storage)?;
+            Some(
+                crate::cluster::publisher::reserve(
+                    &guard,
+                    &receipts,
+                    &snapshot_for_publication,
+                    &transaction,
+                    snapshot.inventory(),
+                    &candidate.inventory,
+                )
+                .map_err(Error::storage)?,
+            )
+        } else {
+            None
+        };
+        #[cfg(feature = "cluster")]
+        let operation_manifest = publication
+            .as_ref()
+            .map(|intent| intent.binding.operation_manifest())
+            .transpose()
+            .map_err(Error::storage)?;
+        #[cfg(not(feature = "cluster"))]
+        let operation_manifest = None;
+        let mut initial = None;
+        let prepared_result = policy_transaction::prepare_with_hook(
+            &guard,
+            &receipts,
+            &transaction,
+            policy_transaction::PolicyRevisionTransition::new(
+                snapshot.inventory(),
+                &candidate.inventory,
+            )
+            .with_verified_candidate(verified_candidate.as_deref())
+            .restoring(restores.0, restores.1),
+            policy_transaction::ReceiptPreparationContext {
+                operator_plan_hash: Some(&candidate.plan.plan_hash),
+                semantic: policy_transaction::ReceiptSemanticContext {
+                    before_policy_hash: Some(candidate.plan.base_operator_policy_hash.clone()),
+                    after_policy_hash: Some(candidate.plan.candidate_operator_policy_hash.clone()),
+                    // A staged write is one operation.
+                    audit: policy_transaction::ReceiptAuditContext {
+                        operations: 1,
+                        ..receipt_audit_context(&candidate.plan)
+                    },
+                },
+                operation_manifest,
+            },
+            || {
+                #[cfg(test)]
+                if let Some(before_failure) = FAIL_PREPARATION.with(|fail| fail.borrow_mut().take())
+                {
+                    before_failure();
+                    anyhow::bail!("injected prepare validation failure");
+                }
+                Ok(())
+            },
+            |base| {
+                let receipt = public_receipt(base.clone());
+                on_prepared(&receipt);
+                initial = Some(receipt);
+            },
+        );
+        let recover =
+            || recover_failed_transaction(&guard, &receipts, &actor.identity, &request.request_id);
+        let prepared = match prepared_result {
+            Ok(prepared) => prepared,
+            Err(error) => return failure_receipt("prepare", &error, initial, recover()),
+        };
+        let receipt = match prepared {
+            PrepareOutcome::Replay(receipt) => return Ok(public_receipt(*receipt)),
+            PrepareOutcome::Prepared(prepared) => match prepared.commit() {
+                Ok(receipt) => receipt,
+                Err(error) => return failure_receipt("commit", &error, initial, recover()),
+            },
+        };
+        if receipt.persistence != Persistence::Committed || receipt.rollback_restored {
+            let failure = anyhow::anyhow!(receipt.failure.clone().unwrap_or_else(|| format!(
+                "policy transaction returned {:?}",
+                receipt.persistence
+            )));
+            return failure_receipt("commit", &failure, Some(public_receipt(receipt)), recover());
+        }
+        let candidate_cache_error = match (&self.runtime, &verified_candidate) {
+            (Some(runtime), Some(candidate)) => {
+                runtime.remember_candidate(Arc::clone(candidate)).err()
+            }
+            _ => None,
+        };
+        #[cfg(feature = "cluster")]
+        let publication_error = publication
+            .as_ref()
+            .and_then(|intent| crate::cluster::publisher::finalize(&guard, intent, &receipt).err());
+        let mut receipt = public_receipt(receipt);
+        if let Some(error) = candidate_cache_error {
+            receipt.diagnostics.push(bounded_diagnostic(format!(
+                "ActivationCandidateUnavailable: committed policy will be recompiled during reload: {error:#}"
+            )));
+        }
+        #[cfg(feature = "cluster")]
+        if let Some(error) = publication_error {
+            receipt.diagnostics.push(bounded_diagnostic(format!(
+                "ArtifactPublicationPending: committed policy awaits publication recovery: {error:#}"
+            )));
+        }
+        Ok(receipt)
+    }
+
+    /// Stage the candidate of `stage` under `guard`: the snapshot it bases
+    /// on, the loaded tree, the candidate with its plan, and the candidate
+    /// as the loader validated it. A request with an expected revision
+    /// refuses any other tree, after `stage`, so the refusals of the stage
+    /// name what changed; one without bases on the current tree.
+    fn stage_candidate(
+        &self,
+        guard: &write_lock::MigrationWriteLock,
+        receipts: &ReceiptStore,
+        request: &BatchRequest,
+        now: OffsetDateTime,
+        stage: impl FnOnce(
+            &write_lock::MigrationWriteLock,
+            &ReceiptStore,
+            &PolicyRevisionSnapshot,
+            &LoadedConfigV5,
+        ) -> Result<
+            (PolicyRevisionInventory, BTreeSet<String>, BTreeSet<String>),
+            Error,
+        >,
+    ) -> Result<
+        (
+            PolicyRevisionSnapshot,
+            LoadedConfigV5,
+            plan::Candidate,
+            LoadedConfigV5,
+        ),
+        Error,
+    > {
+        let loaded = loader::load_config_v5_with_policy_overlays_under_service_migration_guard(
+            guard,
+            guard.canonical_master(),
+            now,
+            None,
+            None,
+        )
+        .map_err(guarded_load_error)?;
+        let (snapshot, loaded) =
+            policy_revision::capture_coherent_loaded_v5_under_migration_guard(guard, &loaded, now)
+                .map_err(policy_revision_error)?;
+        plan::primary_only(&loaded)?;
+        let (inventory, profiles, recipients) = stage(guard, receipts, &snapshot, &loaded)?;
+        let base = snapshot.revision().to_string();
+        let mut request = request.clone();
+        let expected_plan_hash = request.expected_plan_hash.take();
+        if request.expected_config_revision.is_empty() {
+            request.expected_config_revision.clone_from(&base);
+        }
+        if request.expected_config_revision != base {
+            return Err(Error::new(
+                ErrorCode::RevisionConflict,
+                "configuration changed; read and plan again",
+            ));
+        }
+        fn states(
+            inventory: &PolicyRevisionInventory,
+        ) -> std::collections::BTreeMap<&std::path::Path, &PolicyMemberState> {
+            let members = inventory.members().iter();
+            members
+                .map(|member| (member.path(), member.state()))
+                .collect()
+        }
+        let (old, new) = (states(snapshot.inventory()), states(&inventory));
+        let touched: BTreeSet<String> = old
+            .keys()
+            .chain(new.keys())
+            .filter(|path| old.get(*path) != new.get(*path))
+            .map(|path| path.display().to_string())
+            .collect();
+        let (mut pack_bytes_after, mut rules_after) = (0, 0);
+        for member in inventory.members() {
+            if let (PolicyMemberKind::Pack, PolicyMemberState::Present(bytes)) =
+                (member.kind(), member.state())
+            {
+                pack_bytes_after += bytes.len();
+                rules_after += plan::pack_counts(&String::from_utf8_lossy(bytes)).0;
+            }
+        }
+        let mut candidate = plan::Candidate {
+            plan: Plan {
+                contract_version: 1,
+                planner_version: 3,
+                request,
+                base_config_revision: base,
+                candidate_config_revision: inventory.revision().to_string(),
+                base_operator_policy_hash: String::new(),
+                candidate_operator_policy_hash: String::new(),
+                semantic_diff: SemanticDiffSummary::default(),
+                plan_hash: String::new(),
+                changed: !touched.is_empty(),
+                touched_members: touched.into_iter().collect(),
+                impacted_profiles: profiles.into_iter().collect(),
+                impacted_recipients: recipients.into_iter().collect(),
+                pack_bytes_after,
+                rules_after,
+                warnings: vec![],
+                required_capabilities: vec![
+                    "operator-rule-grammar-1".into(),
+                    "semantic-hash-v1".into(),
+                ],
+            },
+            inventory,
+        };
+        let (toml, packs) = overlays(guard.tree_io(), snapshot.inventory(), &candidate.inventory)?;
+        let validated = loader::load_config_v5_with_policy_overlays_under_service_migration_guard(
+            guard,
+            guard.canonical_master(),
+            now,
+            Some(&toml),
+            Some(&packs),
+        )
+        .map_err(guarded_load_error)?;
+        validate_closed(&candidate.inventory, &validated)?;
+        let semantic = super::diff_policy_inventories(
+            snapshot.inventory(),
+            &loaded.config,
+            &candidate.inventory,
+            &validated.config,
+        )
+        .map_err(semantic_error)?;
+        plan::attach_semantic(
+            &mut candidate.plan,
+            &semantic,
+            expected_plan_hash.as_deref(),
+        )?;
+        Ok((snapshot, loaded, candidate, validated))
     }
 }
 
@@ -1059,19 +1508,25 @@ fn target_v5_error(error: crate::config::target_v5::TargetV5Error) -> Error {
 }
 
 fn validate_actor(actor: &Actor) -> Result<(), Error> {
+    let unsafe_text = |value: &str| crate::tui::text::terminal_safe(value) != value;
     if actor.identity.is_empty()
         || actor.identity.len() > 256
         || actor.origin.is_empty()
         || actor.origin.len() > 64
-        || actor
-            .identity
-            .chars()
-            .chain(actor.origin.chars())
-            .any(char::is_control)
+        || unsafe_text(&actor.identity)
+        || unsafe_text(&actor.origin)
     {
         return Err(Error::new(
             ErrorCode::InvalidRequest,
             "invalid authenticated actor",
+        ));
+    }
+    // The transaction refuses a mismatch too, but with no code a client can
+    // act on, and only after the plan intent is journaled.
+    if (actor.origin == "mcp") != actor.identity.starts_with("mcp:") {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "invalid authenticated actor: origin mcp and an mcp: actor go together",
         ));
     }
     Ok(())
@@ -1079,11 +1534,9 @@ fn validate_actor(actor: &Actor) -> Result<(), Error> {
 
 fn bounded_diagnostic(mut text: String) -> String {
     if text.len() > 4096 {
-        let mut end = 4096;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
+        // On a word boundary, so a MAC the agent edge hides is not cut in
+        // two.
+        text.truncate(crate::config::audit::cut_point(&text, 4096));
         text.push_str(" [diagnostic shortened]");
     }
     text
@@ -1183,7 +1636,103 @@ fn validate_closed(
     Ok(())
 }
 
+/// The source preflight boot and reload run, on a candidate that changes
+/// what the source set reads.
+fn preflight_sources(
+    master: &std::path::Path,
+    before: &PolicyRevisionInventory,
+    after: &PolicyRevisionInventory,
+    validated: &LoadedConfigV5,
+) -> Result<(), Error> {
+    if !changes_sources(before, after) {
+        return Ok(());
+    }
+    let projected = validated.config.validation_projection().map_err(|error| {
+        Error::new(
+            ErrorCode::ValidationFailed,
+            format!("{error} — nothing written"),
+        )
+    })?;
+    crate::policy_write::ListSubscriptionOp::preflight(master, &projected)
+        .map_err(|error| Error::new(ErrorCode::ValidationFailed, format!("{error:#}")))
+}
+
+/// Whether a TOML member of `after` changes what the source set reads
+/// from `before`: `lists`, `blocklists`, `includes` or the `lists`
+/// overrides of a profile. A member that does not parse changes them all.
+fn changes_sources(before: &PolicyRevisionInventory, after: &PolicyRevisionInventory) -> bool {
+    fn bytes(state: &PolicyMemberState) -> Option<&[u8]> {
+        match state {
+            PolicyMemberState::Present(bytes) => Some(bytes),
+            PolicyMemberState::Absent => None,
+        }
+    }
+    // The rest of a profile, such as its custom list mounts, is not read.
+    fn overrides(table: &toml::Table) -> std::collections::BTreeMap<&String, &toml::Value> {
+        let profiles = table.get("profiles").and_then(toml::Value::as_table);
+        let profiles = profiles.into_iter().flatten();
+        profiles
+            .filter_map(|(id, profile)| Some((id, profile.get("lists")?)))
+            .collect()
+    }
+    // An absent member reads as an empty table.
+    let table = |bytes: Option<&[u8]>| match bytes {
+        None => Some(toml::Table::new()),
+        Some(bytes) => std::str::from_utf8(bytes).ok()?.parse::<toml::Table>().ok(),
+    };
+    let members = after.members().iter();
+    members
+        .filter(|member| member.kind() != PolicyMemberKind::Pack)
+        .any(|member| {
+            let old = before
+                .members()
+                .iter()
+                .find(|old| old.path() == member.path())
+                .and_then(|old| bytes(old.state()));
+            let new = bytes(member.state());
+            if old == new {
+                return false;
+            }
+            match (table(old), table(new)) {
+                (Some(old), Some(new)) => {
+                    ["lists", "blocklists", "includes"]
+                        .iter()
+                        .any(|key| old.get(*key) != new.get(*key))
+                        || overrides(&old) != overrides(&new)
+                }
+                _ => true,
+            }
+        })
+}
+
+/// The replication state a receipt keeps for good: `Pending` once its commit
+/// handed a changed policy to the cluster publisher on a primary, otherwise
+/// `NotConfigured`. Live convergence stays in daemon memory, so the hashed
+/// audit event of a receipt never changes after commit. `public_receipt`
+/// shows a prepared or uncertain primary receipt as `unknown`, not stored.
+fn replication_state(receipt: &BaseReceipt) -> UorAuditReplication {
+    if receipt.persistence == Persistence::Committed
+        && !receipt.rollback_restored
+        && receipt.changed_members != 0
+        && receipt.operation_manifest.is_some()
+    {
+        UorAuditReplication::Pending
+    } else {
+        UorAuditReplication::NotConfigured
+    }
+}
+
 fn public_receipt(receipt: BaseReceipt) -> Receipt {
+    let replication = match (replication_state(&receipt), receipt.persistence) {
+        (UorAuditReplication::Pending, _) => "pending",
+        // The prepared receipt answers before the commit, so the primary's publication is not decided yet.
+        (_, Persistence::Prepared | Persistence::DurabilityUncertain)
+            if receipt.changed_members != 0 && receipt.operation_manifest.is_some() =>
+        {
+            "unknown"
+        }
+        _ => "not_configured",
+    };
     let policy_hash = if receipt.persistence == Persistence::Committed {
         receipt.after_policy_hash.clone()
     } else {
@@ -1231,7 +1780,7 @@ fn public_receipt(receipt: BaseReceipt) -> Receipt {
             daemon_instance_id: receipt.activation.daemon_instance_id,
             superseded_by: receipt.activation.superseded_by,
         },
-        replication: "unavailable".into(),
+        replication: replication.into(),
         audit: if receipt.audit_pending {
             "pending"
         } else {
@@ -1245,13 +1794,14 @@ fn public_receipt(receipt: BaseReceipt) -> Receipt {
 fn audit_event(receipt: &BaseReceipt) -> crate::config::audit::UorOperationAuditEvent {
     use crate::config::audit::{
         UorAuditActivation, UorAuditCounts, UorAuditEntities, UorAuditIdentity, UorAuditImpact,
-        UorAuditOrigin, UorAuditOutcome, UorAuditPersistence, UorAuditReplication,
-        UorAuditRevisions, UorOperationAuditEvent,
+        UorAuditOrigin, UorAuditOutcome, UorAuditPersistence, UorAuditRevisions,
+        UorOperationAuditEvent,
     };
     let origin = match receipt.origin.as_str() {
         "cli" | "offline" => UorAuditOrigin::Cli,
         "ipc" => UorAuditOrigin::Ipc,
         "rest" | "api" => UorAuditOrigin::Rest,
+        "mcp" => UorAuditOrigin::Mcp,
         "replica" | "cluster" => UorAuditOrigin::Replica,
         "migration" => UorAuditOrigin::Migration,
         "external" => UorAuditOrigin::External,
@@ -1309,7 +1859,7 @@ fn audit_event(receipt: &BaseReceipt) -> crate::config::audit::UorOperationAudit
                 policy_transaction::ReceiptActivationState::Failed => UorAuditActivation::Failed,
                 policy_transaction::ReceiptActivationState::Unknown => UorAuditActivation::Unknown,
             },
-            replication: UorAuditReplication::NotConfigured,
+            replication: replication_state(receipt),
         },
         changed: receipt.changed_members != 0,
     }
@@ -1545,14 +2095,19 @@ fn transport_error() -> Error {
         "entry or payload exceeds transport limit; use REST",
     )
 }
+/// The loader's diagnostics as one refusal. A TOML syntax error quotes the
+/// config line it failed on, which can hold a secret, and this text reaches
+/// REST, MCP, IPC and the policy journal, so the quote goes here, once.
+/// `warden config lint` and the daemon log keep the full text.
 fn validation(errors: Vec<crate::config::error::ConfigError>) -> Error {
+    let joined = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
     Error::new(
         ErrorCode::ValidationFailed,
-        errors
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; "),
+        crate::ipc::errors::strip_source_excerpts(&joined).into_owned(),
     )
 }
 
@@ -1582,7 +2137,7 @@ thread_local! {
     static FAIL_PREPARATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
-fn recover_before_service_access(
+pub(crate) fn recover_before_service_access(
     guard: &write_lock::MigrationWriteLock,
     receipts: &ReceiptStore,
 ) -> Result<(), Error> {
@@ -1619,17 +2174,14 @@ fn failure_receipt(
 ) -> Result<Receipt, Error> {
     let error = match recovery {
         Ok(Some(receipt)) => return Ok(receipt),
-        // A full store refuses before the intent and receipt exist.
-        Ok(None) if initial.is_none() && capacity_refusal(failure) => {
-            return Err(Error::new(
-                ErrorCode::AdmissionRejected,
-                format!("{failure:#}"),
-            ));
-        }
-        Ok(None) => Error::new(
-            ErrorCode::RecoveryRequired,
-            format!("{phase} failed: {failure:#}; recovery found no terminal receipt"),
-        ),
+        Ok(None) => match pre_intent_code(failure).filter(|_| initial.is_none()) {
+            // A refusal before the intent and receipt exist leaves nothing to recover.
+            Some(code) => return Err(Error::new(code, format!("{failure:#}"))),
+            None => Error::new(
+                ErrorCode::RecoveryRequired,
+                format!("{phase} failed: {failure:#}; recovery found no terminal receipt"),
+            ),
+        },
         Err(recovery) => Error::new(
             recovery.code,
             format!("{phase} failed: {failure:#}; recovery failed: {recovery}"),
@@ -1648,10 +2200,18 @@ fn failure_receipt(
     Ok(receipt)
 }
 
-/// The receipt and undo stores name their capacity refusals by prefix.
-fn capacity_refusal(error: &anyhow::Error) -> bool {
-    let cause = error.root_cause().to_string();
-    cause.starts_with("UndoStoreFull:") || cause.starts_with("IdempotencyStoreFull:")
+/// The code of a refusal the transaction raised before its intent existed.
+pub(crate) fn pre_intent_code(error: &anyhow::Error) -> Option<ErrorCode> {
+    let refusal = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<PreIntentRefusal>())?;
+    Some(match refusal {
+        PreIntentRefusal::ReceiptCapacity(_)
+        | PreIntentRefusal::UndoCapacity(_)
+        | PreIntentRefusal::AgentShareFull(_) => ErrorCode::AdmissionRejected,
+        PreIntentRefusal::Space { .. } => ErrorCode::StorageUnavailable,
+        PreIntentRefusal::Revision(_) => ErrorCode::RevisionConflict,
+    })
 }
 
 /// A publication failure must not erase a terminal policy result.
@@ -1726,6 +2286,18 @@ fn policy_revision_error(error: policy_revision::PolicyRevisionError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A diagnostic over the cap is cut before a MAC it would split.
+    #[test]
+    fn a_long_diagnostic_is_cut_before_a_mac_it_would_split() {
+        let mac = "02:00:5e:00:53:af";
+        let head = "a ".repeat(2040);
+        let text = bounded_diagnostic(format!("{head}MAC {mac} is owned by tv"));
+        assert!(text.ends_with(" [diagnostic shortened]"), "{text}");
+        assert!(!text.contains("02:"), "{text}");
+        assert!(text.len() <= 4096 + " [diagnostic shortened]".len());
+    }
+
     const CONFIG: &str = r#"# operator comment
 schema_version = 5
 [upstream]
@@ -1779,6 +2351,61 @@ lists = {}
         service
             .apply_with_prepared(&actor(), request, TransportLimits::IPC, |_| {})
             .unwrap()
+    }
+
+    #[test]
+    fn mcp_origin_maps_to_mcp_in_audit_event() {
+        let (_temp, service) = fixture();
+        let agent = Actor {
+            identity: "mcp:cred-test".into(),
+            origin: "mcp".into(),
+        };
+        let proposal = request(&service, "agent-apply", vec![create()]);
+        service
+            .apply_with_prepared(&agent, &proposal, TransportLimits::IPC, |_| {})
+            .unwrap();
+        let guard = write_lock::acquire_for_migration(&service.master).unwrap();
+        let receipts = ReceiptStore::open(
+            &crate::config::state_dir::open_for_migration(&guard).unwrap(),
+            &guard,
+        )
+        .unwrap();
+        let base =
+            policy_transaction::lookup_receipt(&guard, &receipts, &agent.identity, "agent-apply")
+                .unwrap()
+                .unwrap();
+        let identity = audit_event(&base).identity;
+        assert_eq!(identity.origin, crate::config::audit::UorAuditOrigin::Mcp);
+        assert_eq!(identity.actor, "mcp:cred-test");
+    }
+
+    #[test]
+    fn bidi_marks_in_request_id_or_actor_are_refused_before_intent() {
+        let (_temp, service) = fixture();
+        let flipped = request(&service, "req\u{202E}1", vec![create()]);
+        let plain = request(&service, "req-1", vec![create()]);
+        let agent = |identity: &str, origin: &str| Actor {
+            identity: identity.into(),
+            origin: origin.into(),
+        };
+        for (actor, request) in [
+            (actor(), &flipped),
+            (agent("mcp:cred\u{2066}1", "mcp"), &plain),
+            (agent("mcp:cred-1", "mcp\u{200F}"), &plain),
+        ] {
+            let error = service
+                .apply_with_prepared(&actor, request, TransportLimits::IPC, |_| {
+                    panic!("a refused request must not reach its intent")
+                })
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
+        }
+        let error = service
+            .operation_by_request(&actor(), "req\u{202E}1")
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(service.pending_completions().unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&service.master).unwrap(), CONFIG);
     }
 
     #[test]
@@ -1935,6 +2562,7 @@ lists = {}
         let receipt = service
             .apply_with_prepared(&actor(), &proposal, TransportLimits::IPC, |prepared| {
                 assert_eq!(prepared.persistence, PersistenceState::Prepared);
+                assert_eq!(prepared.replication, "unknown");
                 assert_eq!(std::fs::read(&service.master).unwrap(), original);
                 assert!(!temp.path().join("packs/local.txt").exists());
                 let state: serde_json::Value = serde_json::from_slice(
@@ -1945,7 +2573,7 @@ lists = {}
             })
             .unwrap();
         assert_eq!(receipt.persistence, PersistenceState::Committed);
-        assert_eq!(receipt.replication, "unavailable");
+        assert_eq!(receipt.replication, "pending");
         {
             let guard = write_lock::acquire_for_migration(&service.master).unwrap();
             let receipts = ReceiptStore::open(
@@ -1961,6 +2589,10 @@ lists = {}
             )
             .unwrap()
             .unwrap();
+            assert_eq!(
+                audit_event(&base).outcome.replication,
+                UorAuditReplication::Pending
+            );
             assert_eq!(
                 base.payload_hash,
                 crate::cluster::manifest::digest(&transaction_payload(&proposal).unwrap())
@@ -2000,13 +2632,24 @@ lists = {}
         for (role, enabled) in [("primary", false), ("secondary", true)] {
             let (temp, service) = cluster_fixture(role, enabled);
             let proposal = request(&service, "create", vec![create()]);
-            let result =
-                service.apply_with_prepared(&actor(), &proposal, TransportLimits::IPC, |_| {});
+            let result = service.apply_with_prepared(
+                &actor(),
+                &proposal,
+                TransportLimits::IPC,
+                |prepared| assert_eq!(prepared.replication, "not_configured"),
+            );
             if enabled {
+                // A secondary refuses the write, so no receipt or audit exists.
                 assert_eq!(result.unwrap_err().code, ErrorCode::PolicyOwnedByPrimary);
                 assert!(!temp.path().join("packs/local.txt").exists());
             } else {
-                assert_eq!(result.unwrap().persistence, PersistenceState::Committed);
+                let receipt = result.unwrap();
+                assert_eq!(receipt.persistence, PersistenceState::Committed);
+                assert_eq!(receipt.replication, "not_configured");
+                assert_eq!(
+                    audited_replication(&service, &receipt),
+                    UorAuditReplication::NotConfigured
+                );
             }
             let state: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(publication_state_path(&service)).unwrap())
@@ -2029,7 +2672,7 @@ lists = {}
             })
             .unwrap();
         assert_eq!(receipt.persistence, PersistenceState::Committed);
-        assert_eq!(receipt.replication, "unavailable");
+        assert_eq!(receipt.replication, "pending");
         assert!(receipt
             .diagnostics
             .iter()
@@ -2050,6 +2693,135 @@ lists = {}
             store.current().unwrap().unwrap().receipt_id,
             receipt.operation_id
         );
+    }
+
+    /// Deliver the audit of `receipt` and return the replication state of the
+    /// line written to the audit log.
+    #[cfg(feature = "cluster")]
+    fn audited_replication(
+        service: &OperatorRulesService,
+        receipt: &Receipt,
+    ) -> UorAuditReplication {
+        let recorded = service
+            .record_receipt_audit(&actor(), &receipt.request_id, &receipt.operation_id)
+            .unwrap();
+        assert_eq!(recorded.audit, "recorded");
+        assert_eq!(recorded.replication, receipt.replication);
+        let audit_path = service
+            .master
+            .parent()
+            .unwrap()
+            .join(crate::config::audit::AUDIT_DIR_NAME)
+            .join(crate::config::audit::AUDIT_FILE_NAME);
+        crate::config::audit::tail(&audit_path, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, record)| record.ok()?.uor_operation)
+            .find(|event| event.identity.operation_id == receipt.operation_id)
+            .unwrap()
+            .outcome
+            .replication
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn receipt_and_audit_report_the_same_replication() {
+        let (_temp, service) = cluster_fixture("primary", true);
+        let changed = apply(&service, &request(&service, "publish", vec![create()]));
+        assert!(changed.changed);
+        assert_eq!(changed.replication, "pending");
+        assert_eq!(
+            audited_replication(&service, &changed),
+            UorAuditReplication::Pending
+        );
+
+        let noop = apply(
+            &service,
+            &request(
+                &service,
+                "noop",
+                vec![Operation::SetMetadata {
+                    id: "local".into(),
+                    display_name: Some("Local".into()),
+                    description: None,
+                }],
+            ),
+        );
+        assert!(!noop.changed);
+        assert_eq!(noop.replication, "not_configured");
+        assert_eq!(
+            audited_replication(&service, &noop),
+            UorAuditReplication::NotConfigured
+        );
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn a_prepared_primary_receipt_reads_unknown_and_audits_as_before() {
+        let (_temp, service) = cluster_fixture("primary", true);
+        let proposal = request(&service, "publish", vec![create()]);
+        apply(&service, &proposal);
+        let guard = write_lock::acquire_for_migration(&service.master).unwrap();
+        let receipts = ReceiptStore::open(
+            &crate::config::state_dir::open_for_migration(&guard).unwrap(),
+            &guard,
+        )
+        .unwrap();
+        let committed = policy_transaction::lookup_receipt(
+            &guard,
+            &receipts,
+            &actor().identity,
+            &proposal.request_id,
+        )
+        .unwrap()
+        .unwrap();
+        for (persistence, expected) in [
+            (Persistence::Prepared, "unknown"),
+            (Persistence::DurabilityUncertain, "unknown"),
+            (Persistence::Aborted, "not_configured"),
+        ] {
+            let mut base = committed.clone();
+            base.persistence = persistence;
+            assert_eq!(
+                audit_event(&base).outcome.replication,
+                UorAuditReplication::NotConfigured
+            );
+            assert_eq!(public_receipt(base).replication, expected);
+        }
+        let mut unchanged = committed.clone();
+        unchanged.persistence = Persistence::Prepared;
+        unchanged.changed_members = 0;
+        assert_eq!(public_receipt(unchanged).replication, "not_configured");
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn rolled_back_primary_apply_reports_not_configured() {
+        let (_temp, service) = cluster_fixture("primary", true);
+        let proposal = request(&service, "publish", vec![create()]);
+        assert_eq!(apply(&service, &proposal).replication, "pending");
+        let guard = write_lock::acquire_for_migration(&service.master).unwrap();
+        let receipts = ReceiptStore::open(
+            &crate::config::state_dir::open_for_migration(&guard).unwrap(),
+            &guard,
+        )
+        .unwrap();
+        let policy_transaction::RollbackOutcome::Restored(base) = policy_transaction::rollback(
+            &guard,
+            &receipts,
+            &actor().identity,
+            &proposal.request_id,
+        )
+        .unwrap() else {
+            panic!("expected the committed apply to roll back");
+        };
+        assert!(base.rollback_restored);
+        assert!(base.operation_manifest.is_some());
+        assert_eq!(
+            audit_event(&base).outcome.replication,
+            UorAuditReplication::NotConfigured
+        );
+        assert_eq!(public_receipt(*base).replication, "not_configured");
     }
 
     #[cfg(feature = "cluster")]
@@ -2132,6 +2904,24 @@ lists = {}
             service.metadata().unwrap_err().code,
             ErrorCode::ValidationFailed
         );
+    }
+
+    /// A TOML syntax error reaches the caller with its line number but not
+    /// the config line it quotes, which can hold a secret.
+    #[test]
+    fn a_config_syntax_error_reaches_the_caller_without_the_quoted_line() {
+        let (temp, service) = fixture();
+        std::fs::write(
+            temp.path().join("config.toml"),
+            "schema_version = 5\n\n[server]\nnote = \"marker-7f3a\" oops\n",
+        )
+        .unwrap();
+
+        let error = service.metadata().unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+        assert!(!error.message.contains("marker-7f3a"), "{}", error.message);
+        assert!(error.message.contains("line 4"), "{}", error.message);
     }
 
     #[test]
@@ -2420,6 +3210,134 @@ lists = {}
             crate::config::audit::UorAuditActivation::Unknown,
             "the first attempted logical event remains stable across retry"
         );
+    }
+
+    fn agent() -> Actor {
+        Actor {
+            identity: "mcp:cred-test".into(),
+            origin: "mcp".into(),
+        }
+    }
+
+    fn agent_operations() -> Vec<Operation> {
+        vec![
+            create(),
+            Operation::AddDomainRule {
+                id: "local".into(),
+                domain: "ads.example".into(),
+                action: RuleAction::Deny,
+            },
+            Operation::Mount {
+                id: "local".into(),
+                profile_id: "household".into(),
+            },
+        ]
+    }
+
+    fn agent_receipt(
+        service: &OperatorRulesService,
+        request_id: &str,
+    ) -> Option<policy_transaction::BaseReceipt> {
+        let guard = write_lock::acquire_for_migration(&service.master).unwrap();
+        let data = crate::config::state_dir::open_for_migration(&guard).unwrap();
+        let receipts = ReceiptStore::open(&data, &guard).unwrap();
+        policy_transaction::lookup_receipt(&guard, &receipts, &agent().identity, request_id)
+            .unwrap()
+    }
+
+    #[test]
+    fn agent_apply_fails_when_receipt_write_fails_and_policy_unchanged() {
+        let (temp, service) = fixture();
+        let request = request(&service, "agent-receipt", agent_operations());
+        let before = std::fs::read(&service.master).unwrap();
+
+        policy_transaction::fail_at_for_test(policy_transaction::FaultPoint::ReceiptWrite, 0);
+        let mut prepared = false;
+        let error = service
+            .apply_with_prepared(&agent(), &request, TransportLimits::IPC, |_| {
+                prepared = true
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{}", error.message);
+        assert!(!prepared, "no receipt reached the client");
+        assert_eq!(std::fs::read(&service.master).unwrap(), before);
+        assert!(!temp.path().join("packs/local.txt").exists());
+        assert_eq!(agent_receipt(&service, "agent-receipt"), None);
+    }
+
+    #[test]
+    fn agent_apply_audit_failure_leaves_pending_and_journal_shows_it() {
+        use crate::config::audit::{AuditWriter, AUDIT_DIR_NAME, AUDIT_FILE_NAME};
+        use crate::config::journal::{
+            append_journal_intent, read_journal, JournalIntent, JournalOutcome, JournalQuery,
+            JournalReceipt,
+        };
+        let (temp, service) = fixture();
+        let mut request = request(&service, "agent-audit", agent_operations());
+        let plan = service.plan(&request, TransportLimits::IPC).unwrap();
+        request.expected_plan_hash = Some(plan.plan_hash);
+        let receipt = service
+            .apply_with_prepared(&agent(), &request, TransportLimits::IPC, |_| {})
+            .unwrap();
+
+        let audit_dir = temp.path().join(AUDIT_DIR_NAME);
+        std::fs::write(&audit_dir, b"blocks audit directory creation").unwrap();
+        let pending = service
+            .record_receipt_audit(&agent(), &receipt.request_id, &receipt.operation_id)
+            .unwrap();
+        assert_eq!(pending.persistence, PersistenceState::Committed);
+        assert_eq!(pending.audit, "pending");
+        std::fs::remove_file(&audit_dir).unwrap();
+
+        // The intent the policy write engine appends before it prepares.
+        let base = agent_receipt(&service, "agent-audit").unwrap();
+        assert!(base.audit_pending);
+        let audit_log = audit_dir.join(AUDIT_FILE_NAME);
+        let writer = AuditWriter::open(audit_log.clone()).unwrap();
+        let intent = JournalIntent {
+            actor: base.actor.clone(),
+            request_id: base.request_id.clone(),
+            credential_id: Some("cred-test".into()),
+            tier: 1,
+            approved_by: None,
+            level: None,
+            created_unix_seconds: base.created_unix_seconds,
+            operations: vec![
+                "list.create local".into(),
+                "rule.add local ads.example deny".into(),
+                "list.mount local household".into(),
+            ],
+            inverse: Vec::new(),
+            payload_hash: base.payload_hash.clone(),
+        };
+        append_journal_intent(&writer, &intent).unwrap();
+        let query = JournalQuery {
+            before: None,
+            now_unix_seconds: base.created_unix_seconds + 60,
+        };
+        let live = |receipt| JournalReceipt {
+            receipt,
+            images_retained: true,
+        };
+        let page = read_journal(&audit_log, &[live(base)], &query).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        let entry = &page.entries[0];
+        assert!(entry.audit_pending);
+        assert_eq!(entry.outcome, JournalOutcome::Applied);
+        assert_eq!(entry.operations, intent.operations);
+
+        // The retry delivers the line, which still reads applied once the
+        // receipt is gone.
+        let recorded = service
+            .record_receipt_audit(&agent(), &receipt.request_id, &receipt.operation_id)
+            .unwrap();
+        assert_eq!(recorded.audit, "recorded");
+        let base = agent_receipt(&service, "agent-audit").unwrap();
+        let page = read_journal(&audit_log, &[live(base)], &query).unwrap();
+        assert!(!page.entries[0].audit_pending);
+        let page = read_journal(&audit_log, &[], &query).unwrap();
+        assert_eq!(page.entries[0].outcome, JournalOutcome::Applied);
+        assert!(!page.entries[0].audit_pending);
     }
 
     #[test]
@@ -3310,6 +4228,211 @@ hours = "00:00-23:59"
     }
 
     #[test]
+    fn corrupt_receipt_does_not_block_apply() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (temp, service) = fixture();
+        apply(&service, &request(&service, "first", vec![create()]));
+        let namespace = std::fs::read_dir(temp.path().join(policy_transaction::RECEIPT_DIR))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let corrupt = namespace.join(format!("{}.json", "a".repeat(64)));
+        std::fs::write(&corrupt, b"{").unwrap();
+        std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let second = request(
+            &service,
+            "second",
+            vec![Operation::SetMetadata {
+                id: "local".into(),
+                display_name: Some("Renamed".into()),
+                description: None,
+            }],
+        );
+        assert_eq!(
+            apply(&service, &second).persistence,
+            PersistenceState::Committed
+        );
+        assert_eq!(std::fs::read(&corrupt).unwrap(), b"{");
+    }
+
+    #[test]
+    fn corrupt_operation_receipt_is_not_reported_missing() {
+        let (temp, service) = fixture();
+        let receipt = apply(&service, &request(&service, "first", vec![create()]));
+        let namespace = std::fs::read_dir(temp.path().join(policy_transaction::RECEIPT_DIR))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let stored = std::fs::read_dir(&namespace)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        std::fs::write(&stored, b"{").unwrap();
+
+        let error = service
+            .operation(&actor(), &receipt.operation_id)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::StorageUnavailable, "{error}");
+        let name = stored.file_name().unwrap().to_str().unwrap();
+        assert!(error.message.contains(name), "{error}");
+    }
+
+    #[test]
+    fn pre_intent_code_maps_each_refusal() {
+        for (refusal, code) in [
+            (
+                PreIntentRefusal::ReceiptCapacity("receipt admission capacity reached".into()),
+                ErrorCode::AdmissionRejected,
+            ),
+            (
+                PreIntentRefusal::UndoCapacity("retained undo data".into()),
+                ErrorCode::AdmissionRejected,
+            ),
+            (
+                PreIntentRefusal::Space {
+                    filesystem: policy_transaction::SpaceTarget::Tree,
+                    path: PathBuf::from("/etc/purge-warden"),
+                    shortfall: policy_transaction::Shortfall {
+                        free_bytes: 0,
+                        need_bytes: 1,
+                        reserve_bytes: 64 << 20,
+                        free_inodes: 0,
+                        need_inodes: 1,
+                        reserve_inodes: 0,
+                    },
+                },
+                ErrorCode::StorageUnavailable,
+            ),
+            (
+                PreIntentRefusal::Revision("stale base revision".into()),
+                ErrorCode::RevisionConflict,
+            ),
+        ] {
+            let message = refusal.to_string();
+            let wrapped = anyhow::Error::new(refusal).context("prepare");
+            assert_eq!(pre_intent_code(&wrapped), Some(code), "{message}");
+            let error = failure_receipt("prepare", &wrapped, None, Ok(None)).unwrap_err();
+            assert_eq!(error.code, code, "{error}");
+            assert_eq!(error.message, format!("prepare: {message}"));
+        }
+        let untyped = anyhow::anyhow!("UndoStoreFull: same text, no type");
+        assert_eq!(pre_intent_code(&untyped), None);
+        let error = failure_receipt("prepare", &untyped, None, Ok(None)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired, "{error}");
+    }
+
+    #[test]
+    fn receipt_capacity_maps_to_admission_rejected() {
+        let (_temp, service) = fixture();
+        apply(&service, &request(&service, "first", vec![create()]));
+        let second = request(
+            &service,
+            "second",
+            vec![Operation::SetMetadata {
+                id: "local".into(),
+                display_name: Some("Renamed".into()),
+                description: None,
+            }],
+        );
+        policy_transaction::set_receipt_cap_for_test(Some(1));
+        let error = service
+            .apply_with_prepared(&actor(), &second, TransportLimits::IPC, |_| {
+                panic!("a full receipt store refuses before the receipt")
+            })
+            .unwrap_err();
+        policy_transaction::set_receipt_cap_for_test(None);
+        assert_eq!(error.code, ErrorCode::AdmissionRejected, "{error}");
+        assert!(
+            error.message.starts_with("IdempotencyStoreFull:"),
+            "{error}"
+        );
+        assert!(!error.message.contains("recovery"), "{error}");
+        assert_eq!(
+            apply(&service, &second).persistence,
+            PersistenceState::Committed
+        );
+    }
+
+    #[test]
+    fn agent_share_full_maps_to_admission_rejected() {
+        let (_temp, service) = fixture();
+        let agent = Actor {
+            identity: "mcp:cred-test".into(),
+            origin: "mcp".into(),
+        };
+        service
+            .apply_with_prepared(
+                &agent,
+                &request(&service, "first", vec![create()]),
+                TransportLimits::IPC,
+                |_| {},
+            )
+            .unwrap();
+        let rename = |id: &str| {
+            request(
+                &service,
+                id,
+                vec![Operation::SetMetadata {
+                    id: "local".into(),
+                    display_name: Some(format!("Renamed {id}")),
+                    description: None,
+                }],
+            )
+        };
+        policy_transaction::set_agent_share_cap_for_test(Some((1, u64::MAX)));
+        let error = service
+            .apply_with_prepared(&agent, &rename("second"), TransportLimits::IPC, |_| {
+                panic!("a full agent share refuses before the receipt")
+            })
+            .unwrap_err();
+        let operator = apply(&service, &rename("operator"));
+        policy_transaction::set_agent_share_cap_for_test(None);
+        assert_eq!(error.code, ErrorCode::AdmissionRejected, "{error}");
+        assert!(error.message.starts_with("AgentShareFull:"), "{error}");
+        assert!(!error.message.contains("recovery"), "{error}");
+        assert_eq!(operator.persistence, PersistenceState::Committed);
+    }
+
+    #[test]
+    fn enospc_preflight_maps_to_storage_unavailable() {
+        let (_temp, service) = fixture();
+        let proposal = request(&service, "no-space", vec![create()]);
+        let full = policy_transaction::SpaceStat {
+            device: 0,
+            free_bytes: 0,
+            total_bytes: 1 << 30,
+            free_inodes: 0,
+            total_inodes: 0,
+        };
+        policy_transaction::set_space_for_test(policy_transaction::SpaceTarget::Tree, Some(full));
+        let error = service
+            .apply_with_prepared(&actor(), &proposal, TransportLimits::IPC, |_| {
+                panic!("a full filesystem refuses before the receipt")
+            })
+            .unwrap_err();
+        policy_transaction::set_space_for_test(policy_transaction::SpaceTarget::Tree, None);
+        assert_eq!(error.code, ErrorCode::StorageUnavailable, "{error}");
+        assert!(
+            error.message.starts_with(
+                "insufficient transaction space (ENOSPC) on the config tree filesystem at "
+            ),
+            "{error}"
+        );
+        assert!(!error.message.contains("recovery"), "{error}");
+        assert_eq!(
+            apply(&service, &proposal).persistence,
+            PersistenceState::Committed
+        );
+    }
+
+    #[test]
     fn full_undo_store_rejects_admission_without_recovery() {
         let (_temp, service) = fixture();
         let proposal = request(&service, "undo-full", vec![create()]);
@@ -3327,5 +4450,62 @@ hours = "00:00-23:59"
             apply(&service, &proposal).persistence,
             PersistenceState::Committed
         );
+    }
+
+    #[test]
+    fn receipt_sink_of_an_alias_master_writes_the_canonical_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(root.join("alias")).unwrap();
+        let master = root.join("real/config.toml");
+        std::fs::write(&master, CONFIG).unwrap();
+        let alias = root.join("alias/config.toml");
+        std::os::unix::fs::symlink(&master, &alias).unwrap();
+        let service = OperatorRulesService::new(alias);
+
+        let receipt = apply(&service, &request(&service, "via-alias", vec![create()]));
+        let recorded = service
+            .record_receipt_audit(&actor(), &receipt.request_id, &receipt.operation_id)
+            .unwrap();
+        assert_eq!(recorded.audit, "recorded");
+        let log = root.join("real/audit/audit.log");
+        let events = crate::config::audit::tail(&log, usize::MAX).unwrap();
+        assert!(events.into_iter().any(|(_, record)| record
+            .ok()
+            .and_then(|record| record.uor_operation)
+            .is_some_and(|event| event.identity.operation_id == receipt.operation_id)));
+        assert!(!root.join("alias/audit").exists());
+    }
+
+    #[test]
+    fn mcp_origin_and_actor_mismatch_is_an_invalid_request_with_no_receipt() {
+        let (_temp, service) = fixture();
+        let proposal = request(&service, "mismatch", vec![create()]);
+        let mismatched = [
+            Actor {
+                identity: "uid:123".into(),
+                origin: "mcp".into(),
+            },
+            Actor {
+                identity: "mcp:cred-test".into(),
+                origin: "ipc".into(),
+            },
+        ];
+        for actor in &mismatched {
+            let error = service
+                .apply_with_prepared(actor, &proposal, TransportLimits::IPC, |_| {
+                    panic!("a mismatched identity must not reach its receipt")
+                })
+                .unwrap_err();
+            // REST answers InvalidRequest with 400.
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
+        }
+        let guard = write_lock::acquire_for_migration(&service.master).unwrap();
+        let data = crate::config::state_dir::open_for_migration(&guard).unwrap();
+        let receipts = ReceiptStore::open(&data, &guard).unwrap();
+        let live = policy_transaction::journal_receipts(&guard, &receipts).unwrap();
+        assert!(live.is_empty(), "{live:?}");
+        assert_eq!(std::fs::read_to_string(&service.master).unwrap(), CONFIG);
     }
 }

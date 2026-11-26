@@ -10,6 +10,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 #[cfg(any(test, feature = "cluster"))]
 use std::os::unix::io::FromRawFd;
+#[cfg(feature = "cluster")]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context};
@@ -24,6 +26,39 @@ use crate::config::write_lock::{
 
 const LOCK: &str = ".lock";
 const STAGE: &str = ".write.next";
+
+/// A store entry as read under the lock, checkable with no lock.
+///
+/// A write stages a new inode beside the old one and renames it over, so an
+/// inode number can come back after two saves, and two saves can share an mtime
+/// tick and a length. The open handle keeps the inode this stamp read, so no
+/// later file can take its number: an unchanged inode proves no rename.
+#[cfg(feature = "cluster")]
+pub(crate) struct FileStamp {
+    path: PathBuf,
+    read: Option<(File, (i64, i64, u64))>,
+}
+
+#[cfg(feature = "cluster")]
+fn written(meta: &Metadata) -> (i64, i64, u64) {
+    (meta.mtime(), meta.mtime_nsec(), meta.len())
+}
+
+#[cfg(feature = "cluster")]
+impl FileStamp {
+    /// Whether the entry is still the one stamped. A check that fails for any
+    /// reason answers no.
+    pub(crate) fn is_current(&self) -> bool {
+        match (&self.read, std::fs::symlink_metadata(&self.path)) {
+            (Some((file, read)), Ok(linked)) => {
+                file.metadata().is_ok_and(|held| same_inode(&held, &linked))
+                    && written(&linked) == *read
+            }
+            (None, Err(error)) => error.kind() == io::ErrorKind::NotFound,
+            _ => false,
+        }
+    }
+}
 
 /// The tree guard precedes the store flock and outlives every store operation.
 pub(crate) struct PrivateStore<'g> {
@@ -195,6 +230,27 @@ impl<'g> PrivateStore<'g> {
         );
         self.check()?;
         Ok(Some(bytes))
+    }
+
+    /// Stamp an entry for [`FileStamp::is_current`]. The lock is held, so the
+    /// stamp matches what this store reads.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn stamp(&self, name: &str) -> anyhow::Result<FileStamp> {
+        self.check()?;
+        payload_name(name)?;
+        let read = checked_file(&self.directory, name, &self.owner)?
+            .map(|file| {
+                let meta = file.metadata()?;
+                anyhow::Ok((file, written(&meta)))
+            })
+            .transpose()?;
+        Ok(FileStamp {
+            path: crate::config::state_dir::for_config_parent(&self.guard.identity().root)
+                .join(&self.base_name)
+                .join(&self.namespace)
+                .join(name),
+            read,
+        })
     }
 
     pub(crate) fn write(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {

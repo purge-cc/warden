@@ -23,6 +23,16 @@ struct State {
     hook: std::sync::Mutex<Option<WorkerHook>>,
 }
 
+/// Cancels the worker when its one waiter is dropped. A worker left running
+/// meets a runtime in shutdown, and its next timer poll panics.
+pub(super) struct CancelOnDrop(pub(super) RefreshCancellation);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("list refresh cancelled")]
 pub struct Cancelled;

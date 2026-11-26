@@ -16,10 +16,10 @@ use purge_warden::config::schema::cluster::{
     CLUSTER_SECONDARY_REQUIRES_PEER_CERT,
 };
 use purge_warden::config::schema::validator::{
-    CLUSTER_ALLOW_PEER_INVALID_CIDR, CLUSTER_ENABLED_REQUIRES_TOKEN_HASH,
-    CLUSTER_POLL_INTERVAL_ZERO, CLUSTER_SECONDARY_MASTER_CARRIES_POLICY,
-    CLUSTER_SECONDARY_NOT_YET_JOINED, CLUSTER_SECONDARY_PEER_INVALID,
-    CLUSTER_SECONDARY_REQUIRES_PEER,
+    CLUSTER_ALLOW_PEER_HOST_BITS, CLUSTER_ALLOW_PEER_INVALID_CIDR,
+    CLUSTER_ENABLED_REQUIRES_TOKEN_HASH, CLUSTER_POLL_INTERVAL_ZERO,
+    CLUSTER_SECONDARY_MASTER_CARRIES_POLICY, CLUSTER_SECONDARY_NOT_YET_JOINED,
+    CLUSTER_SECONDARY_PEER_INVALID, CLUSTER_SECONDARY_REQUIRES_PEER,
 };
 
 /// The other half of the `--upstream` pair: the flag replaces
@@ -95,6 +95,25 @@ fn allow_peer_invalid_cidr_byte_for_byte() {
         "cluster: `allow_peer` entry '{entry}' is not a valid CIDR ({reason}). \
          Use forms like 10.10.1.94/32 or 10.10.1.0/24."
     );
+}
+
+/// A warning that starts with the key path, as the `server.allow_from` one
+/// does, so it is not in the "cluster:" scoped list below.
+#[test]
+fn allow_peer_host_bits_byte_for_byte() {
+    assert_eq!(
+        CLUSTER_ALLOW_PEER_HOST_BITS,
+        "cluster.allow_peer[{index}] '{entry}' has host bits set below its prefix, \
+         so it admits all of {network}. Write the network address or a single host \
+         (/32 for IPv4, /128 for IPv6)."
+    );
+    assert!(CLUSTER_ALLOW_PEER_HOST_BITS.starts_with("cluster.allow_peer["));
+    for placeholder in ["{index}", "{entry}", "{network}"] {
+        assert!(
+            CLUSTER_ALLOW_PEER_HOST_BITS.contains(placeholder),
+            "{placeholder}"
+        );
+    }
 }
 
 #[test]

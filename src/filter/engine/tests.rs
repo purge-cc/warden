@@ -537,7 +537,7 @@ fn block_all_with_important_allow_rule() {
 #[test]
 fn empty_rules_no_overhead() {
     // Profile with no advanced rules — rules Vec is empty, should behave
-    // identically to pre-Sprint-9 behavior
+    // identically to pre-an earlier release behavior
     let engine = engine_with_map(&[("ads.com", 0b01)]);
     let mut allow = HashSet::with_hasher(RandomState::new());
     allow.insert(CompactString::new("safe.com"));
@@ -946,7 +946,7 @@ fn priority_tier0_bitmask_fires_when_only_subscription_matches() {
 
 // ── S50 T1 — allow-direction Tier 1 (DomainMasks split) ────────
 //
-// These tests cover §4 of `_docs/features/lists_categories_v1.md`. Each name
+// These tests cover §4 of the design notes. Each name
 // references the truth-table step it pins so a future reader can trace
 // doc → test in one hop.
 
@@ -1098,7 +1098,7 @@ fn s50_t1_allow_walks_at_deepest_match_first() {
 
 /// **W1.2 invariant test (load-bearing — cybersec-reviewable line).**
 ///
-/// `_docs/features/lists_categories_v1.md` §2 W1.2: an admin `$important`
+/// the design notes §2 W1.2: an admin `$important`
 /// deny rule MUST pre-empt a Tier 1 allow-direction list match. The
 /// allow-list is a "soft" union with `@@` admin rules; an admin who
 /// wrote `$important` deny did so explicitly and the engine must
@@ -1386,9 +1386,9 @@ fn s50_t1_domain_masks_block_only_helper_zeros_allow() {
 // ──────────────────────────────────────────────────────────────────
 // S54 — Filter Pipeline Consolidation: Foundations
 //
-// Pin the truth table of `evaluate()` before Sprint 55 rewrites the
+// Pin the truth table of `evaluate()` before an earlier release rewrites the
 // priority scan. These tests are the regression net for FC1-FC8 in
-// _docs/features/filter_consolidation.md §3.
+// the design notes §3.
 // ──────────────────────────────────────────────────────────────────
 
 /// FC8 + §5.2: a device with `unfiltered = true` collapses to
@@ -1441,7 +1441,7 @@ fn evaluate_unfiltered_device_passes_through_unless_admin_rule_blocks() {
     );
 }
 
-/// 13-case truth table that pins `evaluate()` before Sprint 55's
+/// 13-case truth table that pins `evaluate()` before an earlier release's
 /// priority_scan refactor. Each case is independent: a fresh engine
 /// + profile per row keeps regressions isolatable.
 #[test]
@@ -1890,7 +1890,7 @@ fn evaluate_attributed_baseline() {
 // ──────────────────────────────────────────────────────────────────
 // Property-based fuzz pinning — proptest dev-dep
 //
-// Each property pins one invariant that Sprint 55's priority_scan
+// Each property pins one invariant that an earlier release's priority_scan
 // refactor must preserve. proptest defaults to 256 cases per test.
 // ──────────────────────────────────────────────────────────────────
 
@@ -2050,7 +2050,7 @@ proptest! {
 
 // ------------------------------------------------------------------
 // PerfMem S2 — domain-map sharding
-// (`_docs/features/memory_architecture_evaluation.md` §6 / §11)
+// (the design notes §6 / §11)
 // ------------------------------------------------------------------
 
 /// Unsharded oracle: the pre-S2 `list_membership` walk over one flat map.
@@ -2779,7 +2779,7 @@ fn shard_is_sorted_and_every_inserted_key_is_found() {
 ///
 /// **Successor to `allow_bits_and_entries_are_swapped_as_one_generation`,
 /// which pinned this same property while direction was a bare
-/// `allow_bits: u64` field.** `_docs/features/profile_list_policy.md` §4
+/// `allow_bits: u64` field.** the design notes §4
 /// S1 required the replacement rather than the deletion: the old test is
 /// the net under the fail-open risk of §1.4, and a sprint that moves where
 /// direction lives must not remove the net in the same breath.

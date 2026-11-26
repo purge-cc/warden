@@ -5,7 +5,7 @@
 //!
 //! The operator asked for a tab showing "tutti i messaggi per categoria
 //! (da aggiornamenti ad errori)". Two cheaper sources were measured and
-//! rejected (`_docs/reviews/2026-08-24_logs-tab-source-scout.md`):
+//! rejected (the design notes):
 //!
 //! - **`AuditRecord` + `list_state.toml`** carry config-change history and
 //!   list-refresh status and **no error log at all** — `dns/handler.rs`
@@ -20,7 +20,7 @@
 //! the category **semantic**: the level already *is* error/warn/info, so
 //! nothing has to be inferred from message text.
 //!
-//! # Hot-path contract (CLAUDE.md Design Rule 1)
+//! # Hot-path contract (the project rules Design Rule 1)
 //!
 //! `dns/handler.rs` emits from the query path, so this layer sits on it.
 //! Three properties keep the cost at zero for a query that succeeds:

@@ -20,14 +20,18 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::Context;
+use sha2::{Digest, Sha256};
 
+use crate::cli::commands::audit_emit::{current_uid, persist_cli_mutation_audit};
 use crate::cli::commands::init::{backup_config_for, default_config};
+use crate::cli::commands::start::RestartOnlyRuntimeFingerprint;
 use crate::cli::commands::target::{
     commit_prevalidated_single_write, prepare_raw_validated_single_locked,
     read_raw_or_empty_locked, CandidateInvalid, ConfigCommitDisposition,
 };
 use crate::cli::exit_codes::{CONFIG, SUCCESS};
 use crate::config::atomic_write::{hardened_atomic_create_only_at, AtomicCreateOnlyAtOpts};
+use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
 use crate::config::loader::{
     load_config_v5_executable_under_editor_guard, EditorGuardedLoadFailure,
 };
@@ -80,10 +84,10 @@ fn run_edit_with_runner(
     let guard = write_lock::acquire_for_write(config_path)?;
     let canonical_master = guard.canonical_master().to_path_buf();
 
-    let created = {
+    let scaffold = {
         let plan = guard.tree_io().plan_master_target()?;
         if !plan.is_new() {
-            false
+            None
         } else {
             let target = plan.materialize()?;
             let scaffold = missing_master_scaffold(&canonical_master);
@@ -106,14 +110,22 @@ fn run_edit_with_runner(
                 },
             )
             .map_err(|e| anyhow::anyhow!("cannot create default config: {e}"))?;
-            true
+            Some(scaffold)
         }
     };
-    if created {
+    if let Some(scaffold) = scaffold {
         println!(
             "created default schema-5 config at {}",
             canonical_master.display()
         );
+        // The scaffold stays even when the edit below ends without a commit.
+        persist_cli_mutation_audit(&canonical_master, || {
+            AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+                .with_uid(current_uid())
+                .with_action("config.edit.scaffold")
+                .with_files([&canonical_master])
+                .with_post_hash(Some(hex::encode(Sha256::digest(&scaffold))))
+        });
     }
 
     // The guard pins the tree, but the daemon user can still replace a file
@@ -185,6 +197,10 @@ fn run_edit_with_runner(
         };
     }
 
+    let hashes = (
+        hex::encode(Sha256::digest(&original)),
+        hex::encode(Sha256::digest(&edited)),
+    );
     let prepared = verify_post_editor_integrity(&guard).and_then(|()| {
         prepare_raw_validated_single_locked(&guard, &canonical_master, &canonical_master, edited)
     });
@@ -200,9 +216,35 @@ fn run_edit_with_runner(
             keep(copy_dir)
         ),
     };
+    let restart_only = restart_only_fingerprint(&guard, &canonical_master);
     match commit_prevalidated_single_write(prepared) {
         Ok(()) => {
+            let restart_changed = restart_only.and_then(|before| {
+                let after = restart_only_fingerprint(&guard, &canonical_master)?;
+                Some(before.changed_sections(&after))
+            });
+            drop(guard);
+            let (pre_hash, post_hash) = hashes;
+            persist_cli_mutation_audit(&canonical_master, || {
+                AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+                    .with_uid(current_uid())
+                    .with_action("config.edit")
+                    .with_files([&canonical_master])
+                    .with_pre_hash(Some(pre_hash))
+                    .with_post_hash(Some(post_hash))
+            });
             println!("config is valid");
+            if let Some(changed) = restart_changed.filter(|changed| !changed.is_empty()) {
+                // The CLI cannot see the daemon's start-time values, so this
+                // is conditional; the journal line is the proof.
+                eprintln!(
+                    "note: sections changed that need a restart: {}. Unless the daemon \
+                     already runs these values, it refuses every reload until `systemctl \
+                     restart purge-warden`. The journal then shows `reload requires daemon \
+                     restart`.",
+                    changed.join(", ")
+                );
+            }
             Ok(SUCCESS)
         }
         Err(error) if error.disposition() == ConfigCommitDisposition::Uncertain => {
@@ -219,6 +261,18 @@ fn run_edit_with_runner(
 }
 
 const COPY_NAME: &str = "config.toml";
+
+/// What the daemon's reload check compares, read from the tree on disk.
+/// `None` when the tree does not load: a repair has nothing to compare with.
+fn restart_only_fingerprint(
+    guard: &write_lock::ConfigWriteLock,
+    master: &Path,
+) -> Option<RestartOnlyRuntimeFingerprint> {
+    let now = time::OffsetDateTime::now_utc();
+    let loaded = load_config_v5_executable_under_editor_guard(guard, master, now).ok()?;
+    let projected = loaded.config.validation_projection().ok()?;
+    RestartOnlyRuntimeFingerprint::from_config(&projected).ok()
+}
 
 /// Keep the private copy after a refusal so the operator's edits survive.
 fn keep(copy_dir: tempfile::TempDir) -> String {
@@ -491,6 +545,70 @@ mod tests {
         .unwrap();
         assert_eq!(renamed, SUCCESS);
         assert_eq!(fs::read_to_string(&master).unwrap(), renamed_bytes);
+    }
+
+    #[test]
+    fn run_edit_commit_writes_record_with_file_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let master = tmp.path().join("config.toml");
+        fs::write(&master, valid_config()).unwrap();
+        let log = crate::cli::commands::audit::audit_log_path_for(&master);
+
+        let unchanged =
+            run_edit_with_runner(&master, "editor", &[], |_, _, _| Ok(successful_status()))
+                .unwrap();
+        assert_eq!(unchanged, SUCCESS);
+        assert!(!log.exists(), "an unchanged edit writes nothing");
+
+        let edited = format!("{}# edited by the operator\n", valid_config());
+        let code = run_edit_with_runner(&master, "editor", &[], |_, _, target| {
+            fs::write(target, &edited).unwrap();
+            Ok(successful_status())
+        })
+        .unwrap();
+        assert_eq!(code, SUCCESS);
+
+        let sha = |bytes: &str| hex::encode(Sha256::digest(bytes));
+        let record = crate::cli::commands::audit_emit::last_record(&master);
+        assert_eq!(record.action.as_deref(), Some("config.edit"));
+        assert_eq!(
+            record.files,
+            vec![fs::canonicalize(&master).unwrap().display().to_string()]
+        );
+        assert_eq!(record.pre_hash, Some(sha(valid_config())));
+        assert_eq!(record.post_hash, Some(sha(&edited)));
+        assert_eq!(record.uid, current_uid());
+        let lines = fs::read_to_string(&log).unwrap();
+        assert!(!lines.contains("edited by the operator"), "{lines}");
+    }
+
+    #[test]
+    fn edit_records_the_scaffold_even_when_the_editor_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let master = tmp.path().join("config.toml");
+        let mut copy = std::path::PathBuf::new();
+
+        let result = run_edit_with_runner(&master, "editor", &[], |_, _, target| {
+            copy = target.to_path_buf();
+            Ok(failing_status())
+        });
+        assert!(result.is_err());
+        fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+
+        let log = crate::cli::commands::audit::audit_log_path_for(&master);
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+        let record = crate::cli::commands::audit_emit::last_record(&master);
+        assert_eq!(record.action.as_deref(), Some("config.edit.scaffold"));
+        assert_eq!(
+            record.files,
+            vec![fs::canonicalize(&master).unwrap().display().to_string()]
+        );
+        assert_eq!(record.pre_hash, None);
+        assert_eq!(
+            record.post_hash,
+            Some(hex::encode(Sha256::digest(fs::read(&master).unwrap())))
+        );
+        assert_eq!(record.uid, current_uid());
     }
 
     #[test]

@@ -166,8 +166,10 @@ file_is_relocated_test_module() {
         # on it, so "contains `mod <name>;`, optionally with stuff before it"
         # is unambiguous without anchoring the visibility prefix at all.
         result=$(awk -v mod_name="$mod_name" '
-            /^#\[cfg\([^)]*test/ { pending = 1; next }
-            /^#\[/ { next }
+            # A multi-line `#[allow(` ... `)]` keeps pending through its inner lines.
+            in_attr { if (index($0, "]")) in_attr = 0; next }
+            /^#\[cfg\([^)]*test/ { pending = 1 }
+            /^#\[/ { if (!index($0, "]")) in_attr = 1; next }
             {
                 if (pending && index($0, "mod " mod_name ";") > 0 && $0 ~ /;[[:space:]]*$/) {
                     print "yes"; exit
@@ -192,13 +194,15 @@ in_test_module() {
     local file="$1" target="$2"
     local result
     result=$(awk -v target="$target" '
+        # A multi-line `#[allow(` ... `)]` keeps pending_test through its inner lines.
+        in_attr { if (index($0, "]")) in_attr = 0; next }
         /^}/ { last_close = NR }
         /^#\[cfg\(test\)\]/ { pending_test = 1 }
         /^mod [A-Za-z_][A-Za-z0-9_]*[[:space:]]*\{/ {
             if (pending_test) { last_test_open = NR }
             pending_test = 0
         }
-        /^#\[/ { next }
+        /^#\[/ { if (!index($0, "]")) in_attr = 1; next }
         { pending_test = 0 }
         NR == target {
             print (last_test_open > last_close) ? "yes" : "no"

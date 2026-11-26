@@ -6,7 +6,7 @@
 //! `bucket as usize` so the hot path is branch-free after the classifier
 //! match.
 //!
-//! See `_docs/features/query_type_stats.md` §"Data structures" for the design
+//! See the design notes §"Data structures" for the design
 //! rationale and the security signal table that drives the bucket choice.
 
 use hickory_proto::rr::RecordType;

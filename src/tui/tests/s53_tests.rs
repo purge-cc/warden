@@ -2329,3 +2329,140 @@ async fn catalog_picker_tab_walks_the_footer_and_cancel_writes_nothing() {
         "Cancel must not write the staged row"
     );
 }
+
+const ADS_BLOCK: &str = r#"
+[[blocklists]]
+id = "privacy-ads"
+display_name = "Privacy ads"
+url = "https://example.com/ads.txt"
+format = "domains"
+enabled = true
+base = "deny"
+"#;
+
+/// Every record names the TUI as its origin through the action, carries the
+/// operator uid, and lists the config files the write touched.
+fn assert_tui_record(
+    record: &crate::config::audit::AuditRecord,
+    action: &str,
+    scope: &str,
+    target: Option<&str>,
+) {
+    use crate::cli::commands::audit_emit::current_uid;
+    use crate::config::audit::{AuditEvent, AuditResult};
+    assert_eq!(record.event, AuditEvent::CliMutation);
+    assert_eq!(record.result, AuditResult::Ok);
+    assert_eq!(record.action.as_deref(), Some(action));
+    assert_eq!(record.scope.as_deref(), Some(scope));
+    assert_eq!(record.target_id.as_deref(), target);
+    assert_eq!(record.uid, current_uid());
+    assert!(!record.files.is_empty());
+}
+
+#[test]
+fn catalog_picker_records_each_changed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = mk_master_with_blocklist(&dir, ADS_BLOCK);
+    let rows = [
+        catalog_row(
+            "privacy-ads",
+            "https://example.com/ads.txt",
+            BlocklistBase::Deny,
+            false,
+            crate::tui::app::CatalogRowState::Subscribed { enabled: true },
+        ),
+        catalog_row(
+            "catalog-new",
+            "https://example.com/new.txt",
+            BlocklistBase::Deny,
+            true,
+            crate::tui::app::CatalogRowState::NotSubscribed,
+        ),
+    ];
+
+    assert_eq!(
+        apply_catalog_picker_changes(&master, &rows).unwrap(),
+        (1, 1)
+    );
+
+    // `tail` returns the oldest record first.
+    let log = crate::cli::commands::audit::audit_log_path_for(&master);
+    let records: Vec<_> = crate::config::audit::tail(&log, 2)
+        .unwrap()
+        .into_iter()
+        .map(|(line, record)| record.unwrap_or_else(|e| panic!("{line}: {e}")))
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_tui_record(
+        &records[0],
+        "blocklist.tui_catalog_set_enabled",
+        "blocklist",
+        Some("privacy-ads"),
+    );
+    assert_eq!(records[0].fields_after.as_deref(), Some("enabled=false"));
+    assert_tui_record(
+        &records[1],
+        "blocklist.tui_catalog_add",
+        "blocklist",
+        Some("catalog-new"),
+    );
+    assert_eq!(
+        records[1].fields_after.as_deref(),
+        Some("https://example.com/new.txt")
+    );
+    for record in &records {
+        assert!(record.files.iter().all(|f| f.ends_with("config.toml")));
+    }
+}
+
+#[test]
+fn list_edit_records_the_url_it_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = mk_master_with_blocklist(&dir, ADS_BLOCK);
+    let live = load_config(&master, time::OffsetDateTime::now_utc())
+        .unwrap()
+        .config
+        .blocklists[0]
+        .clone();
+    let mut modal = modal_opened_for(live);
+    modal.url = "https://example.com/ads-v2.txt".into();
+
+    apply_list_edit(&master, &modal, "privacy-ads", false, None).unwrap();
+
+    let record = crate::cli::commands::audit_emit::last_record(&master);
+    assert_tui_record(
+        &record,
+        "blocklist.tui_edit",
+        "blocklist",
+        Some("privacy-ads"),
+    );
+    assert_eq!(
+        record.fields_before.as_deref(),
+        Some("https://example.com/ads.txt")
+    );
+    assert_eq!(
+        record.fields_after.as_deref(),
+        Some("https://example.com/ads-v2.txt")
+    );
+    assert!(record.files.iter().all(|f| f.ends_with("config.toml")));
+}
+
+#[test]
+fn source_removal_records_the_source_and_a_refusal_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "https://example.com/orphan-list.txt";
+    let master = write_promote_master(&dir, source);
+    let log = crate::cli::commands::audit::audit_log_path_for(&master);
+
+    // A refused removal must leave no record behind.
+    assert!(remove_source_from_master(&master, "https://example.com/not-there.txt").is_err());
+    assert!(!log.exists(), "a refused removal wrote an audit record");
+
+    remove_source_from_master(&master, source).unwrap();
+
+    let record = crate::cli::commands::audit_emit::last_record(&master);
+    assert_tui_record(&record, "lists.tui_source_remove", "global", None);
+    assert_eq!(record.record_value.as_deref(), Some(source));
+    // This writer records the path as given, not a canonical one.
+    assert_eq!(record.files, [master.display().to_string()]);
+}

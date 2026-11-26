@@ -1,4 +1,4 @@
-//! rev-2606 `rev2606-config-io-hygiene`: byte-pins for the operator-facing
+//! an internal review `rev2606-config-io-hygiene`: byte-pins for the operator-facing
 //! refusal / hint strings this fix sprint introduces. Same intent as
 //! `tests/frozen_strings_entity_contracts.rs` — a silent rename the inline
 //! tests miss surfaces here at code review (RR3 frozen-strings).

@@ -3,7 +3,7 @@
 //!
 //! Deliberately NOT full CRUD: schedules are authored via `warden device
 //! quiet` (one-shot) or directly in TOML (recurring). This module is the
-//! recovery/inspection path the rev-2606 schema-validator-01 escalation
+//! recovery/inspection path the an internal review schema-validator-01 escalation
 //! called out — before it existed, a leftover quiet schedule could only
 //! be removed by hand-editing the config.
 //!
@@ -13,31 +13,97 @@
 //! per-file `toml::Value` surgery through the same hardened seats every
 //! entity verb uses.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
 use toml::Value;
 
+use super::audit_emit::{current_uid, persist_cli_mutation_audit};
 use super::format_config_errors;
 use super::ipc_reload;
 use super::target::{
-    read_or_empty_locked, remove_id_keyed, write_value_validated_locked,
+    read_or_empty_locked, remove_id_keyed, upsert_id_keyed, write_value_validated_locked,
     write_values_validated_locked, StagedWrite,
 };
+use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
 use crate::config::loader::{
     load_config_for_schema_under_guard, load_current_config, LoadedConfig,
 };
 use crate::config::schema::TARGET_SCHEMA_VERSION_V5;
 use crate::config::write_lock::{acquire_for_write, ConfigWriteLock};
+use crate::policy_write::{find_id_entry_mut, ScheduleOp};
 use crate::profiles::schedule::{local_now, ParsedSchedule};
+
+impl ScheduleOp {
+    /// Applies the operation to `doc`, one file of the config tree. An add
+    /// writes the whole row and replaces a row with the same id, so a
+    /// re-quiet in the same second leaves one row. `false` means the add
+    /// replaced a row, or the file holds no row with the id of a set or
+    /// remove.
+    pub(crate) fn stage(&self, doc: &mut Value) -> anyhow::Result<bool> {
+        match self {
+            Self::Add {
+                id,
+                display_name,
+                target_type,
+                target_id,
+                profile,
+                days,
+                hours,
+                expires_at,
+            } => {
+                let mut row = toml::Table::new();
+                row.insert("id".into(), Value::String(id.clone()));
+                row.insert("display_name".into(), Value::String(display_name.clone()));
+                row.insert("target_type".into(), Value::String(target_type.clone()));
+                row.insert("target_id".into(), Value::String(target_id.clone()));
+                row.insert("profile".into(), Value::String(profile.clone()));
+                let days = days.iter().cloned().map(Value::String).collect();
+                row.insert("days".into(), Value::Array(days));
+                row.insert("hours".into(), Value::String(hours.clone()));
+                if let Some(expires_at) = expires_at {
+                    row.insert("expires_at".into(), Value::String(expires_at.clone()));
+                }
+                upsert_id_keyed(doc, "schedules", id, Value::Table(row))
+            }
+            Self::Set { id, field, value } => {
+                let Some(entry) = find_id_entry_mut(doc, "schedules", id)? else {
+                    return Ok(false);
+                };
+                let row = entry
+                    .as_table_mut()
+                    .context("schedule entry is not a TOML table")?;
+                let value = match field.as_str() {
+                    "display_name" | "profile" | "hours" | "expires_at" => {
+                        Value::String(value.clone())
+                    }
+                    "days" => Value::Array(
+                        value
+                            .split(',')
+                            .map(|day| Value::String(day.trim().to_owned()))
+                            .collect(),
+                    ),
+                    other => bail!(
+                        "unknown schedule field: {other}. Valid: display_name, profile, days, \
+                         hours, expires_at"
+                    ),
+                };
+                row.insert(field.clone(), value);
+                Ok(true)
+            }
+            Self::Remove { id } => remove_id_keyed(doc, "schedules", id),
+        }
+    }
+}
 
 /// Remove every `[[schedules]]` row whose `expires_at` is in the past
 /// from the file that defines it. Returns the pruned ids.
 ///
 /// Callers treat failure as non-fatal: an expired row is inert at
 /// resolver build (`ParsedSchedule::is_active` checks expiry first), so
-/// the prune is hygiene, never correctness. Call sites: the daemon's
-/// 60-second schedule tick and `warden device quiet`'s pre-clean.
+/// the prune is hygiene, never correctness. The only production caller is
+/// `warden device quiet`'s pre-clean; the daemon's 60-second schedule tick
+/// rebuilds the profile map and prunes nothing.
 ///
 /// Multi-file safe: only files from the loaded include graph that
 /// actually contain an expired row are rewritten. If the post-prune
@@ -49,16 +115,18 @@ pub fn prune_expired_schedules(
     now: time::OffsetDateTime,
 ) -> anyhow::Result<Vec<String>> {
     let guard = acquire_for_write(config_path)?;
-    prune_expired_schedules_locked(&guard, config_path, now)
+    let pruned = prune_expired_schedules_locked(&guard, config_path, now)?;
+    Ok(pruned.into_iter().map(|(id, _)| id).collect())
 }
 
 /// Guarded prune entry point for compound writers. Reloads under `guard` so
 /// a caller's earlier reader snapshot can never decide this mutation.
+/// Returns each pruned id with the file it left.
 pub(crate) fn prune_expired_schedules_locked(
     guard: &ConfigWriteLock,
     config_path: &Path,
     now: time::OffsetDateTime,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Vec<(String, PathBuf)>> {
     let loaded =
         load_config_for_schema_under_guard(guard, config_path, TARGET_SCHEMA_VERSION_V5, now)
             .map_err(format_config_errors)?;
@@ -73,14 +141,14 @@ pub(crate) fn prune_expired_schedules_locked(
         return Ok(Vec::new());
     }
 
-    let mut pruned: Vec<String> = Vec::new();
+    let mut pruned: Vec<(String, PathBuf)> = Vec::new();
     let mut writes: Vec<StagedWrite> = Vec::new();
     for file in &loaded.files_loaded {
         let (mut doc, _) = read_or_empty_locked(guard, config_path, file)?;
         let mut changed = false;
         for id in &expired {
-            if remove_id_keyed(&mut doc, "schedules", id)? {
-                pruned.push(id.clone());
+            if (ScheduleOp::Remove { id: id.clone() }).stage(&mut doc)? {
+                pruned.push((id.clone(), file.clone()));
                 changed = true;
             }
         }
@@ -206,7 +274,7 @@ pub async fn run_remove(config_path: &Path, socket_path: &Path, id: &str) -> any
         })?;
 
     let (mut doc, _) = read_or_empty_locked(&guard, config_path, &owner)?;
-    let removed = remove_id_keyed(&mut doc, "schedules", id)?;
+    let removed = ScheduleOp::Remove { id: id.to_string() }.stage(&mut doc)?;
     if !removed {
         bail!(
             "schedule \"{id}\" vanished from {} between locate and remove — retry",
@@ -215,6 +283,14 @@ pub async fn run_remove(config_path: &Path, socket_path: &Path, id: &str) -> any
     }
     write_value_validated_locked(&guard, config_path, &owner, &doc)?;
     drop(guard);
+    persist_cli_mutation_audit(config_path, || {
+        AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+            .with_uid(current_uid())
+            .with_action("schedule.remove")
+            .with_scope("schedule")
+            .with_target_id(id)
+            .with_files([config_path, owner.as_path()])
+    });
     println!("removed schedule {id}");
 
     let outcome = ipc_reload::attempt_reload(socket_path).await;
@@ -427,6 +503,32 @@ expires_at = "2999-01-01T00:00:00Z"
             .schedules
             .iter()
             .any(|s| s.id.as_str() == "quiet-tablet-001122"));
+    }
+
+    #[tokio::test]
+    async fn run_remove_writes_cli_mutation_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = mk_multi_file(&dir);
+        run_remove(
+            &master,
+            &dir.path().join("ghost.sock"),
+            "quiet-tablet-998877",
+        )
+        .await
+        .unwrap();
+        let record = super::super::audit_emit::last_record(&master);
+        assert_eq!(record.event, AuditEvent::CliMutation);
+        assert_eq!(record.action.as_deref(), Some("schedule.remove"));
+        assert_eq!(record.target_id.as_deref(), Some("quiet-tablet-998877"));
+        assert_eq!(record.uid, current_uid());
+        assert!(
+            record
+                .files
+                .iter()
+                .any(|file| file.ends_with("schedules.d/quiet.toml")),
+            "the record names the file the row left: {:?}",
+            record.files
+        );
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
-//! Sprint 44 T4 — Local DNS Scoping v2 frozen-strings test (R3 BLOCK).
+//! an earlier release — Local DNS Scoping v2 frozen-strings test (R3 BLOCK).
 //!
 //! Pins every operator-facing line declared in
-//! `_docs/features/local_dns_scoping.md` §2 byte-for-byte. The test BLOCKS
+//! the design notes §2 byte-for-byte. The test BLOCKS
 //! the `v0.4.7-local-dns-scoping` tag: if any const drifts from the
 //! table the tag step refuses to cut.
 //!
@@ -111,7 +111,7 @@ fn local_records_ttl_out_of_range_byte_for_byte() {
     );
 }
 
-// rev-2606 cfg-validator-04 — FQDN syntax gate (additive pins).
+// an internal review cfg-validator-04 — FQDN syntax gate (additive pins).
 
 #[test]
 fn local_records_invalid_fqdn_domain_byte_for_byte() {

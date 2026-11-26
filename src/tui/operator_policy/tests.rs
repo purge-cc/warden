@@ -1372,3 +1372,393 @@ async fn abandon_clears_only_the_exact_pending_property_intent() {
         ));
     }
 }
+
+// Plan warnings on the review and outcome screens.
+
+const SUFFIX_WARNING_LIST: &str = "local";
+
+fn suffix_warning_text() -> String {
+    crate::mcp::psl::suffix_warning(SUFFIX_WARNING_LIST, "||co.uk^").unwrap()
+}
+
+fn warning_plan(
+    request: &crate::operator_rules::BatchRequest,
+    warnings: Vec<String>,
+    warning_count: usize,
+) -> RetainedPlan {
+    let mut plan = retained_plan(request);
+    plan.summary.warning_count = warning_count;
+    plan.impact_rows
+        .extend(warnings.into_iter().map(|value| PlanImpactRow {
+            kind: "warning".into(),
+            value,
+        }));
+    plan
+}
+
+fn dialog_with(workflow: OperatorPolicyWorkflow) -> PolicyDialog {
+    PolicyDialog {
+        id: 1,
+        origin: PolicyOrigin::Mount,
+        workflow: Some(workflow),
+        adapter: None,
+        preparing: false,
+        preparation_error: None,
+        prefix_outcome: None,
+        discard_operations: None,
+    }
+}
+
+fn dialog_frame(dialog: PolicyDialog, width: u16, height: u16) -> String {
+    let mut app = crate::tui::App::known_standalone_for_test();
+    app.operator_policy = Some(dialog);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| crate::tui::ui::render(frame, &mut app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    buffer
+        .content()
+        .chunks(buffer.area.width as usize)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>() + "\n")
+        .collect()
+}
+
+fn planned_workflow(warnings: Vec<String>, warning_count: usize) -> OperatorPolicyWorkflow {
+    let mut workflow = OperatorPolicyWorkflow::new("a".repeat(64), vec![operation()]).unwrap();
+    let attempt = workflow.begin_plan().unwrap();
+    let plan = warning_plan(&attempt.request, warnings, warning_count);
+    assert!(workflow.finish_plan(attempt.ticket, Ok(plan)));
+    workflow
+}
+
+fn outcome_workflow(warnings: Vec<String>, warning_count: usize) -> OperatorPolicyWorkflow {
+    let mut workflow = planned_workflow(warnings, warning_count);
+    let apply = workflow.begin_apply().unwrap();
+    assert!(workflow.finish_apply(
+        apply.ticket,
+        Ok(receipt(&apply.request.request_id, "op-1", "applied"))
+    ));
+    workflow
+}
+
+/// The warning as the screen shows it: labelled, as the CLI prints it.
+fn labelled(warning: &str) -> String {
+    format!("warning: {warning}")
+}
+
+fn assert_whole_warning(text: &str, warning: &str) {
+    for line in crate::tui::text::wrap(&labelled(warning), crate::tui::modal_form::VERBATIM_WRAP) {
+        assert!(text.contains(line.trim_end()), "missing {line:?}:\n{text}");
+    }
+}
+
+#[test]
+fn review_shows_a_plan_warning_whole_above_the_impact_rows() {
+    let warning = suffix_warning_text();
+    let text = dialog_frame(
+        dialog_with(planned_workflow(vec![warning.clone()], 1)),
+        80,
+        24,
+    );
+    assert_whole_warning(&text, &warning);
+    assert!(
+        text.contains("warning: custom list local: rule ||co.uk^"),
+        "{text}"
+    );
+    let first = crate::tui::text::wrap(&labelled(&warning), crate::tui::modal_form::VERBATIM_WRAP)
+        .remove(0);
+    assert!(
+        text.find(first.trim_end()).unwrap() < text.find("profile · default").unwrap(),
+        "{text}"
+    );
+}
+
+#[test]
+fn review_names_the_warnings_not_loaded_yet() {
+    let text = dialog_frame(
+        dialog_with(planned_workflow(vec![suffix_warning_text()], 3)),
+        80,
+        24,
+    );
+    assert!(
+        text.contains("2 more warning(s) not loaded yet; press n to load more rows"),
+        "{text}"
+    );
+}
+
+#[test]
+fn outcome_shows_the_plan_warning_again() {
+    let warning = suffix_warning_text();
+    let text = dialog_frame(
+        dialog_with(outcome_workflow(vec![warning.clone()], 1)),
+        80,
+        24,
+    );
+    assert!(text.contains("POLICY OUTCOME"), "{text}");
+    assert_whole_warning(&text, &warning);
+}
+
+#[test]
+fn outcome_names_the_warnings_not_shown() {
+    let text = dialog_frame(
+        dialog_with(outcome_workflow(vec![suffix_warning_text()], 3)),
+        80,
+        24,
+    );
+    assert!(text.contains("2 more warning(s) not shown"), "{text}");
+    println!("outcome with warnings not shown 80x24\n{text}");
+}
+
+#[test]
+fn review_without_warnings_adds_no_warning_rows() {
+    let text = dialog_frame(dialog_with(planned_workflow(Vec::new(), 0)), 80, 24);
+    assert!(text.contains("REVIEW POLICY PLAN"), "{text}");
+    assert!(!text.contains("warning"), "{text}");
+}
+
+#[test]
+fn a_hostile_plan_warning_is_scrubbed_on_screen() {
+    let mut app = crate::tui::App::known_standalone_for_test();
+    app.operator_policy = Some(dialog_with(planned_workflow(
+        vec!["evil\x1b[31m\u{202E}x.test".into()],
+        1,
+    )));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| crate::tui::ui::draw_frame(frame, &mut app))
+        .unwrap();
+    let symbols: Vec<&str> = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(symbols
+        .iter()
+        .all(|s| !s.contains('\x1b') && !s.contains('\u{202E}')));
+    assert!(symbols.iter().any(|s| s.contains('\u{FFFD}')));
+}
+
+#[test]
+fn policy_warning_captures() {
+    let warning = suffix_warning_text();
+    for (width, height) in [(80, 24), (80, 32)] {
+        let review = dialog_frame(
+            dialog_with(planned_workflow(vec![warning.clone()], 1)),
+            width,
+            height,
+        );
+        assert_whole_warning(&review, &warning);
+        println!("review with warning {width}x{height}\n{review}");
+        let clean = dialog_frame(dialog_with(planned_workflow(Vec::new(), 0)), width, height);
+        assert!(!clean.contains("warning"), "{clean}");
+        println!("review without warning {width}x{height}\n{clean}");
+        let outcome = dialog_frame(
+            dialog_with(outcome_workflow(vec![warning.clone()], 1)),
+            width,
+            height,
+        );
+        assert_whole_warning(&outcome, &warning);
+        assert!(
+            outcome.find("Persistence").unwrap() < outcome.find("warning: custom list").unwrap(),
+            "{outcome}"
+        );
+        println!("outcome with warning {width}x{height}\n{outcome}");
+    }
+}
+
+#[test]
+fn aborted_outcome_shows_no_plan_warning() {
+    let mut workflow = planned_workflow(vec![suffix_warning_text()], 3);
+    let apply = workflow.begin_apply().unwrap();
+    let mut aborted = receipt(&apply.request.request_id, "op-1", "not_required");
+    aborted.persistence = PersistenceState::Aborted;
+    assert!(workflow.finish_apply(apply.ticket, Ok(aborted)));
+    let text = dialog_frame(dialog_with(workflow), 80, 24);
+    assert!(text.contains("POLICY OUTCOME"), "{text}");
+    assert!(text.contains("aborted"), "{text}");
+    assert!(!text.contains("warning:"), "{text}");
+    assert!(!text.contains("more warning(s)"), "{text}");
+}
+
+fn dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+async fn seed_property_journal(config_path: &Path) {
+    recovery::begin_property(
+        config_path.to_path_buf(),
+        PolicyOrigin::ProfileMounts {
+            profile_id: "default".into(),
+            properties_committed: false,
+        },
+        vec![operation()],
+        ProfilePrefix {
+            profile_id: "default".into(),
+            patch: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn startup_load_creates_nothing_in_an_empty_config_directory() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(recovery::load(root.path().join("config.toml"))
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(dir_names(root.path()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn startup_load_creates_nothing_when_state_lives_apart() {
+    let base = tempfile::tempdir().unwrap();
+    let etc = base.path().join("etc/purge-warden");
+    let state = base.path().join("var/lib/purge-warden");
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let _mapping = crate::config::state_dir::map_for_test(&etc, &state);
+    assert!(recovery::load(etc.join("config.toml"))
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(dir_names(&etc), Vec::<String>::new());
+    assert_eq!(dir_names(&state), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn startup_load_creates_no_missing_config_directory() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(recovery::load(root.path().join("missing/config.toml"))
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(dir_names(root.path()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn startup_load_still_finds_a_seeded_store() {
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    seed_property_journal(&config_path).await;
+    assert!(matches!(
+        recovery::load(config_path).await.unwrap(),
+        Some(recovery::JournalState::PropertyPending { .. })
+    ));
+
+    // State kept apart from the config root: the probe must look where the
+    // store opens, or a pending journal is silently skipped.
+    let base = tempfile::tempdir().unwrap();
+    let etc = base.path().join("etc/purge-warden");
+    let state = base.path().join("var/lib/purge-warden");
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let _mapping = crate::config::state_dir::map_for_test(&etc, &state);
+    let config_path = etc.join("config.toml");
+    seed_property_journal(&config_path).await;
+    assert!(matches!(
+        recovery::load(config_path).await.unwrap(),
+        Some(recovery::JournalState::PropertyPending { .. })
+    ));
+}
+
+#[tokio::test]
+async fn startup_load_keeps_a_staging_file() {
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    seed_property_journal(&config_path).await;
+    let staging = recovery::entry_path(&config_path)
+        .parent()
+        .unwrap()
+        .join(".write.next");
+    std::fs::write(&staging, b"{}").unwrap();
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600)).unwrap();
+    recovery::load(config_path).await.unwrap();
+    assert!(staging.exists());
+}
+
+#[tokio::test]
+async fn startup_load_refuses_a_symlinked_store_base() {
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = root.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, root.path().join(".warden-tui-uor")).unwrap();
+    let error = recovery::load(root.path().join("config.toml"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::StorageUnavailable);
+}
+
+#[tokio::test]
+async fn startup_load_refuses_a_file_in_place_of_the_store_base() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join(".warden-tui-uor"), b"x").unwrap();
+    let error = recovery::load(root.path().join("config.toml"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::StorageUnavailable);
+}
+
+#[tokio::test]
+async fn startup_load_refuses_a_symlinked_namespace_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    seed_property_journal(&config_path).await;
+    let namespace = recovery::entry_path(&config_path)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let moved = root.path().join("moved");
+    std::fs::rename(&namespace, &moved).unwrap();
+    symlink(&moved, &namespace).unwrap();
+    let error = recovery::load(config_path).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::StorageUnavailable);
+}
+
+#[tokio::test]
+async fn startup_load_reports_an_unreadable_config_parent() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads every directory
+    }
+    let root = tempfile::tempdir().unwrap();
+    let locked = root.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = recovery::load(locked.join("config.toml")).await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(result.unwrap_err().code(), ErrorCode::StorageUnavailable);
+}
+
+#[tokio::test]
+async fn startup_load_answers_a_held_lock_within_its_short_wait() {
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    seed_property_journal(&config_path).await;
+    let _holder = crate::config::write_lock::acquire_for_write(&config_path).unwrap();
+    let started = std::time::Instant::now();
+    let error = recovery::load(config_path).await.unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(error.code(), ErrorCode::StorageUnavailable);
+    assert!(elapsed >= std::time::Duration::from_secs(2), "{elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn startup_load_with_no_store_ignores_a_held_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    let _holder = crate::config::write_lock::acquire_for_write(&config_path).unwrap();
+    let started = std::time::Instant::now();
+    assert!(recovery::load(config_path).await.unwrap().is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}

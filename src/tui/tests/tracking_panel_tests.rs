@@ -86,7 +86,7 @@ fn to_patch_sends_all_three_fields() {
 
 #[test]
 fn frozen_strings_are_pinned() {
-    // Sprint 39: the Settings panel emits these two strings
+    // an earlier release: the Settings panel emits these two strings
     // byte-for-byte per design doc §3 QLP5. Test pins them so a
     // future refactor can't silently drift.
     assert_eq!(

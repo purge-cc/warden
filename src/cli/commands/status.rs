@@ -2,25 +2,33 @@
 //!
 //! # Exit codes
 //!
-//! - [`SUCCESS`] — the daemon answered over IPC.
-//! - [`FAILURE`] — the daemon is not reachable. `warden status` exists to
-//!   answer "is it up?", so returning 0 for "it is down" made the command
-//!   useless to the monitoring probes that are its main consumer.
+//! - [`SUCCESS`] — the daemon answered over IPC and reports no problem.
+//! - [`DEGRADED`] — the daemon answered, DNS filters, and a reason needs the
+//!   operator.
+//! - [`FAILURE`] — the daemon is not reachable, or it reports that DNS would
+//!   not filter. `warden status` exists to answer "is it up?", so returning 0
+//!   for "it is down" made the command useless to the monitoring probes that
+//!   are its main consumer.
 //! - [`CONFIG`] — the daemon is down *and* the config cannot be loaded.
 //!   Config problems dominate: without a readable config we cannot even
 //!   resolve the socket path, so "down" is not a claim we can make.
 
 use std::path::Path;
 
-use crate::cli::exit_codes::{CONFIG, FAILURE, SUCCESS};
+use crate::cli::exit_codes::{CONFIG, DEGRADED, FAILURE, SUCCESS};
 use crate::config::custom_list::{
     validate_flat_pack_tree, IgnoredPackEntries, IGNORED_PACK_ENTRIES,
 };
 use crate::config::loader::load_current_config;
 use crate::config::schema::validator::{inert_blocklists, InertListReason};
-use crate::ipc::protocol::{IpcCommand, IpcResponse};
+use crate::config::schema::{ClusterRole, ConfigV1};
+use crate::health::{Health, HealthLevel};
+use crate::ipc::auth_token::{NO_TOKEN_CONFIGURED_MSG, NO_TOKEN_FILE_MSG};
+use crate::ipc::errors::{IPC_ERROR_TOKEN_MISMATCH, IPC_ERROR_TOKEN_REQUIRED};
+use crate::ipc::protocol::{AgentAccessStatus, AgentCredentialStatus, IpcCommand, IpcResponse};
 use crate::ipc::socket_client;
 use crate::lists::status::ServedState;
+use crate::mcp::status::{self as agent_status, RestoreMarker};
 
 use super::pid;
 
@@ -49,22 +57,30 @@ pub async fn run_status(
             // in either renderer.
             let healthy = matches!(resp, IpcResponse::Status { .. });
             // Only worth asking for tracking stats if the daemon is
-            // actually answering status queries.
+            // actually answering status queries. A client-side refusal
+            // becomes an error reply, so the printers see it like a daemon's.
             let tracking = if healthy {
-                socket_client::send_command(socket_path, &IpcCommand::TrackingStats { token: None })
+                Some(
+                    socket_client::send_command(
+                        socket_path,
+                        &IpcCommand::TrackingStats { token: None },
+                    )
                     .await
-                    .ok()
+                    .unwrap_or_else(|e| IpcResponse::Error {
+                        message: e.to_string(),
+                    }),
+                )
             } else {
                 None
             };
+            let code = live_exit_code(&resp);
             if json {
                 print_live_status_json(config_path, resp, tracking, healthy)?;
-                Ok(if healthy { SUCCESS } else { FAILURE })
             } else {
                 // Bails on a non-Status reply, which `main` renders as 1.
                 print_live_status(config_path, resp, tracking)?;
-                Ok(SUCCESS)
             }
+            Ok(code)
         }
         Err(e) => {
             // Show IPC error in offline output so the user knows why
@@ -77,6 +93,53 @@ pub async fn run_status(
             }
         }
     }
+}
+
+/// A daemon that predates the health model reports no level, and that is not
+/// a problem to report.
+fn live_exit_code(resp: &IpcResponse) -> i32 {
+    let IpcResponse::Status { health, .. } = resp else {
+        return FAILURE;
+    };
+    match health.as_ref().map(|health| health.level) {
+        None | Some(HealthLevel::Ok) => SUCCESS,
+        Some(HealthLevel::Degraded) => DEGRADED,
+        Some(HealthLevel::Failing) => FAILURE,
+    }
+}
+
+/// Whether the tracking block is missing for want of the admin token. The
+/// client refuses on its own when it has no token to send, and the daemon
+/// refuses one it does not accept. With tracking off, no token would help.
+fn tracking_needs_token(tracking_enabled: Option<bool>, tracking: Option<&IpcResponse>) -> bool {
+    if tracking_enabled == Some(false) {
+        return false;
+    }
+    let Some(IpcResponse::Error { message }) = tracking else {
+        return false;
+    };
+    [
+        NO_TOKEN_FILE_MSG,
+        NO_TOKEN_CONFIGURED_MSG,
+        IPC_ERROR_TOKEN_REQUIRED,
+        IPC_ERROR_TOKEN_MISMATCH,
+    ]
+    .contains(&message.as_str())
+        || message.starts_with("could not read the token file")
+}
+
+fn format_health_lines(health: Option<&Health>) -> Vec<String> {
+    let Some(health) = health else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!("health:     {}", health.level.as_str())];
+    lines.extend(
+        health
+            .reasons
+            .iter()
+            .map(|reason| format!("            {}: {}", reason.code, reason.sentence)),
+    );
+    lines
 }
 
 /// Build the `warden status` upstream line from the per-server list:
@@ -141,12 +204,15 @@ fn print_live_status(
             // resource_budget is surfaced through the TUI Dashboard, not
             // the text CLI summary; the field is destructured here to
             // keep the pattern exhaustive but intentionally not printed.
+            dns_load: _,
             resource_budget: _,
             lists_memory_bytes: _,
             query_log_client_ips_supported: _,
-            tracking_enabled: _,
+            tracking_enabled,
             top_lists_24h_supported: _,
             upstream_servers,
+            agent_access,
+            health,
         } => {
             // Surface the daemon binary version in the header line when
             // it's reported (a daemon that predates this field sends "").
@@ -156,6 +222,9 @@ fn print_live_status(
                 println!("purge-warden v{version} is running (PID {pid})");
             }
             println!();
+            for line in format_health_lines(health.as_ref()) {
+                println!("{line}");
+            }
             println!("listen:     {listen}");
             // List the literal resolver addresses, kind-led and grouped,
             // when the daemon reports them; fall back to the legacy
@@ -225,6 +294,17 @@ fn print_live_status(
             for line in format_lc2_list_diagnostics(&lc2_list_diagnostics) {
                 println!("{line}");
             }
+            if let Some(block) = agent_access {
+                let now = time::OffsetDateTime::now_utc();
+                for line in agent_lines(&agent_section(block, config_path, now)) {
+                    println!("{line}");
+                }
+            }
+
+            if tracking_needs_token(tracking_enabled, tracking.as_ref()) {
+                println!();
+                println!("tracking:   not shown, needs the admin token");
+            }
 
             // Show tracking stats if available
             if let Some(IpcResponse::TrackingStats {
@@ -232,6 +312,7 @@ fn print_live_status(
                 blocked_total,
                 blocked_pct,
                 cache_hit_rate,
+                refused_security_total,
                 top_blocked,
                 prefetch_pool_size,
                 prefetch_promotions_total,
@@ -245,6 +326,9 @@ fn print_live_status(
                     queries_total, blocked_pct
                 );
                 println!("blocked:    {blocked_total}");
+                if refused_security_total > 0 {
+                    println!("refused:    {refused_security_total} (security, inside blocked)");
+                }
                 println!("cache rate: {cache_hit_rate:.1}%");
                 // Surface the prefetch hit-tracker so operators can
                 // watch the pool fill on a live deploy. Only print when
@@ -335,6 +419,7 @@ fn print_live_status_json(
         list_count,
         uptime_secs,
         query_log_drops,
+        dns_load,
         version,
         cache_cap,
         cache_weighted_size,
@@ -352,8 +437,15 @@ fn print_live_status_json(
         tracking_enabled,
         top_lists_24h_supported,
         upstream_servers,
+        agent_access,
+        health,
     } = resp
     {
+        // `null` means a daemon that predates the model.
+        map.insert(
+            "health".into(),
+            serde_json::to_value(&health).unwrap_or(serde_json::Value::Null),
+        );
         map.insert("pid".into(), pid.into());
         map.insert("listen".into(), listen.into());
         map.insert("upstream_mode".into(), upstream_mode.into());
@@ -368,6 +460,11 @@ fn print_live_status_json(
         map.insert(
             "query_log_drops".into(),
             serde_json::to_value(query_log_drops).unwrap_or(serde_json::Value::Null),
+        );
+        // `null` means a daemon that predates the counters.
+        map.insert(
+            "dns_load".into(),
+            serde_json::to_value(dns_load).unwrap_or(serde_json::Value::Null),
         );
         // Always emit these fields — defaults (empty string, 0) are
         // themselves a meaningful "older daemon" signal.
@@ -425,6 +522,10 @@ fn print_live_status_json(
         map.insert("lists_memory_bytes".into(), lists_memory_bytes.into());
         map.insert("tracking_enabled".into(), tracking_enabled.into());
         map.insert(
+            "tracking_needs_token".into(),
+            tracking_needs_token(tracking_enabled, tracking.as_ref()).into(),
+        );
+        map.insert(
             "top_lists_24h_supported".into(),
             top_lists_24h_supported.into(),
         );
@@ -440,6 +541,14 @@ fn print_live_status_json(
             "upstream_servers".into(),
             serde_json::to_value(&upstream_servers).unwrap_or_default(),
         );
+        // `null` from a daemon that sends no agent block.
+        map.insert(
+            "agent_access".into(),
+            agent_access
+                .map(|block| agent_section(block, config_path, now))
+                .and_then(|section| serde_json::to_value(section).ok())
+                .unwrap_or_default(),
+        );
     }
 
     if let Some(IpcResponse::TrackingStats {
@@ -447,6 +556,8 @@ fn print_live_status_json(
         blocked_total,
         blocked_pct,
         cache_hit_rate,
+        queries_failed,
+        refused_security_total,
         top_blocked,
         top_queried,
         hourly,
@@ -456,6 +567,11 @@ fn print_live_status_json(
     {
         map.insert("queries_total".into(), queries_total.into());
         map.insert("blocked_total".into(), blocked_total.into());
+        map.insert("queries_failed".into(), queries_failed.into());
+        map.insert(
+            "refused_security_total".into(),
+            refused_security_total.into(),
+        );
         map.insert(
             "blocked_pct".into(),
             serde_json::Number::from_f64(blocked_pct)
@@ -607,6 +723,10 @@ fn print_offline_status(
     }
     println!("update:     {}s", cfg.lists.update_interval_secs);
     println!("cache max:  {} entries", cfg.cache.max_entries);
+    let agent = offline_agent_block(config_path, cfg, now);
+    for line in agent_lines(&agent_section(agent, config_path, now)) {
+        println!("{line}");
+    }
 
     FAILURE
 }
@@ -676,6 +796,11 @@ fn print_offline_status_json(
                 ),
             );
             insert_ignored_pack_json(&mut map, config_path);
+            let agent = offline_agent_block(config_path, cfg, now);
+            map.insert(
+                "agent_access".into(),
+                serde_json::to_value(agent_section(agent, config_path, now)).unwrap_or_default(),
+            );
             map.insert("config_errors".into(), serde_json::Value::Array(Vec::new()));
             FAILURE
         }
@@ -702,6 +827,247 @@ fn print_offline_status_json(
         Err(e) => eprintln!("cannot serialise status JSON: {e}"),
     }
     code
+}
+
+/// The directory of the master config, below whose state directory the
+/// daemon and `warden config restore` keep their agent files.
+fn config_dir(config_path: &Path) -> &Path {
+    config_path.parent().unwrap_or_else(|| Path::new("."))
+}
+
+/// The agent block of the daemon-down page: the config, the state file and
+/// the configured certificate. An unreadable state file reads as no last use
+/// known.
+fn offline_agent_block(
+    config_path: &Path,
+    config: &ConfigV1,
+    now: time::OffsetDateTime,
+) -> AgentAccessStatus {
+    let parent = config_dir(config_path);
+    let state_dir = crate::config::state_dir::for_config_parent(parent);
+    let usage = crate::mcp::usage::read_snapshot(&state_dir).unwrap_or_default();
+    let (credentials, issues) = crate::mcp::credential::parse_entries(&config.api.credentials, now);
+    agent_status::build(
+        agent_status::Inputs {
+            api: &config.api,
+            state_dir: &state_dir,
+            credentials: &crate::mcp::credential::CredentialSet::new(credentials),
+            usage: &usage,
+            served: None,
+            read_only: config.cluster.enabled && config.cluster.role == ClusterRole::Secondary,
+            disabled: &agent_status::disabled_names(&issues),
+        },
+        now,
+    )
+}
+
+/// The agent block as both renderers show it: the facts and the warnings.
+#[derive(Debug, serde::Serialize)]
+struct AgentSection {
+    #[serde(flatten)]
+    status: AgentAccessStatus,
+    warnings: Vec<String>,
+}
+
+/// With agent access off the section is one line and nothing warns: the
+/// credentials and the certificate serve no one.
+fn agent_section(
+    status: AgentAccessStatus,
+    config_path: &Path,
+    now: time::OffsetDateTime,
+) -> AgentSection {
+    let mut warnings = Vec::new();
+    if status.enabled {
+        let restored = agent_status::read_restore(config_dir(config_path));
+        warnings = agent_warnings(
+            &status,
+            restored.as_ref().ok().and_then(Option::as_ref),
+            now,
+        );
+        if let Err(error) = restored {
+            warnings.push(format!(
+                "the restore marker does not read ({error:#}), so status cannot say whether \
+                 agent credentials came back from a restore"
+            ));
+        }
+    }
+    AgentSection { status, warnings }
+}
+
+fn agent_warnings(
+    status: &AgentAccessStatus,
+    restored: Option<&RestoreMarker>,
+    now: time::OffsetDateTime,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for credential in &status.credentials {
+        let name = &credential.name;
+        if credential.expired {
+            out.push(format!(
+                "credential {name} expired, its secret is refused; run \
+                 `warden credential replace {name}`"
+            ));
+        } else if let Some(days) = credential.expires_in_days {
+            out.push(format!(
+                "credential {name} expires in {days} day{}; run `warden credential replace {name}`",
+                if days == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    if !status.disabled.is_empty() {
+        out.push(format!(
+            "these credential entries do not load and their secrets are refused: {}; see \
+             `warden credential list`",
+            status.disabled.join(", ")
+        ));
+    }
+    for entry in status
+        .allow_from
+        .iter()
+        .filter(|entry| agent_status::public_range(entry))
+    {
+        out.push(format!(
+            "[api] allow_from entry {entry} is a public range: hosts outside the local network \
+             can reach /mcp"
+        ));
+    }
+    if status
+        .cert_not_after_unix
+        .is_some_and(|not_after| crate::api::agent_tls::expires_soon(not_after, now))
+    {
+        let renew = if status.tls == "generated" {
+            "run `warden agent cert regenerate`"
+        } else {
+            "renew it"
+        };
+        out.push(format!(
+            "the agent certificate expires within {} days or has expired; {renew}, then give \
+             every agent the new WARDEN_TLS_SHA256",
+            crate::api::tls_pair::EXPIRY_WARN_DAYS
+        ));
+    }
+    if let Some(error) = &status.cert_error {
+        out.push(format!("the agent certificate does not load: {error}"));
+    }
+    if let Some(marker) = restored {
+        let names: Vec<&str> = status
+            .credentials
+            .iter()
+            .filter(|credential| marker.ids.contains(&credential.id))
+            .map(|credential| credential.name.as_str())
+            .collect();
+        if !names.is_empty() {
+            out.push(format!(
+                "agent credentials came back from a restore on {}: {}; if this is a new host, \
+                 replace them (`warden credential replace NAME`)",
+                super::credential::day(marker.restored_at.date()),
+                names.join(", ")
+            ));
+        }
+    }
+    out
+}
+
+/// The section as text.
+fn agent_lines(section: &AgentSection) -> Vec<String> {
+    let status = &section.status;
+    if !status.enabled {
+        return vec!["agent:      off".into()];
+    }
+    let served = match status.serving {
+        Some(false) => " (not served; see the daemon log)",
+        _ => "",
+    };
+    let mut lines = vec![
+        format!("agent:      on, {}{served}", status.url),
+        format!("            TLS: {}", agent_tls_text(status)),
+        format!(
+            "            allow_from: {}",
+            if status.allow_from.is_empty() {
+                "loopback only".into()
+            } else {
+                status.allow_from.join(", ")
+            }
+        ),
+    ];
+    if status.read_only {
+        lines.push("            read-only: this node is a cluster secondary".into());
+    }
+    if status.credentials.is_empty() {
+        lines.push(
+            "            no credential; add one with \
+             `warden credential add NAME --level read-only`"
+                .into(),
+        );
+    }
+    // With no daemon and no saved state, nothing says whether a credential
+    // was ever used.
+    let unknown = status.serving.is_none() && status.usage_as_of.is_none();
+    for credential in &status.credentials {
+        lines.push(format!("            {}", agent_credential_line(credential)));
+        lines.push(format!(
+            "              last use: {}",
+            agent_last_use(credential, unknown)
+        ));
+    }
+    if let Some(at) = &status.usage_as_of {
+        lines.push(format!("            last use as of {at}"));
+    }
+    lines.extend(
+        section
+            .warnings
+            .iter()
+            .map(|warning| format!("warning: {warning}")),
+    );
+    lines
+}
+
+fn agent_tls_text(status: &AgentAccessStatus) -> String {
+    let kind = match status.tls.as_str() {
+        "plain" => return "none, plain HTTP on loopback".into(),
+        "generated" => "generated certificate",
+        "operator" => "operator certificate",
+        other => other,
+    };
+    let Some(fingerprint) = &status.fingerprint else {
+        return format!("{kind}, fingerprint unknown");
+    };
+    let until = status
+        .cert_not_after_unix
+        .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
+        .map(|at| format!(", valid until {}", super::credential::day(at.date())))
+        .unwrap_or_default();
+    format!("{kind}, SHA-256 {fingerprint}{until}")
+}
+
+/// The words of `warden credential list`.
+fn agent_credential_line(credential: &AgentCredentialStatus) -> String {
+    format!(
+        "{} (id {}): {}, query-log rows {}, expires {}{}",
+        credential.name,
+        credential.id,
+        credential.level,
+        if credential.logs { "yes" } else { "no" },
+        credential.expires.as_deref().unwrap_or("never"),
+        if credential.expired { ", expired" } else { "" }
+    )
+}
+
+fn agent_last_use(credential: &AgentCredentialStatus, unknown: bool) -> String {
+    let Some(at) = &credential.last_used else {
+        return if unknown { "unknown" } else { "never" }.into();
+    };
+    let mut text = at.clone();
+    if let Some(peer) = &credential.peer {
+        text.push_str(&format!(" from {peer}"));
+    }
+    if let Some(name) = &credential.client_name {
+        text.push_str(&format!(" by {name}"));
+        if let Some(version) = &credential.client_version {
+            text.push_str(&format!(" {version}"));
+        }
+    }
+    text
 }
 
 /// Render the inert-list section — a count plus one line per list
@@ -1193,8 +1559,44 @@ fn format_uptime(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::errors::IPC_ERROR_TRACKING_NOT_ENABLED;
     use crate::lists::status::{CorpusFreeze, CorpusRefusal, CycleMark, CycleOutcome, ServedState};
     use time::macros::datetime;
+
+    // ── the tracking block without the admin token ───────────────────
+
+    #[test]
+    fn only_a_token_refusal_says_tracking_needs_the_token() {
+        let error = |message: &str| IpcResponse::Error {
+            message: message.to_owned(),
+        };
+        for refusal in [
+            NO_TOKEN_FILE_MSG,
+            NO_TOKEN_CONFIGURED_MSG,
+            IPC_ERROR_TOKEN_REQUIRED,
+            IPC_ERROR_TOKEN_MISMATCH,
+            "could not read the token file at /var/lib/purge-warden/token: denied.",
+        ] {
+            let reply = Some(error(refusal));
+            assert!(tracking_needs_token(None, reply.as_ref()), "{refusal}");
+            assert!(
+                tracking_needs_token(Some(true), reply.as_ref()),
+                "{refusal}"
+            );
+            assert!(
+                !tracking_needs_token(Some(false), reply.as_ref()),
+                "{refusal}"
+            );
+        }
+        for other in [IPC_ERROR_TRACKING_NOT_ENABLED, "connection reset by peer"] {
+            assert!(!tracking_needs_token(None, Some(&error(other))), "{other}");
+        }
+        assert!(!tracking_needs_token(None, None));
+        let not_an_error = IpcResponse::Ok {
+            message: NO_TOKEN_FILE_MSG.to_owned(),
+        };
+        assert!(!tracking_needs_token(None, Some(&not_an_error)));
+    }
 
     // ── the daemon-unreachable `lists:` line ─────────────────────────
 
@@ -1478,6 +1880,93 @@ mod tests {
         // (`tests/cli_exit_code_fence.rs::status_json_down_is_json`),
         // which parses actual stdout. This test pins the exit code and
         // that the path does not panic on a config it can read.
+    }
+
+    fn status_with_health(health: serde_json::Value) -> IpcResponse {
+        serde_json::from_value(serde_json::json!({"type":"status", "pid":1,
+            "listen":"127.0.0.1:53", "upstream_mode":"plain", "upstream_count":1,
+            "domain_count":0, "cache_entries":0, "list_count":0, "uptime_secs":0,
+            "health": health}))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_exit_code_follows_the_health_level() {
+        let table = [
+            (serde_json::Value::Null, SUCCESS),
+            (serde_json::json!({"level":"ok", "reasons":[]}), SUCCESS),
+            (
+                serde_json::json!({"level":"degraded", "reasons":[]}),
+                DEGRADED,
+            ),
+            (
+                serde_json::json!({"level":"failing", "reasons":[]}),
+                FAILURE,
+            ),
+        ];
+        for (health, code) in table {
+            assert_eq!(
+                live_exit_code(&status_with_health(health.clone())),
+                code,
+                "{health}"
+            );
+        }
+        let error = IpcResponse::Error {
+            message: "no".into(),
+        };
+        assert_eq!(live_exit_code(&error), FAILURE);
+    }
+
+    #[test]
+    fn health_lines_give_the_level_then_each_reason_with_its_sentence() {
+        assert!(format_health_lines(None).is_empty(), "older daemon");
+        let health = Health {
+            level: HealthLevel::Degraded,
+            reasons: vec![crate::health::HealthReason {
+                code: "copy_refresh_failed".into(),
+                sentence: "The refresh failed.".into(),
+            }],
+        };
+        assert_eq!(
+            format_health_lines(Some(&health)),
+            [
+                "health:     degraded",
+                "            copy_refresh_failed: The refresh failed.",
+            ]
+        );
+    }
+
+    #[test]
+    fn safe_mode_fails_status_while_the_gate_is_open() {
+        let registry = crate::lists::status::ListStatusRegistry::new(&[]);
+        let signals = registry.health();
+        signals
+            .filter_gate
+            .set(crate::lists::readiness::ReadinessGate::new(true))
+            .unwrap();
+        signals
+            .safe_mode
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let health = crate::health::evaluate(crate::health::read_inputs(
+            Some(&registry),
+            &crate::filter::FilterEngine::new(),
+            None,
+            None,
+            #[cfg(feature = "cluster")]
+            None,
+        ));
+        assert_eq!(
+            live_exit_code(&status_with_health(serde_json::to_value(&health).unwrap())),
+            FAILURE
+        );
+        assert_eq!(
+            format_health_lines(Some(&health)),
+            [
+                "health:     failing",
+                "            safe_mode: Safe mode refuses every DNS query. Fix the config and restart.",
+            ]
+        );
     }
 
     // ── daemon liveness on the IPC-failed branch ─────────────────────
@@ -2072,5 +2561,464 @@ servers = ["192.0.2.1:53"]
             lines.is_empty(),
             "no list_state wired ⇒ no section, not empty rows",
         );
+    }
+
+    // ── the agent block ──────────────────────────────────────────────
+
+    const AGENT_NOW: time::OffsetDateTime = datetime!(2026-11-02 12:00 UTC);
+    const AGENT_HASH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+    fn agent_config(api: &str) -> String {
+        format!(
+            "schema_version = 5\n\n[server]\ndefault_profile = \"default\"\n\n\
+             [profiles.default]\ndisplay_name = \"Default\"\ntags = [\"uncategorized\"]\n\n\
+             [upstream]\nservers = [\"192.0.2.1:53\"]\n\n{api}"
+        )
+    }
+
+    fn credential_entry(name: &str, id: &str, rest: &str) -> String {
+        format!(
+            "[[api.credentials]]\nname = \"{name}\"\nid = \"{id}\"\nhash = \"{AGENT_HASH}\"\n\
+             {rest}\n"
+        )
+    }
+
+    fn agent_row(name: &str, id: &str) -> AgentCredentialStatus {
+        AgentCredentialStatus {
+            name: name.into(),
+            id: id.into(),
+            level: "read-only".into(),
+            logs: false,
+            expires: None,
+            expired: false,
+            expires_in_days: None,
+            last_used: None,
+            peer: None,
+            client_name: None,
+            client_version: None,
+        }
+    }
+
+    fn agent_block(credentials: Vec<AgentCredentialStatus>) -> AgentAccessStatus {
+        AgentAccessStatus {
+            enabled: true,
+            listen: "127.0.0.1:8053".into(),
+            url: "http://127.0.0.1:8053/mcp".into(),
+            tls: "plain".into(),
+            fingerprint: None,
+            cert_not_after_unix: None,
+            cert_error: None,
+            serving: Some(true),
+            read_only: false,
+            allow_from: Vec::new(),
+            credentials,
+            disabled: Vec::new(),
+            usage_as_of: None,
+        }
+    }
+
+    fn section_of(status: AgentAccessStatus, dir: &tempfile::TempDir) -> AgentSection {
+        agent_section(status, &dir.path().join("config.toml"), AGENT_NOW)
+    }
+
+    #[test]
+    fn agent_access_off_is_one_line_that_warns_of_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut expired = agent_row("old", "aaaaaaaaaaaa");
+        expired.expired = true;
+        let status = AgentAccessStatus {
+            enabled: false,
+            allow_from: vec!["198.51.100.0/24".into()],
+            ..agent_block(vec![expired])
+        };
+        let section = section_of(status, &dir);
+        assert!(section.warnings.is_empty());
+        assert_eq!(agent_lines(&section), ["agent:      off"]);
+    }
+
+    #[test]
+    fn with_no_credential_the_block_names_credential_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = agent_lines(&section_of(agent_block(Vec::new()), &dir));
+        assert_eq!(lines[0], "agent:      on, http://127.0.0.1:8053/mcp");
+        assert_eq!(lines[1], "            TLS: none, plain HTTP on loopback");
+        assert_eq!(lines[2], "            allow_from: loopback only");
+        assert!(
+            lines[3].contains("no credential; add one with `warden credential add NAME"),
+            "{lines:?}"
+        );
+        assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn expired_and_never_used_credentials_are_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ci = agent_row("ci", "bbbbbbbbbbbb");
+        ci.level = "ask-for-approval".into();
+        ci.logs = true;
+        ci.expires = Some("2026-11-01".into());
+        ci.expired = true;
+        ci.last_used = Some("2026-10-31T09:00:00Z".into());
+        ci.peer = Some("192.0.2.7".into());
+        ci.client_name = Some("claude-code".into());
+        ci.client_version = Some("2.1.246".into());
+        let section = section_of(
+            agent_block(vec![agent_row("laptop", "aaaaaaaaaaaa"), ci]),
+            &dir,
+        );
+        let lines = agent_lines(&section);
+        assert_eq!(
+            lines[3..7],
+            [
+                "            laptop (id aaaaaaaaaaaa): read-only, query-log rows no, expires never",
+                "              last use: never",
+                "            ci (id bbbbbbbbbbbb): ask-for-approval, query-log rows yes, \
+                 expires 2026-11-01, expired",
+                "              last use: 2026-10-31T09:00:00Z from 192.0.2.7 by claude-code 2.1.246",
+            ]
+        );
+        assert_eq!(
+            section.warnings,
+            ["credential ci expired, its secret is refused; run `warden credential replace ci`"]
+        );
+        assert_eq!(
+            lines.last().unwrap(),
+            "warning: credential ci expired, its secret is refused; run \
+             `warden credential replace ci`"
+        );
+
+        // No daemon and no saved state: nothing says the first was never used.
+        let offline = AgentAccessStatus {
+            serving: None,
+            ..agent_block(vec![agent_row("laptop", "aaaaaaaaaaaa")])
+        };
+        let lines = agent_lines(&section_of(offline, &dir));
+        assert_eq!(lines[4], "              last use: unknown");
+    }
+
+    #[test]
+    fn the_offline_block_reads_the_config_and_the_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let credentials = [
+            credential_entry("laptop", "aaaaaaaaaaaa", "level = \"read-only\""),
+            credential_entry(
+                "ci",
+                "bbbbbbbbbbbb",
+                "level = \"automatic\"\nexpires = 2027-01-31",
+            ),
+        ]
+        .concat();
+        std::fs::write(
+            &config,
+            agent_config(&format!(
+                "[api]\nmcp_enabled = true\nlisten = \"127.0.0.1:8053\"\n\n{credentials}"
+            )),
+        )
+        .unwrap();
+        let loaded = load_current_config(&config, AGENT_NOW).unwrap();
+
+        // No state file yet: last use is unknown.
+        let block = offline_agent_block(&config, &loaded.config, AGENT_NOW);
+        assert!(block.enabled);
+        assert_eq!(block.url, "http://127.0.0.1:8053/mcp");
+        assert_eq!((block.serving, block.usage_as_of.as_deref()), (None, None));
+        let names: Vec<_> = block.credentials.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["laptop", "ci"]);
+        assert_eq!(block.credentials[1].level, "automatic");
+
+        std::fs::create_dir_all(dir.path().join(".warden-agent-state")).unwrap();
+        std::fs::write(
+            dir.path()
+                .join(".warden-agent-state/credentials_state.json"),
+            r#"{"version":1,"saved_at":"2026-11-02T11:59:00Z","credentials":{
+                "bbbbbbbbbbbb":{"last_used":"2026-11-02T11:58:00Z","peer":"192.0.2.7"}}}"#,
+        )
+        .unwrap();
+        let block = offline_agent_block(&config, &loaded.config, AGENT_NOW);
+        assert_eq!(block.usage_as_of.as_deref(), Some("2026-11-02T11:59:00Z"));
+        let ci = &block.credentials[1];
+        assert_eq!(ci.last_used.as_deref(), Some("2026-11-02T11:58:00Z"));
+        assert_eq!(ci.peer.as_deref(), Some("192.0.2.7"));
+        let lines = agent_lines(&agent_section(block, &config, AGENT_NOW));
+        assert!(
+            lines.contains(&"              last use: never".to_string()),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"            last use as of 2026-11-02T11:59:00Z".to_string()));
+
+        // One section for both renderers: the JSON carries the same facts.
+        let block = offline_agent_block(&config, &loaded.config, AGENT_NOW);
+        let json = serde_json::to_value(agent_section(block, &config, AGENT_NOW)).unwrap();
+        assert_eq!(json["enabled"], true);
+        assert_eq!(json["credentials"][1]["last_used"], "2026-11-02T11:58:00Z");
+        assert_eq!(json["warnings"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_secondary_says_agent_access_is_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = AgentAccessStatus {
+            read_only: true,
+            ..agent_block(Vec::new())
+        };
+        let lines = agent_lines(&section_of(status, &dir));
+        assert_eq!(
+            lines[3],
+            "            read-only: this node is a cluster secondary"
+        );
+    }
+
+    #[test]
+    fn a_credential_warns_from_14_days_before_its_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw: toml::Table = toml::from_str(
+            &[
+                credential_entry(
+                    "soon",
+                    "aaaaaaaaaaaa",
+                    "level = \"read-only\"\nexpires = 2026-11-16",
+                ),
+                credential_entry(
+                    "later",
+                    "bbbbbbbbbbbb",
+                    "level = \"read-only\"\nexpires = 2026-11-17",
+                ),
+                credential_entry(
+                    "last",
+                    "cccccccccccc",
+                    "level = \"read-only\"\nexpires = 2026-11-03",
+                ),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let entries: Vec<toml::Table> = raw["api"]["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_table().unwrap().clone())
+            .collect();
+        let (credentials, _) = crate::mcp::credential::parse_entries(&entries, AGENT_NOW);
+        let api = crate::config::settings::ApiConfig {
+            mcp_enabled: true,
+            ..Default::default()
+        };
+        let block = agent_status::build(
+            agent_status::Inputs {
+                api: &api,
+                state_dir: dir.path(),
+                credentials: &crate::mcp::credential::CredentialSet::new(credentials),
+                usage: &crate::mcp::usage::UsageSnapshot::default(),
+                served: None,
+                read_only: false,
+                disabled: &[],
+            },
+            AGENT_NOW,
+        );
+        assert_eq!(
+            section_of(block, &dir).warnings,
+            [
+                "credential soon expires in 14 days; run `warden credential replace soon`",
+                "credential last expires in 1 day; run `warden credential replace last`",
+            ]
+        );
+    }
+
+    #[test]
+    fn credential_entries_that_do_not_load_warn_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = AgentAccessStatus {
+            disabled: vec!["broken".into(), "api.credentials[4]".into()],
+            ..agent_block(Vec::new())
+        };
+        assert_eq!(
+            section_of(status, &dir).warnings,
+            [
+                "these credential entries do not load and their secrets are refused: broken, \
+              api.credentials[4]; see `warden credential list`"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_public_allow_from_range_warns_and_a_local_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = AgentAccessStatus {
+            allow_from: vec!["192.168.1.0/24".into(), "0.0.0.0/0".into()],
+            ..agent_block(Vec::new())
+        };
+        let section = section_of(status, &dir);
+        assert_eq!(
+            section.warnings,
+            [
+                "[api] allow_from entry 0.0.0.0/0 is a public range: hosts outside the local \
+              network can reach /mcp"
+            ]
+        );
+        let lines = agent_lines(&section);
+        assert_eq!(
+            lines[2],
+            "            allow_from: 192.168.1.0/24, 0.0.0.0/0"
+        );
+    }
+
+    #[test]
+    fn the_agent_certificate_warns_from_30_days_before_it_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = 86_400;
+        let now = AGENT_NOW.unix_timestamp();
+        let block = |tls: &str, not_after: i64| AgentAccessStatus {
+            tls: tls.into(),
+            url: "https://192.0.2.5:8053/mcp".into(),
+            fingerprint: Some("ab".repeat(32)),
+            cert_not_after_unix: Some(not_after),
+            ..agent_block(Vec::new())
+        };
+        assert!(section_of(block("generated", now + 31 * day), &dir)
+            .warnings
+            .is_empty());
+        let section = section_of(block("generated", now + 29 * day), &dir);
+        assert_eq!(
+            section.warnings,
+            [
+                "the agent certificate expires within 30 days or has expired; run `warden agent \
+              cert regenerate`, then give every agent the new WARDEN_TLS_SHA256"
+            ]
+        );
+        assert_eq!(
+            agent_lines(&section)[1],
+            format!(
+                "            TLS: generated certificate, SHA-256 {}, valid until 2026-12-01",
+                "ab".repeat(32)
+            )
+        );
+        let section = section_of(block("operator", now - day), &dir);
+        assert!(
+            section.warnings[0].contains("; renew it, then give"),
+            "{section:?}"
+        );
+
+        let broken = AgentAccessStatus {
+            tls: "operator".into(),
+            cert_error: Some("cannot read /etc/own.pem".into()),
+            ..agent_block(Vec::new())
+        };
+        let section = section_of(broken, &dir);
+        assert_eq!(
+            section.warnings,
+            ["the agent certificate does not load: cannot read /etc/own.pem"]
+        );
+        assert_eq!(
+            agent_lines(&section)[1],
+            "            TLS: operator certificate, fingerprint unknown"
+        );
+    }
+
+    #[test]
+    fn restored_credentials_warn_until_each_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw: toml::Table = toml::from_str(
+            &[
+                credential_entry("laptop", "aaaaaaaaaaaa", "level = \"read-only\""),
+                credential_entry("ci", "bbbbbbbbbbbb", "level = \"read-only\""),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let entries: Vec<toml::Table> = raw["api"]["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_table().unwrap().clone())
+            .collect();
+        agent_status::note_restore(dir.path(), &entries, AGENT_NOW).unwrap();
+
+        let both = agent_block(vec![
+            agent_row("laptop", "aaaaaaaaaaaa"),
+            agent_row("ci", "bbbbbbbbbbbb"),
+        ]);
+        assert_eq!(
+            section_of(both, &dir).warnings,
+            [
+                "agent credentials came back from a restore on 2026-11-02: laptop, ci; if this is \
+              a new host, replace them (`warden credential replace NAME`)"
+            ]
+        );
+        // `replace` gives a new id, so a replaced credential drops out.
+        let one = agent_block(vec![
+            agent_row("laptop", "cccccccccccc"),
+            agent_row("ci", "bbbbbbbbbbbb"),
+        ]);
+        assert!(section_of(one, &dir).warnings[0].contains(": ci; if"));
+        let none = agent_block(vec![
+            agent_row("laptop", "cccccccccccc"),
+            agent_row("ci", "dddddddddddd"),
+        ]);
+        assert!(section_of(none, &dir).warnings.is_empty());
+
+        // A marker that does not read still warns, with the reason.
+        let marker = dir.path().join(".warden-agent-restore.json");
+        std::fs::write(&marker, "{not json").unwrap();
+        let warnings = section_of(agent_block(Vec::new()), &dir).warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("the restore marker does not read (cannot parse "),
+            "{warnings:?}"
+        );
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        let warnings = section_of(agent_block(Vec::new()), &dir).warnings;
+        assert!(
+            warnings[0].starts_with("the restore marker does not read (cannot read "),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn the_agent_block_shows_no_hash_and_a_cleaned_client_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let credentials = credential_entry("laptop", "aaaaaaaaaaaa", "level = \"read-only\"");
+        std::fs::write(
+            &config,
+            agent_config(&format!("[api]\nmcp_enabled = true\n\n{credentials}")),
+        )
+        .unwrap();
+        // Any process that can write the state file can put anything there.
+        let hostile = format!("\u{1b}]52;c;{}\u{7}{}", "x".repeat(10), "y".repeat(200));
+        let state = serde_json::json!({
+            "version": 1,
+            "saved_at": "2026-11-02T11:59:00Z",
+            "credentials": {"aaaaaaaaaaaa": {
+                "last_used": "2026-11-02T11:58:00Z",
+                "client_name": hostile,
+                "client_version": "\u{1b}[2J1.0",
+            }},
+        });
+        std::fs::create_dir_all(dir.path().join(".warden-agent-state")).unwrap();
+        std::fs::write(
+            dir.path()
+                .join(".warden-agent-state/credentials_state.json"),
+            state.to_string(),
+        )
+        .unwrap();
+        let loaded = load_current_config(&config, AGENT_NOW).unwrap();
+
+        let section = || {
+            let block = offline_agent_block(&config, &loaded.config, AGENT_NOW);
+            agent_section(block, &config, AGENT_NOW)
+        };
+        let text = agent_lines(&section()).join("\n");
+        let json = serde_json::to_string(&section()).unwrap();
+        for out in [&text, &json] {
+            assert!(!out.contains(AGENT_HASH), "{out}");
+            assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out}");
+            assert!(!out.contains("\\u001b"), "{out}");
+        }
+        let name = section().status.credentials[0].client_name.clone().unwrap();
+        assert_eq!(name.chars().count(), crate::mcp::usage::CLIENT_FIELD_MAX);
+        assert!(name.starts_with('\u{FFFD}'), "{name}");
+        assert!(text.contains(&format!(" by {name} ")), "{text}");
     }
 }

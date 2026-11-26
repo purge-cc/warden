@@ -15,7 +15,7 @@ use anyhow::{bail, Result};
 use clap::Subcommand;
 use time::OffsetDateTime;
 
-use super::format_config_errors;
+use super::{format_config_errors, IPC_TOKEN_HINT};
 use crate::config::loader::load_current_config;
 use crate::config::schema::blocklist::{effective_direction, Blocklist, ListPolicy};
 use crate::config::schema::profile::{BlockResponseV1, Profile};
@@ -24,6 +24,7 @@ use crate::ipc::protocol::{
     EcsPatch, IpcCommand, IpcResponse, ListPolicyPatch, ProfileUpdatePatch,
 };
 use crate::ipc::socket_client;
+use crate::tui::text::terminal_safe;
 
 // ── read-only ────────────────────────────────────────────────────
 
@@ -39,11 +40,11 @@ pub fn run_list(config_path: &Path) -> Result<()> {
 
     println!("configured profiles:");
     for (id, prof) in &loaded.config.profiles {
-        let display = if prof.display_name.is_empty() {
+        let display = terminal_safe(if prof.display_name.is_empty() {
             "(no display name)"
         } else {
             prof.display_name.as_str()
-        };
+        });
         let overrides = prof.lists.len();
         let local = prof.local_records.len();
         let rewrites = prof.rewrite_rules.len();
@@ -102,7 +103,7 @@ pub fn run_show(config_path: &Path, id: &str) -> Result<()> {
 fn render_profile_show(id: &str, prof: &Profile, blocklists: &[Blocklist]) -> Vec<String> {
     let mut out = vec![
         format!("profile: {id}"),
-        format!("  display_name: {}", prof.display_name),
+        format!("  display_name: {}", terminal_safe(&prof.display_name)),
         format!("  block_all: {}", prof.block_all),
         format!(
             "  block_response: {}",
@@ -775,13 +776,22 @@ async fn send_and_print(socket_path: &Path, cmd: IpcCommand) -> Result<()> {
             anyhow::bail!("daemon refused: {message}");
         }
         Ok(_) => anyhow::bail!("unexpected response from daemon"),
+        Err(e) if socket_client::reply_lost(&e) => {
+            let (IpcCommand::ProfileCreate { id, .. }
+            | IpcCommand::ProfileUpdate { id, .. }
+            | IpcCommand::ProfileDelete { id, .. }) = &cmd
+            else {
+                return Err(e);
+            };
+            anyhow::bail!("{e}; check with `warden profile show {id}`");
+        }
         Err(e) => {
             anyhow::bail!(
                 "could not reach the daemon over IPC: {e}\n\n\
                  `warden profile` goes through the authenticated IPC socket. Check:\n  \
                  • the daemon is running (`warden status`)\n  \
                  • the socket path matches your config\n  \
-                 • you have a valid token (`warden token generate` if not)"
+                 • {IPC_TOKEN_HINT}"
             );
         }
     }
@@ -1186,5 +1196,35 @@ mod tests {
             err.to_string(),
             crate::cli::commands::rules::LEGACY_RULES_RETIRED
         );
+    }
+
+    #[tokio::test]
+    async fn a_lost_profile_reply_says_how_to_check_it() {
+        use tokio::io::AsyncBufReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("closing.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            tokio::io::BufReader::new(stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+        });
+        let cmd = IpcCommand::ProfileCreate {
+            id: "kids".into(),
+            display_name: "Kids".into(),
+            token: Some("test".into()),
+        };
+        let err = send_and_print(&socket, cmd).await.unwrap_err();
+        server.await.unwrap();
+        let text = err.to_string();
+        assert!(text.contains("may have received the request"), "{text}");
+        assert!(
+            text.ends_with("; check with `warden profile show kids`"),
+            "{text}"
+        );
+        assert!(!text.contains("could not reach the daemon"), "{text}");
     }
 }

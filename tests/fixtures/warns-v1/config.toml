@@ -1,4 +1,4 @@
-# Warnings-only v1 fixture (rev-2606 rev2606-lint-warn-channel).
+# Warnings-only v1 fixture (an internal review rev2606-lint-warn-channel).
 #
 # Identical to ../minimal-v1/config.toml EXCEPT for the trailing
 # `inert-list` blocklist, which carries `base = "ignore"`: it is
@@ -81,6 +81,7 @@ department = "famiglia"
 id = "kids-tablet"
 display_name = "Tablet dei bambini"
 ip = "10.10.1.150"
+mac = "AA:BB:CC:DD:EE:01"
 profile = "default"
 groups = ["kids"]
 

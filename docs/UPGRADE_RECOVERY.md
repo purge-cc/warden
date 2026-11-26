@@ -4,7 +4,8 @@ This reference covers `install.sh --upgrade`: how the upgrade transaction runs,
 what its exit statuses mean, and how to recover by hand when it ends with
 `RECOVERY REQUIRED` or is killed. Some installer and gate messages name the
 section to read; after any other `RECOVERY REQUIRED`, start at
-[End states after exit 75](#end-states-after-exit-75).
+[End states after exit 75](#end-states-after-exit-75). To go back to a
+release below 0.45.0, read [Going back below 0.45.0](#going-back-below-0450).
 
 The file ships in the release bundle as `docs/UPGRADE_RECOVERY.md`, beside the
 `scripts/` directory that holds `install.sh`. A bundle installed with `get.sh`
@@ -50,9 +51,9 @@ removed only after a completed transaction. The
 v4-to-v5 apply, rollback and finalize take the daemon's offline PID lease, so
 the daemon is always stopped while they run.
 
-The default health contract requires all three proofs against the loopback
-resolver: a responding listener, a positive IPv4 answer for `google.com`, and a
-zero-address block answer for `doubleclick.net`. Sites using different probe
+The default health contract requires all three proofs against the daemon's
+own listener: a responding listener, a positive IPv4 answer for `google.com`,
+and a zero-address block answer for `doubleclick.net`. Sites using different probe
 names, or a non-zero response with the default names, must set
 `WARDEN_UPGRADE_BLOCK_RESPONSE` explicitly to `zero`, `nxdomain`, `refused`, or
 `soa_nodata`; the gate does not infer policy from the installed configuration.
@@ -62,12 +63,16 @@ the positive allow proof and still requires both the listener and the exact
 configured block response. Empty probe names and unknown contracts are refused
 before maintenance begins.
 
-The probes go to `127.0.0.1`. If the daemon's `listen` holds only a
-non-loopback address, set `WARDEN_UPGRADE_DNS_SERVER` to that address, for
-example `sudo WARDEN_UPGRADE_DNS_SERVER=192.0.2.10 ./scripts/install.sh --upgrade`.
-Without it the health window runs out and the upgrade rolls back. The fresh
-install's checks always query `127.0.0.1`: with such a `--listen` it leaves a
-running daemon but exits with status 5.
+Before maintenance begins, the gate asks the installed binary for
+`[server].listen` (`warden --config CONFIG config show --section server`) and
+prints the address and port it will probe. A wildcard address, `0.0.0.0` or
+`[::]`, is probed at `127.0.0.1` on the listen port. If the value cannot be
+read, the gate warns and probes `127.0.0.1` port 53. `WARDEN_UPGRADE_DNS_SERVER`
+replaces the address only. The port comes from `listen`, or is 53 when `listen`
+cannot be read. For example,
+`sudo WARDEN_UPGRADE_DNS_SERVER=192.0.2.10 ./scripts/install.sh --upgrade`
+probes `192.0.2.10` on the listen port. The fresh install's checks read
+`listen` the same way; the variable does not apply to them.
 
 Forward work, post-health finalization and, in a rollback, the copy of the
 publication store back each have a finite 300-second window by default
@@ -81,6 +86,36 @@ reads active for a moment after each start, and a daemon binds its DNS listener
 only once its lists are loaded. So recovery reports the old daemon restored only
 once it answers the listener probe and is still active, within the health
 window (at least the recovery window).
+
+## Refusals after the get.sh bundle swap
+
+Before `get.sh` replaces the installed bundle in `/usr/local/lib/purge-warden`,
+it runs the downloaded installer's host checks: the distro, DNS, `--upstream`,
+disk space and an existing install, and on a fresh install the LAN, port 53 and
+a kept config. A refusal there keeps the installed bundle. These refusals
+still come after the swap:
+
+- An answer that does not start with `y` at an installer prompt. The check
+  never asks, because `get.sh` shows its output only when it refuses.
+- Gate exit 2. The gate checks `dig`, its `WARDEN_UPGRADE_*` variables and its
+  work root only once the upgrade runs. The check of an existing install finds
+  `.s6-old` evidence at the default paths before the swap. The gate finds it
+  after the swap only beside a path that `WARDEN_UPGRADE_BINARY_DEST` or
+  `WARDEN_UPGRADE_UNIT_DEST` sets.
+- Gate exit 3. The candidate cannot read the installed config, or
+  `migrate v4-to-v5 --check` blocks apply (see
+  [Migration findings](#migration-findings)).
+- Gate exit 1 for an old daemon in a state the gate does not accept (see
+  [Upgrading a failed daemon](#upgrading-a-failed-daemon)).
+
+After each, the new bundle is on disk, and an installed daemon keeps running
+the old version. Nothing else has changed, except on an upgrade of a host
+without `dig`: before the gate, the installer installs `ca-certificates` and
+`dnsutils` (Debian, Ubuntu) or `bind-utils` (Fedora, RHEL). Fix the cause, then
+run the same one-liner again:
+
+- fresh install: `curl -fsSL https://get.purge.cc | sudo sh`
+- upgrade: `curl -fsSL https://get.purge.cc | sudo sh -s -- --upgrade`
 
 ## Migration findings
 
@@ -231,6 +266,80 @@ While the daemon is down, a host that resolves names through its own Warden
 resolves nothing, so the bundle download and the installer's network check
 fail. Give the host another resolver for the upgrade, for example a temporary
 `nameserver` line in `/etc/resolv.conf`, and restore it afterwards.
+
+## Going back below 0.45.0
+
+To return to the release before 0.45.0, for example 0.44.5, clean up the
+configuration first, then run the older installer in upgrade mode. Run every
+command as root. Keep the 0.45.0 daemon up while you prepare. Below,
+`<older warden>` is the `warden` executable of the release you go back to,
+and `<master>` is the active configuration file, for example
+`/etc/purge-warden/config.toml`.
+
+1. If agent access is on, turn it off first with `warden agent disable`. It
+   keeps the credentials and the certificate; step 3 removes the files. Before
+   you go on, check that `warden status` shows agent access off. If the agent
+   port is not shared with another listener, `ss -ltn` also shows that it no
+   longer listens; a port shared with the REST API keeps listening.
+2. Take a backup with `warden config backup` while 0.45.0 is still
+   installed. It leaves out every name that starts with `.warden-agent-`.
+   An older release does not know these names: with the configuration in
+   `/var/lib/purge-warden` or in a directory of its own, its backup would
+   archive them, the agent's private key included. Step 3 removes them before
+   the older release runs.
+3. Remove every name that starts with `.warden-agent-` from the configuration
+   directory: `.warden-agent-tls/`, `.warden-agent-env-*`,
+   `.warden-agent-state/` and `.warden-agent-restore.json`. Some may not
+   exist. Before you remove them, look at the `tls_cert` and `tls_key` lines
+   of `[api]`. When they point into `.warden-agent-tls/`, delete both lines.
+   Exception: if the REST API stays on with a listen address that is not
+   loopback, 0.44.5 needs both lines and refuses the configuration without
+   them. Then copy `agent.crt` and `agent.key` out of `.warden-agent-tls/` to
+   a directory of your own, keep the key readable only by the daemon user,
+   and point the two lines at the copies. With the configuration in
+   `/etc/purge-warden`, the `.warden-agent-` files are in
+   `/var/lib/purge-warden` instead:
+
+   ```bash
+   rm -rf /var/lib/purge-warden/.warden-agent-*
+   ```
+4. Remove `[server] max_in_flight_queries` if it is set. 0.44.5 refuses a key
+   it does not know in `[server]`: its `config lint` exits 2 and names the
+   unknown field. The installer then stops at the upgrade gate with exit 3,
+   nothing is changed, and the host keeps running 0.45.0. The gate's refusal
+   suggests a schema 3 or 4 check; that does not apply here. Look at the
+   `config lint` line above it, which names the key.
+5. The other `[api]` keys that 0.45.0 adds (`mcp_enabled`, `allow_from` and
+   `[[api.credentials]]`) are ignored by 0.44.5, and agents are refused.
+   Removing them is optional tidiness; the rollback does not need it.
+6. Check the configuration with the older binary, before you run the
+   installer. Run it as the daemon user, which can read the configuration:
+
+   ```bash
+   sudo -u purge-warden <older warden> --config <master> config lint
+   ```
+
+   It must print `config is valid`. The installed binary is still 0.45.0, so
+   use the `warden` executable of an unpacked bundle of the older release, in
+   a directory the daemon user can read (not under `/root`).
+7. Run the older installer in upgrade mode, with the pinned one-liner:
+
+   ```bash
+   curl -fsSL https://get.purge.cc | sudo PURGE_VERSION=v0.44.5 sh -s -- --upgrade
+   ```
+
+   or, from an unpacked 0.44.5 bundle:
+
+   ```bash
+   sudo ./scripts/install.sh --upgrade --binary ./warden
+   ```
+
+   Afterwards the service is active, DNS answers and blocks, and
+   `warden --version` reports the older release.
+
+The one-liner replaces the bundle in `/usr/local/lib/purge-warden`. For the
+refusals that still leave the new bundle on disk, see
+[Refusals after the get.sh bundle swap](#refusals-after-the-getsh-bundle-swap).
 
 ## Schema 3
 
@@ -447,11 +556,12 @@ file exists, and otherwise the installed `/usr/local/libexec/purge-warden/warden
 - `is finalized and has no rollback` or `finalized candidate remains running`,
   any schema: the upgrade is committed and cannot be rolled back, and the
   candidate ELF and unit are installed. If `purge-warden.service` is not
-  running, run `systemctl daemon-reload` and
-  `systemctl reset-failed purge-warden.service`, and start it (its journal
-  shows why it did not restart). Once it runs, start the backup timer if it
-  is enabled and delete the `.s6-old` files that remain, then the
-  `publication store snapshot: <dir>` directory if the upgrade printed one.
+  running, or it runs but `dig` gets no answer (it restarts in a loop), read
+  its journal first: it shows why. Then run `systemctl daemon-reload` and
+  `systemctl reset-failed purge-warden.service`, and start it. Once it runs
+  and answers, start the backup timer if it is enabled and delete the
+  `.s6-old` files that remain, then the `publication store snapshot: <dir>`
+  directory if the upgrade printed one.
   `install.sh` skipped its post-upgrade steps; run the same
   `install.sh --upgrade` again to finish them.
 - `v4-to-v5 cannot roll back`: end state b.
@@ -722,10 +832,33 @@ restarts. To recover:
    - unsafe ownership or modes: the fence must be 0700 and its files 0600;
    - `ReceiptStoreMismatch`: the receipts belong to another config tree.
 3. Run `systemctl reset-failed purge-warden`, then start the service.
+4. If recovery still refuses, stop the daemon with
+   `systemctl stop purge-warden` and run `warden config recover`. It changes
+   nothing. It prints the phase, the receipt, the actor, the request ID, the
+   operation, and each member file with its state (matches before, matches
+   after, foreign or missing) and its expected and found digests.
+5. Read the member list. A foreign or missing member changed after the
+   transaction started. Put the version you want in place now: the next step
+   keeps every member file as it is.
+6. Run `warden config recover --abandon`. It runs normal recovery first and
+   abandons nothing if that succeeds. Otherwise it records the transaction as
+   finished. A commit whose members all hold the new version, or whose
+   receipt already says Committed, records Committed. A rollback that has not
+   restored every member records Committed. A rollback that restored every
+   member, or had already finished, records RolledBack. Anything else records
+   Aborted. The receipt names the members that do not hold the recorded
+   version, and the audit log gets a `config.recover.abandon` line.
+7. Run `warden config lint`, then step 3.
+
+`warden config recover` exits 0 when there is nothing to do, recovery
+succeeded, or the abandon finished, and 1 when it refuses or fails. It refuses
+while the daemon runs. It never overrides a refusal about ownership or modes,
+the receipt store, or an unreadable journal: fix that cause first.
 
 Safe mode does not serve DNS. To keep name resolution while you fix the cause,
-point clients at another resolver. If recovery still refuses, keep
-`.warden-migration` and the receipts and report the problem. Never delete them.
+point clients at another resolver. If `warden config recover --abandon` also
+refuses, keep `.warden-migration` and the receipts and report the problem.
+Never delete them.
 
 If recovery fails while the daemon runs, operator-rule plans and changes
 through the daemon return 503 `storage_unavailable` with the cause. Reads keep
@@ -734,6 +867,23 @@ reads. The daemon retries recovery in the background, first after 5 seconds,
 then at doubling intervals up to 1 minute. Fix the cause and the next retry
 makes changes available again. In safe mode the daemon does not retry: restart
 it once the cause is fixed.
+
+Each policy write keeps a receipt in `.warden-policy-receipts` in the state
+directory and its undo data in `.warden-policy-transactions` in the config
+directory.
+
+- A receipt or undo entry that cannot be read is skipped with a warning that
+  names its path, and it is never deleted. Such a receipt still counts toward
+  the receipt limit; such an undo entry counts as 0 bytes toward the undo
+  limit. A request that reuses the request ID of such a receipt still fails,
+  and the error names the file.
+- A receipt whose daemon activation stayed pending expires 24 hours after its
+  retention ends, with a warning that names its path, transaction, actor and
+  operation. A receipt whose audit line is still pending never expires by
+  time.
+- When the store is full, writes fail with `IdempotencyStoreFull`. The message
+  gives how many receipts await completion and the path of the oldest one.
+  They settle while the daemon runs and can write `audit.log`.
 
 ## Interrupted relocate
 

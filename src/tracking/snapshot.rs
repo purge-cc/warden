@@ -27,6 +27,14 @@ pub struct StatsSnapshot {
     /// Defaults to 0 for snapshots written before this field existed.
     #[serde(default)]
     pub total_cache_negative_hits: u64,
+    /// Lookups that failed. Defaults to 0 for snapshots written before this
+    /// field existed.
+    #[serde(default)]
+    pub total_failed: u64,
+    /// Security refusals, a subset of `total_blocked`. Defaults to 0 for
+    /// snapshots written before this field existed.
+    #[serde(default)]
+    pub total_refused_security: u64,
     /// Per-`TypeBucket` query counters in canonical bucket order
     /// (`TypeBucket::ALL`). Defaults to all-zero for older snapshots —
     /// operators upgrading mid-day see the per-type widget light up
@@ -137,6 +145,8 @@ impl StatsSnapshot {
                 .global
                 .total_cache_negative_hits
                 .load(Ordering::Relaxed),
+            total_failed: engine.global.total_failed.load(Ordering::Relaxed),
+            total_refused_security: engine.global.total_refused_security.load(Ordering::Relaxed),
             per_type: engine.global.per_type_snapshot(),
             per_type_blocked: engine.global.blocked_per_type_snapshot(),
             prefetch_promotions_total: engine.prefetch_tracker.promotions_total(),
@@ -193,6 +203,14 @@ impl StatsSnapshot {
             .global
             .total_cache_negative_hits
             .store(self.total_cache_negative_hits, Ordering::Relaxed);
+        engine
+            .global
+            .total_failed
+            .store(self.total_failed, Ordering::Relaxed);
+        engine
+            .global
+            .total_refused_security
+            .store(self.total_refused_security, Ordering::Relaxed);
         for (i, count) in self.per_type.iter().enumerate() {
             engine.global.per_type[i].store(*count, Ordering::Relaxed);
         }
@@ -729,6 +747,72 @@ mod tests {
         assert_eq!(engine2.prefetch_tracker.demotions_total(), 1);
     }
 
+    /// Failed lookups and security refusals outlive a restart, in the
+    /// total and in the series.
+    #[test]
+    fn snapshot_carries_failed_lookups_and_security_refusals() {
+        let config = TrackingConfig::default();
+        let engine = StatsEngine::new(&config);
+        engine.record_query(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            "down.example",
+            None,
+            None,
+            RecordType::A,
+            false,
+            false,
+            None,
+        );
+        engine.record_failed_lookup();
+        engine.record_security_refusal();
+
+        let restored = StatsEngine::new(&config);
+        let json = serde_json::to_string(&StatsSnapshot::capture(&engine)).unwrap();
+        serde_json::from_str::<StatsSnapshot>(&json)
+            .unwrap()
+            .merge_into(&restored);
+
+        assert_eq!(restored.global.total_failed.load(Ordering::Relaxed), 1);
+        let failed = |buckets: Vec<TimeBucket>| buckets.iter().map(|b| b.failed).sum::<u64>();
+        assert_eq!(failed(restored.time_series.hourly_snapshot()), 1);
+        assert_eq!(failed(restored.time_series.daily_snapshot()), 1);
+        assert_eq!(
+            restored
+                .global
+                .total_refused_security
+                .load(Ordering::Relaxed),
+            1
+        );
+        let refused = |buckets: Vec<TimeBucket>| buckets.iter().map(|b| b.refused).sum::<u64>();
+        assert_eq!(refused(restored.time_series.hourly_snapshot()), 1);
+        assert_eq!(refused(restored.time_series.daily_snapshot()), 1);
+    }
+
+    /// A rollback loads a snapshot a newer daemon wrote: unknown keys are
+    /// ignored at every level.
+    #[test]
+    fn a_snapshot_from_a_newer_daemon_loads() {
+        let engine = StatsEngine::new(&TrackingConfig::default());
+        engine.record_query(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            "a.example",
+            None,
+            None,
+            RecordType::A,
+            false,
+            false,
+            None,
+        );
+        let mut value = serde_json::to_value(StatsSnapshot::capture(&engine)).unwrap();
+        for at in ["", "/hourly/0", "/daily/0", "/devices/0", "/top_n"] {
+            value.pointer_mut(at).unwrap()["added_later"] = 1.into();
+        }
+
+        let parsed: StatsSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.total_queries, 1);
+        assert_eq!(parsed.devices.len(), 1);
+    }
+
     /// Older snapshots embed `TimeBucket` entries without `per_type` /
     /// `blocked_per_type` keys. Both must default to all-zero so a
     /// daemon upgrading mid-day picks up the existing hourly ring
@@ -764,6 +848,10 @@ mod tests {
         assert_eq!(parsed.daily.len(), 1);
         assert_eq!(parsed.daily[0].per_type, [0u64; TYPE_BUCKET_COUNT]);
         assert_eq!(parsed.daily[0].blocked_per_type, [0u64; TYPE_BUCKET_COUNT]);
+        assert_eq!(parsed.total_failed, 0);
+        assert_eq!(parsed.hourly[0].failed, 0);
+        assert_eq!(parsed.hourly[0].refused, 0);
+        assert_eq!(parsed.daily[0].failed, 0);
     }
 
     /// Older snapshots have neither `prefetch_promotions_total` nor

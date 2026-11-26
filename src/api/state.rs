@@ -17,6 +17,7 @@ pub struct ApiState {
     pub filter: Arc<FilterEngine>,
     pub cache: DnsCache,
     pub profiles: Option<Arc<ProfileResolver>>,
+    pub query_load: Arc<crate::dns::udp::QueryLoad>,
     pub stats: Option<Arc<StatsEngine>>,
     /// Path to config.toml (for mutation endpoints).
     pub config_path: PathBuf,
@@ -31,11 +32,12 @@ pub struct ApiState {
     /// concern, zero shared state.
     pub api_rate_limiter: crate::api::rate_limit::ApiRateLimiter,
     /// Channel to trigger config+list reload (shared with signal loop).
-    /// Payload is the invoker uid from `SO_PEERCRED`; API callers have no
-    /// peer-cred (they come via HTTP), so they send `None` — the audit log
+    /// Each batch carries the invoker uid from `SO_PEERCRED` and the
+    /// channel its outcome comes back on; API callers have no peer-cred
+    /// (they come via HTTP), so they send `None` — the audit log
     /// records the reload as signal-like, while the API mutation itself is
     /// separately audited via the `tracing::info!(target: "audit")` line.
-    pub reload_tx: tokio::sync::mpsc::Sender<Option<u32>>,
+    pub reload_tx: tokio::sync::mpsc::Sender<crate::ipc::ReloadBatch>,
     /// Daemon start time (for uptime calculation).
     pub started_at: Instant,
     /// Active upstream generation for health and status reporting.
@@ -54,7 +56,7 @@ pub struct ApiState {
     /// render block attribution (`BlockSource::List(bit)` → `list:<name>`)
     /// without re-reading the catalog. Same data, two readers (IPC +
     /// HTTP) — mirrors `list_statuses` above.
-    pub list_labels: Arc<Vec<Option<String>>>,
+    pub list_labels: Arc<arc_swap::ArcSwap<Vec<Option<String>>>>,
     /// Serialise concurrent config-mutating handlers against each other
     /// AND against the IPC mutation path. Cloned from the same `Arc` that
     /// `DaemonState.config_write_lock` holds, so an IPC `warden blocklist
@@ -66,6 +68,9 @@ pub struct ApiState {
     pub config_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// Shared bounded plan/job registry used by every operator-rule adapter.
     pub operator_rule_jobs: Option<crate::api::operator_rule_jobs::OperatorRuleJobClient>,
+    /// The daemon's audit log, for the records of the legacy list writes.
+    /// `None` only in tests that do not read those records.
+    pub audit: Option<crate::config::audit::AuditWriter>,
     /// Cluster serve-state: generations, content hashes, and the
     /// pre-serialised policy / domain-map artifacts the `/api/cluster/*`
     /// handlers return, plus the cluster bearer token + `allow_peer` gate. `Some`
@@ -92,8 +97,9 @@ impl ApiState {
     /// Run one config mutation while holding the in-process mutation mutex.
     ///
     /// The guard is taken and released inside this function, so a handler
-    /// cannot hold it across the reload notification and deadlock the
-    /// capacity-1 reload channel: that half of the contract is a property
+    /// cannot hold it across the reload notification, or the wait for its
+    /// outcome, and deadlock the capacity-1 reload channel: that half of
+    /// the contract is a property
     /// of this scope, not a rule each handler has to restate. Sending the
     /// notification stays with the caller, because only the caller knows
     /// whether its own outcome is a change worth reloading for. Synchronous

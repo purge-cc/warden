@@ -16,7 +16,7 @@ use super::custom_list::{
 };
 use super::loader::{self, LoadedConfig, LoadedConfigV5, LoaderOverlay, MAX_TOTAL_BYTES};
 use super::schema::Id;
-use super::tree_io::{for_each_dir_name, CappedRead, TreeIo};
+use super::tree_io::{for_each_dir_name, inspect_at, CappedRead, TreeIo};
 #[cfg(test)]
 use super::write_lock::ConfigWriteLock;
 use super::write_lock::MigrationWriteLock;
@@ -94,7 +94,10 @@ impl LoadedPolicy for LoadedConfigV5 {
 }
 
 /// The role a file has in the closed policy inventory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum PolicyMemberKind {
     Master,
     Include,
@@ -440,6 +443,46 @@ pub(crate) fn capture_coherent_loaded_v5_under_read_guard(
     })
 }
 
+/// Admit a verified last-known-good copy through the normal loader.
+///
+/// The tree keeps the identity of the live config, so every name it reports is
+/// real, but its root descriptor is the copy's members directory: the include
+/// graph resolves there, and no file of the live tree can enter or stop the
+/// load. The parsed bytes are those of `inventory`. The returned snapshot is the
+/// graph they reached, read back from the copy, for the caller to compare.
+pub(crate) fn admit_copy_members(
+    guard: &super::write_lock::ConfigReadLock,
+    members: &std::fs::File,
+    inventory: PolicyRevisionInventory,
+    now: time::OffsetDateTime,
+) -> Result<(PolicyRevisionSnapshot, LoadedConfigV5), PolicyRevisionError> {
+    let live = guard.tree_io();
+    let master = inspect_at(members, live.master_key().as_os_str()).map_err(|error| {
+        PolicyRevisionError::InvalidInventory {
+            detail: format!("the copy master cannot be opened: {error}"),
+        }
+    })?;
+    let master = std::cell::RefCell::new(master);
+    let tree = TreeIo {
+        root: members,
+        master: &master,
+        ..live
+    };
+    let snapshot = PolicyRevisionSnapshot {
+        revision: inventory.revision(),
+        inventory,
+        orphan_packs: Vec::new(),
+    };
+    let (_, loaded) = capture_coherent_with(tree, snapshot, |toml, packs| {
+        loader::load_config_v5_from_copy(guard, tree, now, toml, packs)
+            .map_err(config_errors_detail)
+    })?;
+    Ok((
+        capture_loaded_policy_revision_from_tree(tree, &loaded)?,
+        loaded,
+    ))
+}
+
 fn capture_coherent_with<T: LoadedPolicy>(
     tree: TreeIo<'_>,
     snapshot: PolicyRevisionSnapshot,
@@ -501,12 +544,15 @@ fn capture_coherent_with<T: LoadedPolicy>(
     Ok((snapshot, reparsed))
 }
 
+/// The detail reaches REST, MCP and the policy journal, so a TOML syntax
+/// error's quoted config line, which can hold a secret, is left out of it.
 fn config_errors_detail(errors: Vec<super::error::ConfigError>) -> String {
-    errors
+    let joined = errors
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
-        .join("; ")
+        .join("; ");
+    crate::ipc::errors::strip_source_excerpts(&joined).into_owned()
 }
 
 fn guarded_load_detail(failure: loader::GuardedLoadFailure) -> String {
@@ -766,7 +812,7 @@ fn root_relative(tree: TreeIo<'_>, path: &Path) -> Result<PathBuf, PolicyRevisio
     Ok(relative)
 }
 
-fn validate_relative_path(path: &Path) -> Result<(), PolicyRevisionError> {
+pub(super) fn validate_relative_path(path: &Path) -> Result<(), PolicyRevisionError> {
     if path.as_os_str().is_empty() || path.is_absolute() {
         return Err(PolicyRevisionError::UnsafePath {
             path: path.to_path_buf(),
@@ -867,6 +913,34 @@ mod tests {
 
     fn inventory(members: Vec<PolicyRevisionMember>) -> PolicyRevision {
         PolicyRevisionInventory::new(members).unwrap().revision()
+    }
+
+    /// A member that stops parsing between two reads gives a detail with the
+    /// line number of the syntax error but not the config line it quotes.
+    #[test]
+    fn a_syntax_error_detail_holds_no_quoted_config_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "schema_version = 5\n\n[server]\nnote = \"marker-7f3a\" oops\n",
+        )
+        .unwrap();
+        let errors = loader::load_current_config(&path, time::OffsetDateTime::now_utc())
+            .expect_err("a syntax error must fail the load");
+        let raw = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert!(raw.contains("marker-7f3a"), "{raw}");
+        for detail in [
+            config_errors_detail(errors.clone()),
+            guarded_load_detail(loader::GuardedLoadFailure::Diagnostics(errors)),
+        ] {
+            assert!(!detail.contains("marker-7f3a"), "{detail}");
+            assert!(detail.contains("line 4"), "{detail}");
+        }
     }
 
     #[test]

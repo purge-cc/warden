@@ -45,7 +45,7 @@ use purge_warden::ipc::socket_server::{spawn_ipc_server, DaemonState};
 /// defaulted the other way would fail **open** on exactly this row.
 ///
 /// Upstream is RFC 5737 TEST-NET-1 — warden ships no provider defaults
-/// (CLAUDE.md §Neutrality) and a fixture is not the place to reintroduce one.
+/// (the neutrality rule) and a fixture is not the place to reintroduce one.
 const MASTER_SEED: &str = r#"schema_version = 5
 
 [server]
@@ -108,6 +108,7 @@ async fn spawn_fixture() -> Fixture {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -129,7 +130,7 @@ async fn spawn_fixture() -> Fixture {
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             purge_warden::ipc::socket_server::ListManagerEndpoint::EmptyStable,
         )),
@@ -139,6 +140,9 @@ async fn spawn_fixture() -> Fixture {
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     };
 
     let handle = spawn_ipc_server(socket_path.clone(), Arc::new(state))
@@ -727,6 +731,7 @@ async fn spawn_split_fixture() -> Fixture {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&cache_config),
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -748,7 +753,7 @@ async fn spawn_split_fixture() -> Fixture {
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             purge_warden::ipc::socket_server::ListManagerEndpoint::EmptyStable,
         )),
@@ -758,6 +763,9 @@ async fn spawn_split_fixture() -> Fixture {
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     };
     let handle = spawn_ipc_server(socket_path.clone(), Arc::new(state))
         .await

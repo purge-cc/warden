@@ -559,13 +559,43 @@ impl ClusterObserve {
     }
 
     pub(crate) fn refresh_primary_membership(&self) -> anyhow::Result<()> {
+        self.refresh_with(crate::config::write_lock::acquire_for_migration)
+    }
+
+    /// Refresh after a committed revoke. It must not hold the caller's reply
+    /// for the full lock wait, so it gives up after 2 s: a miss is only a
+    /// stale row until the next heartbeat or status read refreshes it. A
+    /// failure is logged and never fails the revoke.
+    pub(crate) async fn refresh_after_revoke(self: std::sync::Arc<Self>) {
+        let refreshed = tokio::task::spawn_blocking(move || {
+            self.refresh_with(|master| {
+                crate::config::write_lock::acquire_for_migration_within(
+                    master,
+                    std::time::Duration::from_secs(2),
+                )
+            })
+        })
+        .await;
+        match refreshed {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "roster refresh after revoke failed"),
+            Err(error) => tracing::warn!(%error, "roster refresh after revoke failed"),
+        }
+    }
+
+    fn refresh_with(
+        &self,
+        acquire: impl FnOnce(
+            &std::path::Path,
+        ) -> anyhow::Result<crate::config::write_lock::MigrationWriteLock>,
+    ) -> anyhow::Result<()> {
         let Some(state) = &self.state else {
             return Ok(());
         };
         let Some(context) = state.membership_context() else {
             return Ok(());
         };
-        let guard = crate::config::write_lock::acquire_for_migration(&context.master)?;
+        let guard = acquire(&context.master)?;
         let members = super::membership::MembershipStore::open(&guard)?;
         anyhow::ensure!(
             members.matches(&context.cluster_id, &context.primary_node_id),
@@ -812,6 +842,22 @@ impl ClusterObserve {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .snapshot(now, self.stale_secs, self.node_name.as_deref())
+    }
+
+    /// The primary's membership roster and its age in seconds; `None` on a
+    /// secondary or without membership.
+    pub(crate) fn members_snapshot(
+        &self,
+        now: Instant,
+    ) -> Option<(Vec<super::membership::MemberView>, Option<u64>)> {
+        self.state
+            .as_ref()?
+            .membership_view(now, std::time::Duration::from_secs(self.stale_secs))
+    }
+
+    /// The primary's policy epoch; `0` on a secondary.
+    pub(crate) fn policy_epoch(&self) -> u64 {
+        self.state.as_ref().map_or(0, |state| state.policy().epoch)
     }
 
     /// The primary's `(config_gen, config_hash)`; `None` on a secondary (no

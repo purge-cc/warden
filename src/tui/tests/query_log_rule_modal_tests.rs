@@ -55,6 +55,11 @@ fn inferred_action_stale_treated_as_allowed_for_blocklisting() {
 }
 
 #[test]
+fn inferred_action_failed_treated_as_allowed_for_blocklisting() {
+    assert_eq!(inferred_action("FAILED"), Some(Action::Deny));
+}
+
+#[test]
 fn inferred_action_local_returns_none() {
     assert_eq!(inferred_action("LOCAL"), None);
 }

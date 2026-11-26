@@ -16,6 +16,7 @@ use crate::filter::operator_rules::{
     BudgetExceeded, CompileAdmission, CompileError, CompiledOperatorRules, PackSource,
     ProfileMounts, RuleCompileLimits,
 };
+use crate::mcp::psl::{check_rule, suffix_warning, RuleCheck};
 
 /// Owned bodies captured by a coherent reader before validation or compilation.
 #[derive(Debug, Clone, Default)]
@@ -346,7 +347,45 @@ fn validate_v5_collect_inner(
         }
         warns.push(message);
     }
+    for (id, body) in bodies.into_iter().flat_map(PackBodiesV5::iter) {
+        let Some(message) = suffix_finding(id.as_str(), body) else {
+            continue;
+        };
+        if warns.emit() {
+            tracing::warn!(target: "audit", custom_list = %id, "{message}");
+        }
+        warns.push(message);
+    }
     Ok(())
+}
+
+/// One warning for the rules of custom list `id` that name no registrable
+/// domain: the rule itself when it is the only one, else their count and
+/// the first three. The rules still apply.
+fn suffix_finding(id: &str, body: &str) -> Option<String> {
+    let rules: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|rule| check_rule(rule) == RuleCheck::NoRegistrableDomain)
+        .collect();
+    match rules.as_slice() {
+        [] => None,
+        [rule] => suffix_warning(id, rule),
+        _ => {
+            let shown = rules.len().min(3);
+            let more = match rules.len() - shown {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            Some(format!(
+                "custom list {id}: {} rules have no registrable domain under the Public Suffix \
+                 List, so each matches every site under its suffix: {}{more}. The rules still \
+                 apply.",
+                rules.len(),
+                rules[..shown].join(", ")
+            ))
+        }
+    }
 }
 
 struct PackBacking {

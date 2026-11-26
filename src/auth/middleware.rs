@@ -133,25 +133,36 @@ impl AuthRateLimiter {
     }
 
     /// Check if an IP is currently locked out.
-    /// If the lockout has expired, clears the entry (decay) and returns false.
     pub fn is_locked_out(&self, ip: &IpAddr) -> bool {
-        if let Some(entry) = self.failures.get(ip) {
-            if let Some(until) = entry.lockout_until {
-                if Instant::now() < until {
-                    return true;
-                }
-                // Lockout expired — drop the read guard before removing
-                drop(entry);
-                self.failures.remove(ip);
-                tracing::info!(
-                    target: "audit",
-                    client_ip = %ip,
-                    "lockout expired and cleared"
-                );
-                return false;
-            }
+        self.lockout_remaining(ip).is_some()
+    }
+
+    /// Time left on an IP's lockout, or `None` when it is not locked.
+    /// If the lockout has expired, clears the entry (decay) and returns `None`.
+    pub fn lockout_remaining(&self, ip: &IpAddr) -> Option<Duration> {
+        let entry = self.failures.get(ip)?;
+        let until = entry.lockout_until?;
+        let now = Instant::now();
+        if now < until {
+            return Some(until - now);
         }
-        false
+        // Lockout expired — drop the read guard before removing
+        drop(entry);
+        self.failures.remove(ip);
+        tracing::info!(
+            target: "audit",
+            client_ip = %ip,
+            "lockout expired and cleared"
+        );
+        None
+    }
+
+    /// Test seam for the clock: leave exactly `left` on an existing lock.
+    #[cfg(test)]
+    pub(crate) fn set_lockout_left(&self, ip: &IpAddr, left: Duration) {
+        if let Some(mut entry) = self.failures.get_mut(ip) {
+            entry.lockout_until = Some(Instant::now() + left);
+        }
     }
 
     /// Record a failed auth attempt. Returns `true` if the IP is now locked out.
@@ -226,6 +237,13 @@ impl AuthRateLimiter {
     }
 }
 
+/// Whole seconds for a `Retry-After` header: rounded up, never below 1.
+pub fn retry_after_seconds(left: Duration) -> u64 {
+    left.as_secs()
+        .saturating_add(u64::from(left.subsec_nanos() > 0))
+        .max(1)
+}
+
 /// Axum middleware: verify Bearer token on every request.
 pub async fn auth_middleware(
     State(state): State<Arc<ApiState>>,
@@ -236,10 +254,10 @@ pub async fn auth_middleware(
     let ip = addr.ip();
 
     // Check lockout first
-    if state.rate_limiter.is_locked_out(&ip) {
+    if let Some(left) = state.rate_limiter.lockout_remaining(&ip) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", "300")],
+            [("Retry-After", retry_after_seconds(left).to_string())],
             "Too many failed attempts. Try again later.",
         )
             .into_response();
@@ -391,6 +409,79 @@ mod tests {
         assert!(!limiter.is_locked_out(&ip));
         // Entry should have been removed
         assert_eq!(limiter.failures.len(), 0);
+    }
+
+    #[test]
+    fn lockout_remaining_reports_the_rest_and_none_after_the_end() {
+        let limiter = AuthRateLimiter::new();
+        let ip: IpAddr = "192.168.1.1".parse().unwrap();
+        assert_eq!(limiter.lockout_remaining(&ip), None);
+
+        for _ in 0..MAX_FAILURES {
+            limiter.record_failure(&ip);
+        }
+        let fresh = limiter.lockout_remaining(&ip).expect("locked");
+        assert!(
+            fresh > Duration::from_secs(290) && fresh <= LOCKOUT_DURATION,
+            "{fresh:?}"
+        );
+
+        // Part of the lock has passed: the reader reports the rest.
+        limiter.set_lockout_left(&ip, Duration::from_secs(100));
+        let rest = limiter.lockout_remaining(&ip).expect("still locked");
+        assert!(
+            rest > Duration::from_secs(90) && rest <= Duration::from_secs(100),
+            "{rest:?}"
+        );
+
+        // The lock has ended: no answer, the entry decays, and the bool agrees.
+        if let Some(mut entry) = limiter.failures.get_mut(&ip) {
+            entry.lockout_until = Some(Instant::now() - Duration::from_secs(1));
+        }
+        assert_eq!(limiter.lockout_remaining(&ip), None);
+        assert_eq!(limiter.failures.len(), 0);
+        assert!(!limiter.is_locked_out(&ip));
+    }
+
+    #[test]
+    fn retry_after_seconds_rounds_up_to_at_least_one() {
+        assert_eq!(retry_after_seconds(Duration::from_secs(100)), 100);
+        assert_eq!(retry_after_seconds(Duration::from_millis(99_001)), 100);
+        assert_eq!(retry_after_seconds(Duration::from_millis(200)), 1);
+        assert_eq!(retry_after_seconds(Duration::ZERO), 1);
+    }
+
+    #[tokio::test]
+    async fn the_lockout_answer_tells_the_time_left() {
+        use axum::extract::connect_info::MockConnectInfo;
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let state = crate::api::handlers::tests::test_state_with_stats();
+        let addr: SocketAddr = "192.0.2.5:40000".parse().unwrap();
+        for _ in 0..MAX_FAILURES {
+            state.rate_limiter.record_failure(&addr.ip());
+        }
+        state
+            .rate_limiter
+            .set_lockout_left(&addr.ip(), Duration::from_secs(100));
+        let router = axum::Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(state, auth_middleware))
+            .layer(MockConnectInfo(addr));
+
+        let request = Request::builder()
+            .uri("/")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = response.headers()["Retry-After"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((90..=100).contains(&retry_after), "{retry_after}");
     }
 
     /// Regression: a 9-fails-per-cleanup-window pacing attack used to

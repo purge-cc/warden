@@ -82,6 +82,24 @@ fn detached_peer_with_an_unresolved_add_remains_visible_for_recovery() {
         .any(|row| row.id == "node-peer" && row.status == "recovery: detached"));
 }
 
+#[test]
+fn the_local_detail_names_each_nodes_runtime_problem() {
+    let mut app = ready_app();
+    let problem = "no list corpus is published for the current policy";
+    app.node_control_status.as_mut().unwrap().runtime_problems = vec![problem.into()];
+    app.nodes.selected_id = Some("node-self".into());
+    let text: Vec<String> = tabs::nodes::information(&app)
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        text.iter()
+            .any(|line| line.contains("Problem") && line.ends_with(problem)),
+        "{text:#?}"
+    );
+}
+
 fn synthetic_bootstrap_token() -> (BootstrapToken, u64) {
     let now = 1_700_000_000;
     (
@@ -846,4 +864,341 @@ async fn sort_focus_sorts_on_a_read_only_node_and_mutation_keys_stay_blocked() {
         assert_eq!(app.mouse.sort_focus_leaf(), None, "{code:?}");
         assert!(app.devices.modal.is_none(), "{code:?}");
     }
+}
+
+/// One string per buffer row.
+fn screen_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn nodes_screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| ui::render(frame, app)).unwrap();
+    screen_rows(&terminal)
+}
+
+/// The ADDRESS cell of the `office` row: its text between the x of the
+/// ADDRESS and ROLE headings, trimmed.
+fn address_cell(endpoint: &str, width: u16, height: u16) -> String {
+    let mut app = ready_app();
+    app.node_control_status.as_mut().unwrap().peers[0].endpoint = endpoint.parse().unwrap();
+    let rows: Vec<Vec<char>> = nodes_screen(&mut app, width, height)
+        .iter()
+        .map(|row| row.chars().collect())
+        .collect();
+    let x = |row: &[char], label: &str| {
+        row.windows(label.len())
+            .position(|cells| cells.iter().copied().eq(label.chars()))
+    };
+    let header = rows.iter().find(|row| x(row, "ADDRESS").is_some()).unwrap();
+    let start = x(header, "ADDRESS").unwrap();
+    let end = start + x(&header[start..], "ROLE").unwrap();
+    let row = rows.iter().find(|row| x(row, "office").is_some()).unwrap();
+    row[start..end].iter().collect::<String>().trim().to_owned()
+}
+
+#[test]
+fn the_address_column_shows_the_endpoint_whole_or_ends_in_an_ellipsis() {
+    // A narrow list pane may cut a value, but never without the ellipsis.
+    let whole_or_cut = |cell: &str, value: &str| {
+        cell == value
+            || cell
+                .strip_suffix('…')
+                .is_some_and(|kept| !kept.is_empty() && value.starts_with(kept))
+    };
+    for (width, height) in [(80, 24), (120, 40), (125, 36), (164, 46), (200, 50)] {
+        let cell = address_cell("10.10.1.13:8053", width, height);
+        assert_eq!(cell, "10.10.1.13:8053", "{width}x{height}");
+
+        let value = "255.255.255.255:65535";
+        let cell = address_cell(value, width, height);
+        assert!(whole_or_cut(&cell, value), "{width}x{height}: {cell}");
+
+        let value = "[fd00:1234:5678:9abc:def0:1234:5678:9abc]:8053";
+        let cell = address_cell(value, width, height);
+        assert!(
+            cell != value && whole_or_cut(&cell, value),
+            "{width}x{height}: {cell}"
+        );
+    }
+}
+
+fn operation(phase: NodeOperationPhase) -> NodeOperationProgress {
+    NodeOperationProgress {
+        operation_id: "operation-1".into(),
+        kind: NodeOperationKind::Add,
+        phase,
+        target_node_id: "node-peer".into(),
+        message: format!("operation is {phase:?}"),
+        last_verified_at: None,
+        recover_until: None,
+        restart_steps: Vec::new(),
+    }
+}
+
+fn poll(app: &mut App, phase: NodeOperationPhase) {
+    app.apply_node_control_poll_result(Ok(control(vec![operation(phase)])));
+}
+
+fn applying(error: Option<&str>) -> NodesDialog {
+    NodesDialog::Applying {
+        operation_id: "operation-1".into(),
+        kind: NodeOperationKind::Add,
+        error: error.map(Into::into),
+    }
+}
+
+fn shown(app: &App) -> (crate::tui::app::StatusSeverity, String) {
+    let status = app.last_status.as_ref().expect("a status is shown");
+    (status.severity, status.text.clone())
+}
+
+#[test]
+fn an_applying_dialog_with_an_error_follows_the_durable_operation() {
+    use NodeOperationPhase::*;
+    let mut app = ready_app();
+    app.nodes.dialog = Some(applying(Some("the source timed out")));
+    poll(&mut app, ApplyingTarget);
+    assert!(
+        matches!(&app.nodes.dialog, Some(NodesDialog::Recovery { progress, error: None })
+            if progress.phase == ApplyingTarget),
+        "applying with an error must become recovery without it"
+    );
+    poll(&mut app, Complete);
+    assert!(
+        matches!(&app.nodes.dialog, Some(NodesDialog::Outcome { message })
+            if message == &operation(Complete).message)
+    );
+}
+
+#[test]
+fn recovery_keeps_its_error_while_paused_and_drops_it_when_the_phase_moves() {
+    use NodeOperationPhase::*;
+    let mut app = ready_app();
+    app.nodes.dialog = Some(NodesDialog::Recovery {
+        progress: operation(Paused),
+        error: Some("resume failed".into()),
+    });
+    poll(&mut app, Paused);
+    assert!(
+        matches!(&app.nodes.dialog, Some(NodesDialog::Recovery { error: Some(error), .. })
+            if error == "resume failed")
+    );
+    poll(&mut app, ApplyingTarget);
+    assert!(
+        matches!(&app.nodes.dialog, Some(NodesDialog::Recovery { progress, error: None })
+            if progress.phase == ApplyingTarget)
+    );
+}
+
+#[test]
+fn a_poll_never_changes_form_review_or_a_dialog_the_mutation_reply_owns() {
+    use NodeOperationPhase::*;
+    let mut app = ready_app();
+    crate::tui::nodes::open_add(&mut app);
+    poll(&mut app, Complete);
+    assert!(matches!(app.nodes.dialog, Some(NodesDialog::Form(_))));
+    app.nodes.dialog = Some(NodesDialog::Review {
+        preview: crate::cluster::node_control::NodePreview {
+            id: "operation-1".into(),
+            kind: NodeOperationKind::Add,
+            source_node_id: "node-self".into(),
+            source_name: "kitchen".into(),
+            source_endpoint: Some(endpoint(1)),
+            target_node_id: "node-peer".into(),
+            target_name: "office".into(),
+            target_endpoint: endpoint(2),
+            target_role: NodeRole::Secondary,
+            replacement_summary: Vec::new(),
+            restart_steps: Vec::new(),
+            before_revision: "r".into(),
+            expires_at: 1,
+        },
+        error: None,
+    });
+    poll(&mut app, Complete);
+    assert!(matches!(app.nodes.dialog, Some(NodesDialog::Review { .. })));
+    app.nodes.dialog = Some(applying(Some("x")));
+    app.pending_action = Some(crate::tui::actions::PendingAction {
+        id: 1,
+        surface: crate::tui::actions::Surface::Nodes,
+        label: "Applying Nodes operation".into(),
+        detached: false,
+        written: None,
+    });
+    poll(&mut app, Complete);
+    assert!(matches!(
+        &app.nodes.dialog,
+        Some(NodesDialog::Applying { error: Some(_), .. })
+    ));
+}
+
+#[test]
+fn a_detached_error_is_replaced_once_by_the_running_operation_then_by_its_result() {
+    use crate::tui::app::StatusSeverity::{Error, Info, Ok};
+    use NodeOperationPhase::*;
+    let mut app = ready_app();
+    crate::tui::nodes::apply_operation_reply(
+        &mut app,
+        false,
+        Some("operation-1"),
+        Err("timed out".into()),
+    );
+    assert_eq!(shown(&app), (Error, "timed out".into()));
+    poll(&mut app, ApplyingTarget);
+    let (severity, text) = shown(&app);
+    assert_eq!(severity, Info);
+    assert!(text.contains("Add node continues") && text.contains("applying target"));
+    assert!(text.contains("press u to follow it"), "{text}");
+    app.status_ok("unrelated".into());
+    poll(&mut app, ApplyingTarget);
+    assert_eq!(shown(&app), (Ok, "unrelated".into()), "replaced only once");
+    poll(&mut app, Complete);
+    let (severity, text) = shown(&app);
+    assert_eq!(severity, Ok);
+    assert!(text.contains("Add node") && text.contains(&operation(Complete).message));
+    assert!(app.nodes.watched.is_none());
+}
+
+#[test]
+fn a_detached_error_stays_while_the_operation_is_paused() {
+    use crate::tui::app::StatusSeverity::Error;
+    let mut app = ready_app();
+    crate::tui::nodes::apply_operation_reply(
+        &mut app,
+        false,
+        Some("operation-1"),
+        Err("timed out".into()),
+    );
+    poll(&mut app, NodeOperationPhase::Paused);
+    assert_eq!(shown(&app), (Error, "timed out".into()));
+    assert!(app.nodes.watched.is_some());
+}
+
+#[test]
+fn a_late_error_never_replaces_a_result_the_app_already_holds() {
+    use crate::tui::app::StatusSeverity::Ok;
+    let mut app = ready_app();
+    app.node_control_status = Some(control(vec![operation(NodeOperationPhase::Complete)]));
+    crate::tui::nodes::apply_operation_reply(
+        &mut app,
+        false,
+        Some("operation-1"),
+        Err("timed out".into()),
+    );
+    let (severity, text) = shown(&app);
+    assert_eq!(severity, Ok);
+    assert!(
+        text.contains(&operation(NodeOperationPhase::Complete).message),
+        "{text}"
+    );
+    assert!(app.nodes.watched.is_none());
+}
+
+#[test]
+fn done_never_replaces_an_unrelated_sticky_error() {
+    use crate::tui::app::StatusSeverity::Error;
+    use NodeOperationPhase::*;
+    let mut app = ready_app();
+    crate::tui::nodes::apply_operation_reply(
+        &mut app,
+        false,
+        Some("operation-1"),
+        Err("timed out".into()),
+    );
+    poll(&mut app, ApplyingTarget);
+    app.status_err("Save failed".into());
+    poll(&mut app, Complete);
+    assert_eq!(shown(&app), (Error, "Save failed".into()));
+    assert!(app.nodes.watched.is_none(), "the watch ends on Done");
+}
+
+/// An Add cancelled before the cleanup state existed: Recovery offers it.
+fn legacy_add() -> NodeOperationProgress {
+    NodeOperationProgress {
+        message: "Review expired; temporary association authorization was revoked.".into(),
+        ..operation(NodeOperationPhase::Cancelled)
+    }
+}
+
+#[test]
+fn a_recovery_dialog_for_a_legacy_detached_add_stays_recovery_after_a_poll() {
+    let mut app = ready_app();
+    app.nodes.dialog = Some(NodesDialog::Recovery {
+        progress: legacy_add(),
+        error: None,
+    });
+    app.apply_node_control_poll_result(Ok(control(vec![legacy_add()])));
+    assert!(matches!(
+        &app.nodes.dialog,
+        Some(NodesDialog::Recovery { progress, error: None }) if progress == &legacy_add()
+    ));
+}
+
+#[test]
+fn a_detached_error_stays_while_a_legacy_detached_add_waits_for_recovery() {
+    use crate::tui::app::StatusSeverity::Error;
+    let mut app = ready_app();
+    crate::tui::nodes::apply_operation_reply(
+        &mut app,
+        false,
+        Some("operation-1"),
+        Err("timed out".into()),
+    );
+    app.apply_node_control_poll_result(Ok(control(vec![legacy_add()])));
+    assert_eq!(shown(&app), (Error, "timed out".into()));
+    assert!(app.nodes.watched.is_some());
+}
+
+#[test]
+fn a_detached_error_stays_while_the_operation_waits_prepared_for_the_operator() {
+    use crate::tui::app::StatusSeverity::Error;
+    // PreparingTarget: a failed staging waits there for Resume or Cancel.
+    for phase in [
+        NodeOperationPhase::Prepared,
+        NodeOperationPhase::PreparingTarget,
+    ] {
+        let mut app = ready_app();
+        crate::tui::nodes::apply_operation_reply(
+            &mut app,
+            false,
+            Some("operation-1"),
+            Err("timed out".into()),
+        );
+        poll(&mut app, phase);
+        assert_eq!(shown(&app), (Error, "timed out".into()), "{phase:?}");
+        assert!(app.nodes.watched.is_some(), "{phase:?}");
+    }
+}
+
+#[test]
+fn applying_with_an_error_keeps_it_when_the_operation_waits_for_the_operator() {
+    use NodeOperationPhase::*;
+    let mut app = ready_app();
+    app.nodes.dialog = Some(applying(Some("the destination timed out")));
+    poll(&mut app, Prepared);
+    assert!(
+        matches!(&app.nodes.dialog, Some(NodesDialog::Recovery { progress, error: Some(error) })
+            if progress.phase == Prepared && error == "the destination timed out"),
+        "applying with an error must keep it while the operation waits"
+    );
+}
+
+#[test]
+fn applying_with_an_error_drops_it_when_the_daemon_moves_the_operation_itself() {
+    use NodeOperationPhase::*;
+    let mut app = ready_app();
+    app.nodes.dialog = Some(applying(Some("the destination timed out")));
+    poll(&mut app, ApplyingTarget);
+    assert!(
+        matches!(&app.nodes.dialog, Some(NodesDialog::Recovery { progress, error: None })
+            if progress.phase == ApplyingTarget)
+    );
 }

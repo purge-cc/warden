@@ -1512,10 +1512,7 @@ pub async fn build_catalog_picker_modal_async(app: &mut App) -> app::CatalogPick
         // fetch itself; sharing one across calls would require stashing
         // it on App which adds lifetime noise for an action that fires
         // at most every 5 minutes.
-        let client = match reqwest::Client::builder()
-            .user_agent(concat!("purge-warden/", env!("CARGO_PKG_VERSION")))
-            .build()
-        {
+        let client = match crate::lists::http_client::build_list_client(Duration::from_secs(10)) {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "could not build reqwest client; using hardcoded catalog");
@@ -2884,7 +2881,7 @@ fn render_delete_confirm(
 // so the premise ("this one reaches nobody") stopped being true. The same
 // change stopped `warden blocklist tag add` from writing tags at all, so
 // an operator refused by these would have been sent to a verb that also
-// refuses — the unsatisfiable refusal CLAUDE.md §Neutrality records this
+// refuses — the unsatisfiable refusal the neutrality rule records this
 // repo already paying for once.
 //
 // Deleted rather than left pinned: a frozen string with no emitter tests

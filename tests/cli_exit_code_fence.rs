@@ -137,6 +137,9 @@ const EXCLUDED: &[(&str, &str)] = &[
 ///   answer to the question asked.
 /// - `config backup` archives whatever is on disk. Backing up a *broken*
 ///   config is arguably the point of having the command.
+/// - `config recover` never loads the config: it reads the policy
+///   transaction fence, which recovery settles before any config load, and
+///   a tree without an interrupted transaction has nothing to do.
 ///
 /// `firewall-rules` LEFT this list in an earlier fix. It fell back to the default
 /// listen address on an unloadable config, so it printed rules for a port
@@ -144,6 +147,7 @@ const EXCLUDED: &[(&str, &str)] = &[
 const KNOWN_ZERO: &[&str] = &[
     "audit tail",
     "config backup",
+    "config recover",
     "config render-default",
     "lists remove",
     "local-dns remove",
@@ -567,7 +571,7 @@ fn the_named_regressions_stay_fixed() {
     let cases: &[(&[&str], i32, i32)] = &[
         (&["status"], FAILURE_CODE, CONFIG_CODE),
         (&["status", "--json"], FAILURE_CODE, CONFIG_CODE),
-        (&["reload"], FAILURE_CODE, FAILURE_CODE),
+        (&["reload"], FAILURE_CODE, CONFIG_CODE),
         (&["stop"], FAILURE_CODE, FAILURE_CODE),
         (&["lists", "refresh"], SUCCESS, CONFIG_CODE),
         (&["config", "lint"], SUCCESS, CONFIG_CODE),
@@ -974,6 +978,299 @@ fn write_live_socket_config(dir: &Path) -> std::path::PathBuf {
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || listener.incoming().for_each(drop));
     config
+}
+
+/// A stub daemon that reports a healthy status, with `tracking_enabled`, and
+/// answers every other request with the error `message`.
+fn write_answering_socket_config(
+    dir: &Path,
+    message: &str,
+    tracking_enabled: bool,
+) -> std::path::PathBuf {
+    use std::io::{BufRead, BufReader, Write};
+
+    let config = write_valid_config(dir);
+    let socket = dir.join("answer.sock");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("/nonexistent/fence.sock", socket.to_str().unwrap());
+    std::fs::write(&config, text).unwrap();
+    let status = format!(
+        "{{\"type\":\"status\",\"pid\":1,\"listen\":\"127.0.0.1:15353\",\
+         \"upstream_mode\":\"plain\",\"upstream_count\":1,\"domain_count\":0,\
+         \"cache_entries\":0,\"list_count\":0,\"uptime_secs\":1,\
+         \"tracking_enabled\":{tracking_enabled}}}\n"
+    );
+    let mut body = serde_json::to_string(&purge_warden::ipc::protocol::IpcResponse::Error {
+        message: message.to_owned(),
+    })
+    .unwrap();
+    body.push('\n');
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            let reply = if line.contains(r#""type":"status""#) {
+                &status
+            } else {
+                &body
+            };
+            let _ = (&stream).write_all(reply.as_bytes());
+        }
+    });
+    config
+}
+
+/// With no token file, a reload the daemon took keeps the daemon's own error,
+/// and a refused one reads as no token. Both exit non-zero.
+#[test]
+fn a_reload_without_a_token_reads_the_daemons_answer() {
+    use purge_warden::ipc::errors::{IPC_ERROR_RELOAD_CHANNEL_CLOSED, IPC_ERROR_TOKEN_REQUIRED};
+
+    let rejection = "reload rejected: reload requires daemon restart for runtime sections: cache";
+    for (answer, named, no_token) in [
+        (
+            IPC_ERROR_RELOAD_CHANNEL_CLOSED,
+            IPC_ERROR_RELOAD_CHANNEL_CLOSED,
+            false,
+        ),
+        (rejection, "runtime sections: cache", false),
+        (IPC_ERROR_TOKEN_REQUIRED, "no admin token", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_answering_socket_config(dir.path(), answer, true);
+        let out = Command::new(env!("CARGO_BIN_EXE_warden"))
+            .arg("--config")
+            .arg(&config)
+            .arg("reload")
+            .stdin(Stdio::null())
+            .current_dir(dir.path())
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(purge_warden::cli::exit_codes::FAILURE),
+            "{stderr}"
+        );
+        assert!(stderr.contains(named), "{stderr}");
+        assert_eq!(stderr.contains("no admin token"), no_token, "{stderr}");
+        if no_token {
+            assert!(
+                stderr.contains("Run `systemctl reload purge-warden`"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("warden token generate"), "{stderr}");
+        }
+    }
+}
+
+/// Without the admin token the tracking block is gone, and status says why.
+/// With no token file the client stops before the socket; a token the daemon
+/// refuses comes back as a reply. No other reply gets the line, a daemon with
+/// tracking off does not either, and the exit code does not move.
+#[test]
+fn status_says_when_tracking_needs_the_admin_token() {
+    use purge_warden::ipc::errors::{IPC_ERROR_TOKEN_MISMATCH, IPC_ERROR_TRACKING_NOT_ENABLED};
+
+    for (token_file, tracking_enabled, answer, refused) in [
+        (false, true, IPC_ERROR_TRACKING_NOT_ENABLED, true),
+        (true, true, IPC_ERROR_TOKEN_MISMATCH, true),
+        (true, true, IPC_ERROR_TRACKING_NOT_ENABLED, false),
+        (false, false, IPC_ERROR_TRACKING_NOT_ENABLED, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_answering_socket_config(dir.path(), answer, tracking_enabled);
+        if token_file {
+            let token = dir.path().join("purge-warden/token");
+            std::fs::create_dir(token.parent().unwrap()).unwrap();
+            std::fs::write(token, "a-token").unwrap();
+        }
+        let status = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_warden"))
+                .arg("--config")
+                .arg(&config)
+                .args(args)
+                .stdin(Stdio::null())
+                .current_dir(dir.path())
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap()
+        };
+
+        let text = status(&["status"]);
+        let stdout = String::from_utf8_lossy(&text.stdout);
+        assert_eq!(text.status.code(), Some(SUCCESS), "{stdout}");
+        assert_eq!(
+            stdout.contains("needs the admin token"),
+            refused,
+            "{stdout}"
+        );
+
+        let json = status(&["status", "--json"]);
+        assert_eq!(json.status.code(), Some(SUCCESS));
+        let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert_eq!(json["tracking_needs_token"], refused, "{json}");
+    }
+}
+
+/// A verb that wrote the file reports the refusal of the reload behind it,
+/// and it names the section that blocks every reload until a restart.
+#[test]
+fn a_writer_names_the_section_a_refused_reload_blames() {
+    let rejection = "reload rejected: reload requires daemon restart for runtime sections: cache";
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_answering_socket_config(dir.path(), rejection, true);
+    let out = Command::new(env!("CARGO_BIN_EXE_warden"))
+        .arg("--config")
+        .arg(&config)
+        .args(["device", "add", "printer", "--ip", "192.0.2.10"])
+        .stdin(Stdio::null())
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the daemon rejected the reload") && stderr.contains("sections: cache"),
+        "{stderr}"
+    );
+}
+
+/// A config that does not load stops the reload with the load error. The
+/// socket the other verbs fall back to gets no connection: it may belong to
+/// another daemon.
+#[test]
+fn a_reload_on_a_broken_config_dials_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_broken_config(dir.path());
+    let fallback = std::os::unix::net::UnixListener::bind(dir.path().join("control.sock")).unwrap();
+    fallback.set_nonblocking(true).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_warden"))
+        .arg("--config")
+        .arg(&config)
+        .arg("reload")
+        .stdin(Stdio::null())
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(purge_warden::cli::exit_codes::CONFIG),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("cannot reload: cannot load") && stderr.contains("broken.toml"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("fallback socket"), "{stderr}");
+    assert_eq!(
+        fallback.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "a broken config reached the fallback socket"
+    );
+}
+
+/// A reload behind a held config lock gives up on its own short wait, not on
+/// the lock's 30 s, and the whole process ends with it: a dropped runtime
+/// waits for a blocked thread. Nothing reaches the socket.
+#[test]
+fn a_reload_behind_the_config_lock_gives_up_and_sends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_valid_config(dir.path());
+    let socket = dir.path().join("idle.sock");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("/nonexistent/fence.sock", socket.to_str().unwrap());
+    std::fs::write(&config, text).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _lock = purge_warden::config::write_lock::acquire_for_write(&config).unwrap();
+
+    let started = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_warden"))
+        .arg("--config")
+        .arg(&config)
+        .arg("reload")
+        .stdin(Stdio::null())
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "{took:?}: {stderr}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(purge_warden::cli::exit_codes::FAILURE),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the reload did not run") && stderr.contains("warden config edit"),
+        "{stderr}"
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "a reload that gave up reached the socket"
+    );
+}
+
+/// `systemctl reload` runs the binary `ExecStart` runs, and with no
+/// `--config` on either line both find the config the same way. It keeps
+/// the verb's exit code, except that a reload still running is no failure.
+#[test]
+fn the_unit_reload_keeps_the_exit_codes_and_forgives_pending() {
+    let unit = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/systemd/purge-warden.service"
+    ))
+    .unwrap();
+    let only = |key: &str| {
+        let found: Vec<_> = unit.lines().filter_map(|l| l.strip_prefix(key)).collect();
+        assert_eq!(found.len(), 1, "{key} {found:?}");
+        found[0]
+    };
+    let start = only("ExecStart=");
+    let binary = start.split(' ').next().unwrap();
+    assert!(!start.contains("--config"), "{start}");
+    let reload = only("ExecReload=");
+    let script = reload
+        .strip_prefix("/bin/sh -c '")
+        .and_then(|rest| rest.strip_suffix('\''))
+        .unwrap_or_else(|| panic!("not one sh -c line: {reload}"))
+        .replace("$$", "$");
+    assert!(script.starts_with(&format!("{binary} reload;")), "{script}");
+
+    for (verb, unit_code) in [(0, 0), (1, 1), (2, 2), (5, 0)] {
+        let stub = format!("stub() {{ [ \"$*\" = reload ] || return 99; return {verb}; }}");
+        let run = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{stub}\n{}", script.replace(binary, "stub")))
+            .status()
+            .unwrap();
+        assert_eq!(run.code(), Some(unit_code), "warden reload exited {verb}");
+    }
 }
 
 /// A user who cannot use the node corpus refreshes only through a live

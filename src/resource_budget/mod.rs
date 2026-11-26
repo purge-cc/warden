@@ -1,4 +1,4 @@
-//! §4.13 Sprint 1 — Resource Budget / RAM Meter.
+//! §4.13 an earlier release — Resource Budget / RAM Meter.
 //!
 //! Background sampler that reads the daemon's own RSS / VSZ / FD count /
 //! user-mode CPU% from `/proc/self/*` on Linux every `tick_secs` and

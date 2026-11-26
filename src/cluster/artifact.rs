@@ -21,8 +21,12 @@ use super::manifest::{
 use super::publication::PublicationCandidate;
 
 /// Server fields whose values identify one receiving node rather than policy.
-pub(crate) const ARTIFACT_NODE_LOCAL_SERVER_FIELDS: &[&str] =
-    &["listen", "log_level", "tcp_timeout_secs"];
+pub(crate) const ARTIFACT_NODE_LOCAL_SERVER_FIELDS: &[&str] = &[
+    "listen",
+    "log_level",
+    "tcp_timeout_secs",
+    "max_in_flight_queries",
+];
 
 #[derive(Debug, Clone)]
 pub(crate) struct CapturedPack {

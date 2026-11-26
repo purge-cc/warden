@@ -1,6 +1,6 @@
 //! `warden migrate v2-to-v3` against the two configs that actually exist.
 //!
-//! `_docs/features/profile_list_policy.md` §5 asks for the migration to be
+//! the design notes §5 asks for the migration to be
 //! proved on the real shapes, not on a fixture written to make it pass. Both
 //! live hosts were read on 2026-08-24 and committed here sanitised:
 //! `tests/fixtures/plp_v2_{node_a,node_b}.toml` — 14 and 15 blocklists, 2 and

@@ -63,6 +63,7 @@ use crate::config::write_lock::ConfigWriteLock;
 use crate::operator_rules::RuleAction;
 use crate::tui::app::{App, CustomListCounts, CustomListInfoTarget, CustomListsFocus, Leaf};
 use crate::tui::custom_list_modal::{BackendRuleRef, CustomListModal};
+use crate::tui::jobs::ReadResource;
 use crate::tui::mouse::{self, MouseAction, SortOrder};
 use crate::tui::theme::{self, CardRole, T};
 
@@ -424,7 +425,24 @@ fn render_rules_pane(f: &mut Frame, area: Rect, app: &mut App, selected: Option<
             app.custom_lists.focus == CustomListsFocus::Rules,
         ),
         CustomListRules::Ready(rows) => render_rules_table(f, content, app, selected, &rows),
-        problem => render_rules_unavailable(f, content, selected, app.custom_lists.focus, problem),
+        // A queued or running read for this list is what fills the pane next,
+        // so say that, unless the last read failed and the error is the news.
+        problem => {
+            let failed = matches!(problem, CustomListRules::Unavailable { message: Some(_) });
+            let loading = app
+                .read_jobs
+                .as_ref()
+                .is_some_and(|jobs| jobs.is_loading(ReadResource::OperatorRules));
+            if loading && !failed {
+                render_muted(
+                    f,
+                    content,
+                    &format!("  Loading the rules of {}…", selected.id),
+                );
+            } else {
+                render_rules_unavailable(f, content, selected, app.custom_lists.focus, problem);
+            }
+        }
     }
 }
 
@@ -941,7 +959,7 @@ fn render_rule_snapshot_problem(
     reason: &str,
     detail: Option<String>,
 ) {
-    let lines = vec![
+    let mut lines = vec![
         Line::from(Span::styled(reason, Style::default().fg(T.warning))),
         Line::from(Span::styled(
             format!(
@@ -954,16 +972,14 @@ fn render_rule_snapshot_problem(
             detail.unwrap_or_default(),
             Style::default().fg(T.text_secondary),
         )),
-        Line::from(""),
-        Line::from(Span::styled(
-            if focus == CustomListsFocus::Rules {
-                "  stay on Rules; the IPC snapshot will populate this pane."
-            } else {
-                "  move focus to Rules after the IPC snapshot arrives."
-            },
-            Style::default().fg(T.text_muted),
-        )),
     ];
+    if focus == CustomListsFocus::Rules {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  stay on Rules; the IPC snapshot will populate this pane.",
+            Style::default().fg(T.text_muted),
+        )));
+    }
     f.render_widget(Paragraph::new(lines), area);
 }
 
@@ -1628,6 +1644,64 @@ mod tests {
             "got:\n{out}"
         );
         assert!(out.contains("permission denied"), "got:\n{out}");
+    }
+
+    /// While a rules read for the selected list is queued or running the
+    /// pane says so. The text about another list's snapshot is only for a
+    /// pane nothing will fill, and no text tells the operator to move focus.
+    #[test]
+    fn the_rule_pane_says_loading_while_the_selected_lists_read_is_queued() {
+        use crate::tui::ipc_poller::IpcPoller;
+        use crate::tui::jobs::{ReadReason, ReadRequest, ReadScheduler};
+
+        let selected = catalog_row("videogames", 68, 0, &[]);
+        let mut app = app_with(loaded(vec![], vec![], vec![]));
+        app.operator_catalog = Some(policy_catalog(vec![
+            catalog_row("google", 3, 0, &[]),
+            selected.clone(),
+        ]));
+        app.operator_rules = Some(policy_rules("google", Vec::new()));
+        let screen = |app: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(120, 12)).unwrap();
+            term.draw(|f| render_rules_pane(f, f.area(), app, Some(&selected)))
+                .unwrap();
+            dump(&term)
+        };
+
+        let out = screen(&mut app);
+        assert!(
+            out.contains("belong to a different list"),
+            "nothing queued: got:\n{out}"
+        );
+        assert!(!out.contains("move focus"), "got:\n{out}");
+
+        let mut jobs = ReadScheduler::new(std::sync::Arc::new(IpcPoller::new(
+            std::path::Path::new("unused.sock"),
+        )));
+        jobs.request(
+            ReadRequest::OperatorRules {
+                id: "videogames".into(),
+                expected_config_revision: "config-r1".into(),
+                expected_pack_revision: "videogames-r1".into(),
+            },
+            ReadReason::Dependent,
+        );
+        app.read_jobs = Some(jobs);
+        let out = screen(&mut app);
+        assert!(
+            out.contains("Loading the rules of videogames…"),
+            "queued: got:\n{out}"
+        );
+        assert!(!out.contains("different list"), "got:\n{out}");
+        assert!(!out.contains("move focus"), "got:\n{out}");
+
+        // A read the worker already started still counts as loading.
+        let _running = app.read_jobs.as_mut().unwrap().take_ready();
+        let out = screen(&mut app);
+        assert!(
+            out.contains("Loading the rules of videogames…"),
+            "running: got:\n{out}"
+        );
     }
 
     /// Below the split threshold the rule pane is not painted at all, so

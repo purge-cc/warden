@@ -3,10 +3,14 @@ pub mod activation;
 pub mod dto;
 pub mod error;
 mod plan;
+mod policy_objects;
 mod semantic;
 mod service;
 pub use dto::*;
 pub use error::{ErrorCode, OperatorRulesError};
+pub use policy_objects::{
+    GroupObject, LabelObject, PolicyObjects, ProfileObject, SecuritySettings, TrackingSettings,
+};
 pub(crate) use semantic::{
     diff_policy_inventories, hash_policy_inventory, hash_schema4_migration_snapshot,
 };
@@ -15,4 +19,6 @@ pub use semantic::{
     RuleDeltaKind, SemanticDiff, SemanticDiffEntry, SemanticError, SemanticPack,
 };
 pub use service::OperatorRulesService;
-pub(crate) use service::{PolicyCandidateRuntime, VerifiedPolicyCandidate};
+pub(crate) use service::{
+    recover_before_service_access, PolicyCandidateRuntime, VerifiedPolicyCandidate,
+};

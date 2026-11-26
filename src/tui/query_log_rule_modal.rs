@@ -41,7 +41,8 @@ use crate::tui::theme::T;
 /// rule action the operator most likely wants from a single keypress.
 ///
 /// `BLOCKED` → `Some(Action::Allow)` (operator is whitelisting).
-/// `ALLOWED` / `CACHED` / `STALE` → `Some(Action::Deny)` (blocklist).
+/// `ALLOWED` / `CACHED` / `STALE` / `FAILED` → `Some(Action::Deny)`
+/// (blocklist).
 /// `LOCAL` / `REFUSED` / `HINFO` / unknown → `None` (status is not
 /// actionable from the Query Log; the Enter handler surfaces a
 /// `last_error` rather than opening a modal).
@@ -49,6 +50,7 @@ use crate::tui::theme::T;
 /// `CACHED` / `STALE` are treated as `ALLOWED` for blocklist purposes:
 /// both are cache-path outcomes for queries the resolver already let
 /// through, so the operator's intent is identical to plain `ALLOWED`.
+/// So is `FAILED`: the filter let the query through and the lookup failed.
 ///
 /// The `_` arm intentionally swallows any future daemon-emitted result
 /// string (e.g. a hypothetical `DROPPED` for tunneling) — the new
@@ -57,7 +59,7 @@ use crate::tui::theme::T;
 pub fn inferred_action(result: &str) -> Option<Action> {
     match result {
         "BLOCKED" => Some(Action::Allow),
-        "ALLOWED" | "CACHED" | "STALE" => Some(Action::Deny),
+        "ALLOWED" | "CACHED" | "STALE" | "FAILED" => Some(Action::Deny),
         _ => None,
     }
 }

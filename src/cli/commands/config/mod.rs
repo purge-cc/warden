@@ -14,6 +14,7 @@ pub mod backup;
 pub mod diff;
 pub mod edit;
 pub mod lint;
+pub mod recover;
 pub mod relocate;
 pub mod render_default;
 pub mod restore;
@@ -34,9 +35,9 @@ pub use show::run_show;
 use time::format_description::FormatItem;
 use time::macros::format_description;
 
-/// Shared backup-archive / pre-restore timestamp format
+/// Shared backup-archive timestamp format
 /// (`YYYYMMDDThhmmssZ`): filesystem-safe and lexicographically sortable.
-/// Used for backup archive naming, restore's `.pre-restore-<ts>` suffix,
-/// and parsing archive names back in [`backup::list_backups`].
+/// Used for backup archive naming and for parsing archive names back in
+/// [`backup::list_backups`].
 pub(crate) const TIMESTAMP_FORMAT: &[FormatItem<'static>] =
     format_description!("[year][month][day]T[hour][minute][second]Z");

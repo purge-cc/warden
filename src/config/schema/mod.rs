@@ -110,6 +110,10 @@ fn default_tcp_timeout_secs() -> u64 {
     10
 }
 
+pub(crate) fn default_max_in_flight_queries() -> u32 {
+    256
+}
+
 /// `pub(crate)` so `cluster::policy::ClusterServerPolicy` can point its own
 /// serde default at the SAME function rather than re-declaring the value. It
 /// carried a bare `#[serde(default)]` — `bool::default()` = `false` — so a
@@ -156,6 +160,13 @@ pub struct ServerGlobals {
     /// Idle timeout (seconds) for incoming TCP connections.
     #[serde(default = "default_tcp_timeout_secs")]
     pub tcp_timeout_secs: u64,
+    /// Hard bound on UDP queries received whose answer is not queued yet. Over
+    /// it the loop stops reading: queries wait in the socket buffer and the
+    /// kernel drops the overflow. Half of it caps the queries waiting on the
+    /// upstream. It sizes this host's memory, so it never replicates. Applies
+    /// at restart, and must be at least 1.
+    #[serde(default = "default_max_in_flight_queries")]
+    pub max_in_flight_queries: u32,
     /// Verify the device's MAC at query time for devices that pin one.
     /// Ergonomic safeguard — carried forward into v1 unchanged.
     ///
@@ -193,6 +204,7 @@ impl Default for ServerGlobals {
             listen: default_listen(),
             log_level: default_log_level(),
             tcp_timeout_secs: default_tcp_timeout_secs(),
+            max_in_flight_queries: default_max_in_flight_queries(),
             enforce_device_mac: default_enforce_device_mac(),
             allow_from: Vec::new(),
             default_profile: None,
@@ -435,17 +447,38 @@ impl ConfigV1 {
     /// `null` — both unchanged).
     ///
     /// Guarded by `guard_redacted_config_has_no_secret_shaped_plaintext`:
-    /// add new secret fields HERE and to that test's fixture, or the
-    /// guard fails.
+    /// add new secret fields in [`redact_secrets`] and to that test's
+    /// fixture, or the guard fails.
     #[must_use]
     pub fn redacted(mut self) -> Self {
-        if self.api.token_hash.is_some() {
-            self.api.token_hash = Some(REDACTION_PLACEHOLDER.into());
-        }
-        if self.cluster.token_hash.is_some() {
-            self.cluster.token_hash = Some(REDACTION_PLACEHOLDER.into());
-        }
+        redact_secrets(&mut self.api, &mut self.cluster);
         self
+    }
+}
+
+impl ConfigV5 {
+    /// [`ConfigV1::redacted`] for the schema-5 form `warden config show`
+    /// prints.
+    #[must_use]
+    pub fn redacted(mut self) -> Self {
+        redact_secrets(&mut self.api, &mut self.cluster);
+        self
+    }
+}
+
+/// The secret-bearing fields, which both config forms hold in `[api]` and
+/// `[cluster]`.
+fn redact_secrets(api: &mut ApiConfig, cluster: &mut ClusterConfig) {
+    if api.token_hash.is_some() {
+        api.token_hash = Some(REDACTION_PLACEHOLDER.into());
+    }
+    if cluster.token_hash.is_some() {
+        cluster.token_hash = Some(REDACTION_PLACEHOLDER.into());
+    }
+    for entry in &mut api.credentials {
+        if let Some(hash) = entry.get_mut("hash") {
+            *hash = REDACTION_PLACEHOLDER.into();
+        }
     }
 }
 
@@ -764,9 +797,10 @@ servers = ["192.0.2.1:53"]
     /// Maximal secret-bearing fixture. When adding any config field that
     /// carries a credential, populate it here — this fixture feeds the
     /// deny-by-default leak guard below, and an unpopulated field evades
-    /// it (serialises as null/absent).
-    fn secret_bearing_config() -> ConfigV1 {
-        let src = r#"
+    /// it (serialises as null/absent). A field only schema 5 has goes into
+    /// the source in [`secret_bearing_config_v5`] instead, since `ConfigV1`
+    /// refuses unknown keys.
+    const SECRET_BEARING: &str = r#"
 schema_version = 4
 
 [api]
@@ -774,6 +808,12 @@ enabled = true
 token_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 tls_cert = "/etc/purge-warden/api.crt"
 tls_key = "/etc/purge-warden/api.key"
+
+[[api.credentials]]
+name = "laptop"
+id = "abcdefgh2345"
+hash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+level = "read-only"
 
 [cluster]
 enabled = true
@@ -788,7 +828,16 @@ auth_token_ref = "privacy-ads-token"
 [upstream]
 servers = ["192.0.2.1:53"]
 "#;
-        toml::from_str(src).unwrap()
+
+    fn secret_bearing_config() -> ConfigV1 {
+        toml::from_str(SECRET_BEARING).unwrap()
+    }
+
+    /// The fixture in the schema-5 form `warden config show` prints. Append a
+    /// secret field only schema 5 has to the source here, not to
+    /// [`SECRET_BEARING`]: `ConfigV1` refuses unknown keys.
+    fn secret_bearing_config_v5() -> ConfigV5 {
+        toml::from_str(&SECRET_BEARING.replace("schema_version = 4", "schema_version = 5")).unwrap()
     }
 
     /// Secret-shape key patterns (per JSON object key, any depth).
@@ -812,6 +861,7 @@ servers = ["192.0.2.1:53"]
             || k == "api_key"
             || k.ends_with("_api_key")
             || k == "apikey"
+            || k == "hash"
     }
 
     /// Recursively collect `(path, value)` for every secret-shaped key.
@@ -843,19 +893,24 @@ servers = ["192.0.2.1:53"]
         }
     }
 
-    /// Deny-by-default leak guard: serialise the maximal fixture through
-    /// `redacted()` and walk every key — anything secret-shaped must be
-    /// `"***"` or null. A future credential field that someone forgets to
-    /// add to `redacted()` (but populates in the fixture) fails here.
+    /// Deny-by-default leak guard: serialise the maximal fixture, in both
+    /// config forms, through `redacted()` and walk every key — anything
+    /// secret-shaped must be `"***"` or null. A future credential field that
+    /// someone forgets to add to `redacted()` (but populates in the fixture)
+    /// fails here.
     #[test]
     fn guard_redacted_config_has_no_secret_shaped_plaintext() {
-        let json = serde_json::to_value(secret_bearing_config().redacted()).unwrap();
-        let mut hits = Vec::new();
-        collect_secret_keys(&json, String::new(), &mut hits);
-        assert!(!hits.is_empty(), "guard must see at least the two hashes");
-        for (path, value) in &hits {
-            let ok = value.is_null() || value.as_str() == Some(REDACTION_PLACEHOLDER);
-            assert!(ok, "secret-shaped field leaked plaintext: {path} = {value}");
+        for json in [
+            serde_json::to_value(secret_bearing_config().redacted()).unwrap(),
+            serde_json::to_value(secret_bearing_config_v5().redacted()).unwrap(),
+        ] {
+            let mut hits = Vec::new();
+            collect_secret_keys(&json, String::new(), &mut hits);
+            assert!(!hits.is_empty(), "guard must see at least the two hashes");
+            for (path, value) in &hits {
+                let ok = value.is_null() || value.as_str() == Some(REDACTION_PLACEHOLDER);
+                assert!(ok, "secret-shaped field leaked plaintext: {path} = {value}");
+            }
         }
     }
 
@@ -866,19 +921,24 @@ servers = ["192.0.2.1:53"]
     /// stops matching `token_hash` shrinks it.
     #[test]
     fn guard_pattern_list_still_sees_known_secrets() {
-        let json = serde_json::to_value(secret_bearing_config()).unwrap();
-        let mut hits = Vec::new();
-        collect_secret_keys(&json, String::new(), &mut hits);
-        let mut paths: Vec<String> = hits.into_iter().map(|(p, _)| p).collect();
-        paths.sort();
-        assert_eq!(
-            paths,
-            vec![
-                "api.token_hash".to_string(),
-                "cluster.token_hash".to_string()
-            ],
-            "secret-shape pattern set drifted"
-        );
+        for json in [
+            serde_json::to_value(secret_bearing_config()).unwrap(),
+            serde_json::to_value(secret_bearing_config_v5()).unwrap(),
+        ] {
+            let mut hits = Vec::new();
+            collect_secret_keys(&json, String::new(), &mut hits);
+            let mut paths: Vec<String> = hits.into_iter().map(|(p, _)| p).collect();
+            paths.sort();
+            assert_eq!(
+                paths,
+                vec![
+                    "api.credentials[0].hash".to_string(),
+                    "api.token_hash".to_string(),
+                    "cluster.token_hash".to_string()
+                ],
+                "secret-shape pattern set drifted"
+            );
+        }
     }
 
     /// Pins the Some-"***" / None-omit shape contract byte-for-byte:
@@ -906,6 +966,9 @@ servers = ["192.0.2.1:53"]
         let c = secret_bearing_config().redacted();
         assert_eq!(c.api.token_hash.as_deref(), Some(REDACTION_PLACEHOLDER));
         assert_eq!(c.cluster.token_hash.as_deref(), Some(REDACTION_PLACEHOLDER));
+        let credential = &c.api.credentials[0];
+        assert_eq!(credential["hash"].as_str(), Some(REDACTION_PLACEHOLDER));
+        assert_eq!(credential["id"].as_str(), Some("abcdefgh2345"));
         // Paths are config, not credentials — deliberately untouched.
         assert!(c.api.tls_key.is_some());
         // The secrets.toml NAME reference is likewise untouched.

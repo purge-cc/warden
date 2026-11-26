@@ -211,7 +211,7 @@ const KEYS_DONE: &str = "[any key] close";
 /// allocates the tail **first**: pinned there it survives a 30-archive
 /// list, where a prose row would scroll out of the viewport the moment
 /// the operator walked past the eighth entry.
-const DOT_D_NOTE: &str = "Restore keeps no copy of the current config: create a backup first. \
+const DOT_D_NOTE: &str = "Restore saves the current config as a new archive first, if it loads. \
                           Packs and *.d/ files in use but not in the archive are DELETED.";
 
 /// Archetype-C overlay for the restore flow's four stages
@@ -458,7 +458,7 @@ fn restore_notice(modal: &RestoreModal) -> NoticeSpec {
         RestoreStage::Restoring { point } => restoring_notice(point),
         RestoreStage::Submitted(SubmitOutcome::Ok(msg)) => outcome_notice(
             "Restore \u{2014} done",
-            "the config was replaced and the daemon reloaded",
+            "the config was replaced",
             msg,
             true,
         ),
@@ -960,12 +960,12 @@ mod tests {
             "picker note must warn about .d/ deletion:\n{dump}"
         );
         assert!(
-            dump.contains("no copy") && dump.contains("backup"),
-            "picker note must say no copy is kept and to back up first:\n{dump}"
+            dump.contains("saves the current") && dump.contains("new archive"),
+            "picker note must say the current config is saved as an archive:\n{dump}"
         );
         assert!(
             !dump.contains(".pre-restore"),
-            "picker note must not promise a copy restore never makes:\n{dump}"
+            "picker note must name the archive, not a file restore never writes:\n{dump}"
         );
     }
 
@@ -1007,7 +1007,7 @@ mod tests {
         ] {
             let dump = dump_buffer(&restore_buffer_at(stage, 80, 24));
             assert!(
-                dump.contains("no copy") && dump.contains("DELETED"),
+                dump.contains("new archive") && dump.contains("DELETED"),
                 "the restore note is cut at 80x24:\n{dump}"
             );
         }
@@ -1030,12 +1030,12 @@ mod tests {
             "confirm card must warn about .d/ deletion:\n{dump}"
         );
         assert!(
-            dump.contains("no copy"),
-            "confirm card must say no copy is kept:\n{dump}"
+            dump.contains("saves the current") && dump.contains("new archive"),
+            "confirm card must say the current config is saved as an archive:\n{dump}"
         );
         assert!(
             !dump.contains(".pre-restore"),
-            "confirm card must not promise a copy restore never makes:\n{dump}"
+            "confirm card must name the archive, not a file restore never writes:\n{dump}"
         );
         assert!(
             !dump.contains("current config is saved"),
@@ -1077,6 +1077,16 @@ mod tests {
     // ---- stage 4/7 — restore · Submitted -------------------------------
 
     #[test]
+    fn a_card_for_a_failed_reload_claims_no_reload() {
+        let card = restore_dump(RestoreStage::Submitted(SubmitOutcome::Ok(
+            "restored config-x.tar.gz; reload not confirmed: socket closed".to_string(),
+        )));
+        assert!(card.contains("the config was replaced"), "{card}");
+        assert!(card.contains("reload not confirmed"), "{card}");
+        assert!(!card.contains("daemon reloaded"), "{card}");
+    }
+
+    #[test]
     fn floor_restore_outcome_shows_the_message_and_the_close_action() {
         let ok = restore_dump(RestoreStage::Submitted(SubmitOutcome::Ok(
             "ZZOK restored 12 files".to_string(),
@@ -1086,6 +1096,21 @@ mod tests {
             "the success message must be on screen:\n{ok}"
         );
         assert!(ok.contains("Close"), "action row cut:\n{ok}");
+
+        let long = restore_dump(RestoreStage::Submitted(SubmitOutcome::Ok(
+            "restored config-20261001T040000Z.tar.gz and reloaded the daemon; previous config \
+             saved as /var/lib/purge-warden/backups/config-20261105T040000Z.tar.gz; sections \
+             changed that need a restart: node identity, server startup fields. Unless the \
+             daemon already runs these values, it refuses every reload until `systemctl restart \
+             purge-warden`."
+                .to_string(),
+        )));
+        assert!(
+            long.contains("backups/config-20261105T040000Z.tar.gz")
+                && long.contains("server startup fields")
+                && long.contains("every reload until"),
+            "the copy and the restart sections must fit the result card:\n{long}"
+        );
 
         let bad = restore_dump(RestoreStage::Submitted(SubmitOutcome::Failed(
             "ZZBAD staged config rejected".to_string(),
@@ -1134,6 +1159,48 @@ mod tests {
             last.contains("Close"),
             "close action must stay pinned:\n{last}"
         );
+    }
+
+    #[test]
+    fn a_restore_warning_shows_in_the_result_card() {
+        let tail = crate::tui::restore_result_tail(
+            Some(std::path::Path::new("/backups/config-x.tar.gz")),
+            false,
+            Some(&["node identity"]),
+            &["retention prune: ERR".to_string()],
+        );
+        let message = format!("restored config-x.tar.gz and reloaded the daemon{tail}");
+        for (width, height) in [(80, 24), (80, 32)] {
+            let stage = || RestoreStage::Submitted(SubmitOutcome::Ok(message.clone()));
+            let (_, max_scroll) = restore_buffer_at_scroll(stage(), width, height, 0);
+            let (buf, _) = restore_buffer_at_scroll(stage(), width, height, max_scroll);
+            let frame = dump_buffer(&buf);
+            println!("{width}x{height} scroll {max_scroll}:\n{frame}");
+            let first = dump_buffer(&restore_buffer_at_scroll(stage(), width, height, 0).0);
+            println!("{width}x{height} scroll 0:\n{first}");
+            // A row may wrap between words: rejoin the body rows before matching.
+            let joined = |f: &str| {
+                f.lines()
+                    .map(|l| l.replace('\u{2502}', " ").trim().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let text = joined(&frame);
+            assert!(
+                text.contains("warning: retention prune: ERR")
+                    || joined(&first).contains("warning: retention prune: ERR"),
+                "warning missing:\n{frame}"
+            );
+            let both = format!("{} {text}", joined(&first));
+            assert!(
+                both.contains("purge-warden`; warning: retention prune: ERR"),
+                "the warning follows the restart sentence:\n{frame}"
+            );
+            assert!(!both.contains(".; warning"), "no full stop before the `;`");
+            for f in [&first, &frame] {
+                assert!(f.contains("Close"), "close action cut:\n{f}");
+            }
+        }
     }
 
     /// The outcome still switches colour on `ok`; it is now the ecosystem

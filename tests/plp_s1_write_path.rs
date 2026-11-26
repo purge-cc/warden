@@ -1,4 +1,4 @@
-//! **The write-path checklist** — `_docs/features/profile_list_policy.md`
+//! **The write-path checklist** — the design notes
 //! §2.4, test 4.
 //!
 //! §2.4's consequence, and the one it says gets written wrong: *"ogni

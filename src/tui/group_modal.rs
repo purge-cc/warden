@@ -1213,12 +1213,12 @@ mod tests {
     fn submit_failure_wraps_instead_of_clipping_at_one_line() {
         // The REAL refusal string `groups::remove_inner` emits — not the
         // Subnets modal's, which is materially shorter. It names every
-        // referring device AND the remedy command, so if this copy did
+        // referring device AND the remedy, so if this copy did
         // not hard-wrap through `NoticeSpec::error` the operator would
         // lose exactly the half that tells them what to do.
         let long = "group \"phones\" still appears in the groups field of device(s): \
-                    phone-1, phone-2. Remove the reference first with \
-                    `warden device set <device> groups <remaining-list>`.";
+                    phone-1, phone-2. Remove the group from each of those devices first (a \
+                    device update that leaves it).";
         let modal = GroupModal {
             stage: Stage::Submitted(SubmitOutcome::Failed(long.into())),
         };
@@ -1229,7 +1229,7 @@ mod tests {
             "a failure carries the ⚠ affordance:\n{dump}"
         );
         assert!(
-            dump.contains("remaining-list"),
+            dump.contains("leaves"),
             "the tail of the message — the remedy — must survive the wrap:\n{dump}"
         );
     }

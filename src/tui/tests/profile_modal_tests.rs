@@ -7,7 +7,7 @@ use crate::config::schema::BlocklistTrust;
 ///
 /// Domains use the RFC 2606 `.invalid` TLD: a fixture must not name a
 /// real provider, and `src/` must not carry third-party domain
-/// knowledge in either direction (CLAUDE.md Rule 10).
+/// knowledge in either direction (the project rules Rule 10).
 fn mk_list(id: &str, base: BlocklistBase, trust: BlocklistTrust, ack: bool) -> Blocklist {
     Blocklist {
         id: Id::new(id).unwrap(),

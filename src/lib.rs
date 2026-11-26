@@ -26,10 +26,13 @@ pub mod dns;
 #[cfg(feature = "dnssec")]
 pub mod dnssec;
 pub mod filter;
+pub mod health;
 pub mod ipc;
 pub mod lists;
+pub mod mcp;
 pub mod operator_rules;
 pub mod oui;
+pub mod policy_write;
 pub(crate) mod private_store;
 pub mod profiles;
 pub mod resource_budget;

@@ -2541,7 +2541,7 @@ fn meta_file_empty_values() {
 
 #[test]
 fn build_meta_content_strips_control_chars_from_header_values() {
-    // rev-2606 §06 manager-04a: a newline smuggled into an ETag must
+    // an internal review §06 manager-04a: a newline smuggled into an ETag must
     // not forge an extra .meta line. The line-oriented parser must see
     // exactly four logical fields, none of them an injected size= /
     // fetched-at=.
@@ -2579,7 +2579,7 @@ fn build_meta_content_strips_control_chars_from_header_values() {
 
 #[test]
 fn meta_file_legacy_format_has_no_fetched_at() {
-    // Pre-Sprint-24 .meta files only have etag + last-modified lines.
+    // Pre-an earlier release .meta files only have etag + last-modified lines.
     // load_meta_file must parse them without losing the existing
     // fields and return fetched_at = None so the load_disk_cache
     // path can fall back to now_utc() instead of crashing.
@@ -2704,7 +2704,7 @@ fn load_disk_cache_loads_headers_only() {
 
 #[test]
 fn load_disk_cache_legacy_raw_url_meta_falls_back_to_now() {
-    // A pre-Sprint-24 .meta file (no fetched-at line) should NOT
+    // A pre-an earlier release .meta file (no fetched-at line) should NOT
     // crash load_disk_cache. The cache entry should get a fresh
     // now_utc() stamp so the freshness check (Phase 1.2) treats
     // the legacy cache as just-stamped, avoiding a startup HTTP
@@ -3668,7 +3668,7 @@ async fn refresh_success_persists_active_state() {
 /// let an upstream that has been dead for months disarm
 /// `max_consecutive_failures` forever on a box that restarts more
 /// often than one refresh cycle
-/// (`_docs/features/boot_list_persistence.md` §2.8).
+/// (the design notes §2.8).
 ///
 /// Before this fix, `source_to_blocklist` being empty in every other
 /// CacheOnly fixture meant `record_blocklist_success` was never
@@ -4428,8 +4428,8 @@ fn imported_local_url_with_trust_remote_unsigned_refuses() {
                 "error message should explain the W2.1 violation; got: {reason}"
             );
             assert!(
-                reason.contains("W2.1"),
-                "error message should reference the invariant id; got: {reason}"
+                reason.ends_with("refusing for defence-in-depth"),
+                "the refusal reaches the operator without a design-doc tag; got: {reason}"
             );
         }
         other => panic!("expected Refused for non-local trust, got {other:?}"),
@@ -4483,7 +4483,7 @@ fn imported_local_url_extracts_id_correctly_from_path() {
 
 #[test]
 fn imported_local_id_rejects_dotdot_segment() {
-    // rev-2606 §06 roundup nit: a bare `..` segment must be refused so
+    // an internal review §06 roundup nit: a bare `..` segment must be refused so
     // non-traversal is a property of the function, not merely of "a
     // directory isn't readable as a file".
     assert_eq!(imported_local_id_from_path(".."), None);
@@ -4498,7 +4498,7 @@ fn imported_local_id_rejects_dotdot_segment() {
 
 #[test]
 fn pure_v1_auth_token_ref_attaches_bearer_via_v1_id_fallback() {
-    // rev-2606 §06 source_key-02: a pure-v1 blocklist's source string is
+    // an internal review §06 source_key-02: a pure-v1 blocklist's source string is
     // the raw URL, so the slash-form `by_url` token key misses. The
     // fallback through `source_to_blocklist` → `token_for_v1_id` must still
     // supply the bearer instead of fetching anonymously.
@@ -8157,7 +8157,7 @@ fn forget_removes_exact_generation_bodies() {
         .exists());
 }
 
-// ── rev-2606 §06 manager-01: retention guard ──────────────────
+// ── an internal review §06 manager-01: retention guard ──────────────────
 
 fn prev_with_unique(unique: u64) -> ListStatus {
     ListStatus {
@@ -8522,7 +8522,7 @@ async fn fresh_disk_cache_with_untrusted_imported_local_candidate_retains_last_g
 #[cfg(unix)]
 #[test]
 fn cache_dir_lax_mode_flags_group_world_writable() {
-    // rev-2606 §06 carryover-3.
+    // an internal review §06 carryover-3.
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();

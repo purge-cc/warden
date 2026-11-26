@@ -4,14 +4,13 @@
 //! the new value already equals the one on disk. Asserting that from the
 //! outside means counting connections to the IPC socket.
 //!
-//! **This test only means anything if a reload is reachable at all.**
-//! `attempt_reload` resolves the admin token from the environment and
-//! returns `NoToken` *without opening a socket* when it finds none — on a
-//! box with no token file, a naive "0 connections after the no-op" test
-//! passes while proving nothing. So this plants a token, and asserts the
-//! FIRST set produced exactly one connection before asserting the second
-//! produced none. A broken harness fails on that first assertion instead
-//! of quietly succeeding.
+//! **This test only means anything if a reload is reachable at all.** A
+//! naive "0 connections after the no-op" test passes while proving nothing
+//! when the set never reaches the socket. So this asserts the FIRST set
+//! produced exactly one connection before asserting the second produced
+//! none. A broken harness fails on that first assertion instead of quietly
+//! succeeding. `attempt_reload` opens the socket with or without a token:
+//! the planted token only keeps the run away from the host's own file.
 //!
 //! Lives in its own test binary because it mutates the process-global
 //! `XDG_CONFIG_HOME`, which would race sibling tests sharing a process.
@@ -92,8 +91,8 @@ async fn a_no_op_set_does_not_reload_the_daemon() {
     assert_eq!(
         count.load(Ordering::SeqCst),
         1,
-        "a real change must reload exactly once — if this is 0 the token \
-         plumbing is broken and the no-op assertion below proves nothing"
+        "a real change must reload exactly once — if this is 0 the reload \
+         path is broken and the no-op assertion below proves nothing"
     );
 
     // Second set: same value, so the short-circuit must fire before any

@@ -120,7 +120,9 @@ impl std::fmt::Display for UnsupportedPackTree {
                 ": {}",
                 self.paths
                     .iter()
-                    .map(|path| path.display().to_string())
+                    .map(|path| {
+                        crate::tui::text::terminal_safe(&path.display().to_string()).into_owned()
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             )?;
@@ -1024,6 +1026,41 @@ mod tests {
         assert_eq!(
             ignored.display_paths().collect::<Vec<_>>(),
             ["packs/a\u{fffd}[2J\u{fffd}forged\u{fffd}"]
+        );
+    }
+
+    #[test]
+    fn a_refused_name_cannot_drive_a_terminal_or_split_a_journal_line() {
+        let root = tempfile::tempdir().unwrap();
+        let packs = root.path().join("packs");
+        std::fs::create_dir(&packs).unwrap();
+        std::fs::write(packs.join(".warden-write-a\u{1b}[2J\nforged"), b"x").unwrap();
+
+        let refusal = validate_flat_pack_tree(root.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !refusal.contains('\u{1b}') && !refusal.contains('\n'),
+            "{refusal:?}"
+        );
+        assert!(
+            refusal.contains("packs/.warden-write-a\u{fffd}[2J\u{fffd}forged"),
+            "{refusal:?}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_of_safe_names_keeps_its_exact_text() {
+        let refusal = UnsupportedPackTree {
+            paths: vec![PathBuf::from("packs/ads.txt"), PathBuf::from("packs")],
+            omitted: 2,
+            member_limit_exceeded: Some(9),
+        };
+        assert_eq!(
+            refusal.to_string(),
+            "unsupported flat Custom List pack tree: packs/ads.txt, packs (and 2 more); pack \
+             inventory exceeds the 9-member cap; every packs/<id>.txt must be a single-link \
+             regular file"
         );
     }
 

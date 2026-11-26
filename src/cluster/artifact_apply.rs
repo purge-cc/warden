@@ -236,10 +236,18 @@ fn apply_with_runtime(
         &validated.pack_bodies,
     )?;
     if validated.config.cluster.membership_version == Some(1) {
+        // A secondary keeps `[lists]` only in the owned drop-in, and the
+        // ownership preflight above checked its bytes against the ledger.
+        let installed = ownership
+            .current()
+            .map(|ledger| super::dto::ArtifactIdentity::from(&ledger.manifest));
         crate::cli::commands::start::preflight_received_corpus(
             config_path,
             &validated.config.validation_projection()?,
             &super::dto::ArtifactIdentity::from(manifest),
+            installed
+                .as_ref()
+                .map(|identity| (identity, &loaded.config.lists)),
         )?;
     }
     let mut attempt = [0_u8; 16];

@@ -4,7 +4,7 @@
 //! 10 schedules, and 50 blocklists. Loads it via the production v1
 //! loader + validator + [`ProfileResolver`]. Cross-checks 10 000 random
 //! IP resolutions against an independent reference implementation of
-//! the 5-level chain from `_docs/features/config_architecture.md` §9.
+//! the 5-level chain from the design notes §9.
 //!
 //! This test does not exercise level 2 (schedules): active-window
 //! resolution is time-dependent and has its own unit coverage. What we

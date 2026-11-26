@@ -14,7 +14,8 @@
 //! [`super::target`] ([`upsert_id_keyed`](super::target::upsert_id_keyed),
 //! [`find_target_for_id`](super::target::find_target_for_id)) would treat
 //! those two rows as one and silently overwrite the first with the
-//! second, so this module carries pair-keyed equivalents. The parts of
+//! second, so the label stage function in `policy_write` carries
+//! pair-keyed equivalents. The parts of
 //! the pipeline that carry the safety properties —
 //! `read_or_empty_locked` and `write_value_validated_locked`, the latter running
 //! the full loader against the *staged* bytes before the rename — are
@@ -41,6 +42,8 @@ use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
 use crate::config::loader::{load_config_for_schema_under_guard, load_current_config};
 use crate::config::schema::{ConfigV1, Id, Label, LabelKind, TARGET_SCHEMA_VERSION_V5};
 use crate::config::write_lock::{acquire_for_write, ConfigWriteLock};
+use crate::policy_write::{row_matches, LabelOp};
+use crate::tui::text::terminal_safe;
 
 /// How many referring entities `remove` names before eliding the rest.
 const MAX_REFERENCES_SHOWN: usize = 5;
@@ -73,8 +76,17 @@ pub fn run_list(config_path: &Path) -> anyhow::Result<()> {
         println!("  [{kind}]");
         for l in of_kind {
             match &l.description {
-                Some(d) => println!("    {} \"{}\" — {d}", l.id.as_str(), l.display_name),
-                None => println!("    {} \"{}\"", l.id.as_str(), l.display_name),
+                Some(d) => println!(
+                    "    {} \"{}\" — {}",
+                    l.id.as_str(),
+                    terminal_safe(&l.display_name),
+                    terminal_safe(d)
+                ),
+                None => println!(
+                    "    {} \"{}\"",
+                    l.id.as_str(),
+                    terminal_safe(&l.display_name)
+                ),
             }
         }
     }
@@ -98,13 +110,13 @@ fn render_label_detail(l: &Label) -> String {
 
     let _ = writeln!(out, "id:           {}", l.id.as_str());
     let _ = writeln!(out, "kind:         {}", l.kind);
-    let _ = writeln!(out, "display_name: {}", l.display_name);
+    let _ = writeln!(out, "display_name: {}", terminal_safe(&l.display_name));
     // `description` is inert — nothing reads it at runtime. Echoing it
     // here is the ONLY way the operator gets it back, which is the
     // entire justification for persisting the field.
     match &l.description {
         Some(d) => {
-            let _ = writeln!(out, "description:  {d}");
+            let _ = writeln!(out, "description:  {}", terminal_safe(d));
         }
         None => {
             let _ = writeln!(out, "description:  (none)");
@@ -166,7 +178,7 @@ pub(crate) struct RemoveReport {
 
 /// Declare a vocabulary value. **Sync** — caller owns the post-write reload.
 ///
-/// Builds a whole row and hands it to [`upsert_label`], NOT to
+/// Builds a whole row in [`LabelOp::stage`] and hands it to `upsert_label`, NOT to
 /// [`upsert_id_keyed`](super::target::upsert_id_keyed): a label's identity
 /// is the `(kind, id)` PAIR (module header), and the id-keyed
 /// helper would overwrite an existing `owner` row when a `device-type` of
@@ -221,16 +233,15 @@ pub(crate) fn add_inner_locked(
         );
     }
 
-    let mut tbl = toml::map::Map::new();
-    tbl.insert("id".into(), Value::String(id.to_string()));
-    tbl.insert("kind".into(), Value::String(kind.as_str().to_string()));
-    tbl.insert(
-        "display_name".into(),
-        Value::String(display_name.unwrap_or(id).to_string()),
-    );
-    if let Some(d) = description {
-        tbl.insert("description".into(), Value::String(d.to_string()));
-    }
+    let op = LabelOp::Add {
+        id: id.to_string(),
+        kind,
+        display_name: display_name.map(str::to_string),
+        description: description.map(str::to_string),
+    };
+    // The checks a plan runs, so the CLI refuses the same text.
+    op.check_text()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
 
     let target_path = resolve_target_file_locked(guard, config_path, EntityClass::Labels, into)?;
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
@@ -238,7 +249,7 @@ pub(crate) fn add_inner_locked(
     // replaces a matched (kind, id) row outright, so a replace reached from
     // here would reset every field this builder omits.
     anyhow::ensure!(
-        upsert_label(&mut doc, kind, id, Value::Table(tbl))?,
+        op.stage(&mut doc)?,
         "label \"{id}\" (kind {kind}) appeared in {} between the duplicate check and the \
          write; nothing was changed",
         target_path.display()
@@ -304,17 +315,23 @@ pub(crate) fn set_fields_inner_locked(
 
     let target_path = find_label_file_locked(guard, config_path, current_kind, id, into)?;
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
-    let entry = find_label_entry_mut(&mut doc, current_kind, id)?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "label \"{id}\" (kind {current_kind}) not found in {}. Use `--into <file>` to \
-             target a different include.",
-            target_path.display()
-        )
-    })?;
     // In-memory only: a bad field value bails here, before any write, so
     // earlier fields in the same call never reach disk.
     for (field, value) in fields {
-        apply_label_field(entry, field, value)?;
+        let op = LabelOp::Set {
+            id: id.to_string(),
+            kind: current_kind,
+            field: (*field).to_string(),
+            value: (*value).to_string(),
+        };
+        op.check_text()
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        anyhow::ensure!(
+            op.stage(&mut doc)?,
+            "label \"{id}\" (kind {current_kind}) not found in {}. Use `--into <file>` to \
+             target a different include.",
+            target_path.display()
+        );
     }
     write_value_validated_locked(guard, config_path, &target_path, &doc)?;
 
@@ -410,14 +427,19 @@ pub(crate) fn set_inner_locked(
 
     let target_path = find_label_file_locked(guard, config_path, current_kind, id, into)?;
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
-    let entry = find_label_entry_mut(&mut doc, current_kind, id)?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "label \"{id}\" (kind {current_kind}) not found in {}. Use `--into <file>` to \
-             target a different include.",
-            target_path.display()
-        )
-    })?;
-    apply_label_field(entry, field, value)?;
+    let op = LabelOp::Set {
+        id: id.to_string(),
+        kind: current_kind,
+        field: field.to_string(),
+        value: value.to_string(),
+    };
+    // No text check: `parse_kind` already read the value as a kind.
+    anyhow::ensure!(
+        op.stage(&mut doc)?,
+        "label \"{id}\" (kind {current_kind}) not found in {}. Use `--into <file>` to \
+         target a different include.",
+        target_path.display()
+    );
     write_value_validated_locked(guard, config_path, &target_path, &doc)?;
     audit_with_fields(
         config_path,
@@ -504,7 +526,11 @@ fn remove_if_present_locked(
     let label_kind = label.kind;
     let target_path = find_label_file_locked(guard, config_path, label_kind, id, into)?;
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
-    if !remove_label(&mut doc, label_kind, id)? {
+    let op = LabelOp::Remove {
+        id: id.to_string(),
+        kind: label_kind,
+    };
+    if !op.stage(&mut doc)? {
         // The pre-check above already PROVED this label exists in the merged
         // config, so "not found" here means it lives in a different file —
         // typically a wrong `--into`. Exiting 0 with a clean no-op message
@@ -714,7 +740,7 @@ fn references_to(config: &ConfigV1, label: &Label) -> Vec<String> {
     out
 }
 
-fn elide(refs: &[String]) -> String {
+pub(crate) fn elide(refs: &[String]) -> String {
     if refs.len() <= MAX_REFERENCES_SHOWN {
         return refs.join(", ");
     }
@@ -725,84 +751,7 @@ fn elide(refs: &[String]) -> String {
     )
 }
 
-// ── pair-keyed TOML surgery ────────────────────────────────────
-
-/// Identity predicate on a raw row: the `(kind, id)` PAIR. Every helper
-/// below routes through it, so none of them can confuse an `owner`
-/// entry with a `tag` entry that happens to share an id.
-///
-/// Private to this module: no caller outside it exists. It was
-/// `pub(super)` for a time, when a Tags tab's `rename_tag_label_id`
-/// called it from `super::tags` — the predicate travelled with its
-/// caller rather than being re-spelled there, since a copy would be a
-/// second definition of identity, the exact confusion this function
-/// exists to prevent. That caller and the module it lived in are gone.
-///
-/// Recorded rather than silently narrowed: widening it again needs the
-/// argument above, not just a compile error.
-fn row_matches(item: &Value, kind: LabelKind, id: &str) -> bool {
-    item.get("id").and_then(|v| v.as_str()) == Some(id)
-        && item.get("kind").and_then(|v| v.as_str()) == Some(kind.as_str())
-}
-
-/// Pair-keyed counterpart of
-/// [`upsert_id_keyed`](super::target::upsert_id_keyed). Returns `true`
-/// if a new row was appended, `false` if an existing one was replaced.
-fn upsert_label(doc: &mut Value, kind: LabelKind, id: &str, entry: Value) -> anyhow::Result<bool> {
-    let table = doc
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("config root is not a TOML table"))?;
-    let array = table
-        .entry(EntityClass::Labels.toml_key().to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let arr = labels_array_mut(array)?;
-    for item in arr.iter_mut() {
-        if row_matches(item, kind, id) {
-            *item = entry;
-            return Ok(false);
-        }
-    }
-    arr.push(entry);
-    Ok(true)
-}
-
-fn remove_label(doc: &mut Value, kind: LabelKind, id: &str) -> anyhow::Result<bool> {
-    let table = doc
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("config root is not a TOML table"))?;
-    let Some(array) = table.get_mut(EntityClass::Labels.toml_key()) else {
-        return Ok(false);
-    };
-    let arr = labels_array_mut(array)?;
-    let before = arr.len();
-    arr.retain(|item| !row_matches(item, kind, id));
-    Ok(arr.len() < before)
-}
-
-fn find_label_entry_mut<'a>(
-    doc: &'a mut Value,
-    kind: LabelKind,
-    id: &str,
-) -> anyhow::Result<Option<&'a mut Value>> {
-    let table = doc
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("config root is not a TOML table"))?;
-    let Some(array) = table.get_mut(EntityClass::Labels.toml_key()) else {
-        return Ok(None);
-    };
-    Ok(labels_array_mut(array)?
-        .iter_mut()
-        .find(|item| row_matches(item, kind, id)))
-}
-
-fn labels_array_mut(value: &mut Value) -> anyhow::Result<&mut Vec<Value>> {
-    value.as_array_mut().ok_or_else(|| {
-        anyhow::anyhow!(
-            "`{}` must be an array of tables",
-            EntityClass::Labels.toml_key()
-        )
-    })
-}
+// ── pair-keyed file lookup ─────────────────────────────────────
 
 /// Locate the include file that owns `(kind, id)`.
 ///
@@ -835,35 +784,6 @@ fn find_label_file_locked(
         }
     }
     resolve_target_file_locked(guard, master, EntityClass::Labels, None)
-}
-
-fn apply_label_field(entry: &mut Value, field: &str, value: &str) -> anyhow::Result<()> {
-    let tbl = entry
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("label entry is not a TOML table"))?;
-    match field {
-        "display_name" => {
-            if value.is_empty() {
-                bail!("display_name cannot be empty");
-            }
-            tbl.insert("display_name".into(), Value::String(value.to_string()));
-        }
-        "description" => {
-            // An empty string clears the field rather than storing "",
-            // so `set description ""` is the way to undo one.
-            if value.is_empty() {
-                tbl.remove("description");
-            } else {
-                tbl.insert("description".into(), Value::String(value.to_string()));
-            }
-        }
-        "kind" => {
-            let parsed = parse_kind(value)?;
-            tbl.insert("kind".into(), Value::String(parsed.as_str().to_string()));
-        }
-        other => bail!("unknown field: {other}. Valid: display_name, description, kind"),
-    }
-    Ok(())
 }
 
 // ── shared tail ────────────────────────────────────────────────

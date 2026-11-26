@@ -36,6 +36,7 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table};
 use ratatui::Frame;
 
 use crate::config::cidr::Cidr;
+use crate::config::schema::validator::DEVICE_WITHOUT_MAC_IS_DROPPED;
 use crate::ipc::protocol::{DeviceViewDto, MappedDeviceDto, UnmappedDeviceDto};
 use crate::tui::app::{
     App, DeviceFormField, DeviceFormFocus, DeviceFormMode, DeviceFormState, DeviceGroupBy,
@@ -360,6 +361,13 @@ fn render_mapped_row<'a>(c: &'a MappedDeviceDto, now_secs: u64) -> Row<'a> {
             Style::default().fg(T.warning).add_modifier(Modifier::BOLD),
         ));
     }
+    if c.mac_drop.is_some() {
+        identity_spans.push(Span::raw(" "));
+        identity_spans.push(Span::styled(
+            "[\u{26a0} DOWNGRADED]",
+            Style::default().fg(T.warning).add_modifier(Modifier::BOLD),
+        ));
+    }
     let identity = Line::from(identity_spans);
 
     let block_pct = if c.queries > 0 {
@@ -530,6 +538,9 @@ fn mapped_card_lines(c: &MappedDeviceDto, now_secs: u64) -> Vec<Line<'static>> {
         out.push(kv_str("Vendor", v, T.text_secondary));
     }
     out.push(kv_str("Profile", &c.profile, T.text_primary));
+    if let Some(marker) = c.mac_drop.as_ref() {
+        out.push(kv_str("Downgraded", &marker.line(), T.warning));
+    }
     out.push(group_line(&c.groups));
     out.push(kv_opt("Owner", c.owner.as_deref(), T.text_primary));
     // "Type" matches the form label (renamed from the legacy "Device"
@@ -1282,6 +1293,10 @@ fn render_inspect_overlay(f: &mut Frame, area: Rect, app: &App) {
 /// against it by hand.
 const MODAL_W: u16 = 68;
 
+/// A fixed column: `render_modal` builds the body at `w` and at `w - 1`, and a
+/// width-derived wrap would change the row count between the two.
+const MAC_WARNING_WRAP: usize = 58;
+
 /// The footer keeps this row blank because the focused-field hint and compact
 /// actions already describe the available operation.
 const FORM_KEYS: &str = "";
@@ -1538,8 +1553,9 @@ fn form_section(label: &str, width: u16, role: CardRole) -> Line<'static> {
 /// `HINT_ROWS`, so the two build passes agree.
 fn form_body(form: &DeviceFormState, width: u16) -> (modal_form::ScrollBody, Option<(usize, u16)>) {
     let (title, desc) = band_text(form.mode);
-    let mut rows =
-        modal_form::FormRows::new(title, desc, width).with_value_layout(field_layout(width));
+    let mut rows = modal_form::FormRows::new(title, desc, width)
+        .with_value_layout(field_layout(width))
+        .with_local_error(form.error_is_local);
 
     rows.line(form_section("Identity & Network", width, CardRole::Summary));
     // `id` is derived, never typed, so it is not in IDENTITY_FIELDS and is
@@ -1547,6 +1563,11 @@ fn form_body(form: &DeviceFormState, width: u16) -> (modal_form::ScrollBody, Opt
     push_id_row(&mut rows, form);
     for (field, label) in IDENTITY_FIELDS {
         push_field(&mut rows, form, field, label);
+    }
+    if form.enforce_device_mac && form.mac.trim().is_empty() && form.mac_aliases.trim().is_empty() {
+        for line in crate::tui::text::wrap(DEVICE_WITHOUT_MAC_IS_DROPPED, MAC_WARNING_WRAP) {
+            rows.line(Line::styled(line, Style::default().fg(T.warning)));
+        }
     }
 
     rows.spacer();

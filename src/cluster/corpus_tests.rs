@@ -236,6 +236,74 @@ fn prepared_list_only_candidate_does_not_replace_recovered_committed_pair() {
 }
 
 #[test]
+fn a_prepared_generation_leaves_the_pointer_on_the_committed_pair_until_the_install() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CorpusStore::open(&root.path().join("config.toml")).unwrap();
+    put(&store, b"old.example\n");
+    let old = CorpusManifest::new(identity(), vec![source(b"old.example\n")], vec![]).unwrap();
+    store.install_manifest(&old).unwrap();
+    store.mark_active(&old.generation, &old.artifact).unwrap();
+    put(&store, b"next.example\n");
+    let next = CorpusManifest::new(identity(), vec![source(b"next.example\n")], vec![]).unwrap();
+
+    store.prepare_manifest(&next).unwrap();
+    let hash = identity().artifact_hash;
+    assert_eq!(store.manifest_for_artifact(&hash).unwrap(), old);
+
+    store.install_manifest(&next).unwrap();
+    assert_eq!(store.manifest_for_artifact(&hash).unwrap(), next);
+}
+
+/// Without a committed pair behind the pointer the apply path reads the
+/// newest prepared generation: a first one the local config refused must
+/// not hold the artifact for ever.
+#[test]
+fn a_prepared_generation_of_an_uncommitted_artifact_moves_the_pointer() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CorpusStore::open(&root.path().join("config.toml")).unwrap();
+    let committed = CorpusManifest::new(identity(), vec![], vec![]).unwrap();
+    store.install_manifest(&committed).unwrap();
+    put(&store, b"first.example\n");
+    put(&store, b"second.example\n");
+    let mut other = identity();
+    other.artifact_hash = "e".repeat(64);
+    let first = CorpusManifest::new(other.clone(), vec![source(b"first.example\n")], vec![]);
+    let first = first.unwrap();
+    let second = CorpusManifest::new(other.clone(), vec![source(b"second.example\n")], vec![]);
+    let second = second.unwrap();
+
+    store.prepare_manifest(&first).unwrap();
+    let hash = other.artifact_hash;
+    assert_eq!(store.manifest_for_artifact(&hash).unwrap(), first);
+    store.prepare_manifest(&second).unwrap();
+    assert_eq!(store.manifest_for_artifact(&hash).unwrap(), second);
+}
+
+/// An artifact seen before: its pointer names an old generation, and the
+/// committed pair belongs to another artifact.
+#[test]
+fn a_prepared_generation_replaces_the_pointer_of_an_old_visit() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CorpusStore::open(&root.path().join("config.toml")).unwrap();
+    let first = CorpusManifest::new(identity(), vec![], vec![]).unwrap();
+    store.install_manifest(&first).unwrap();
+    let mut other = identity();
+    other.artifact_hash = "e".repeat(64);
+    let between = CorpusManifest::new(other, vec![], vec![]).unwrap();
+    store.install_manifest(&between).unwrap();
+    put(&store, b"again.example\n");
+    let again = CorpusManifest::new(identity(), vec![source(b"again.example\n")], vec![]).unwrap();
+
+    store.prepare_manifest(&again).unwrap();
+    assert_eq!(
+        store
+            .manifest_for_artifact(&identity().artifact_hash)
+            .unwrap(),
+        again
+    );
+}
+
+#[test]
 fn independent_store_handles_serialize_pair_updates_without_lost_fields() {
     let root = tempfile::tempdir().unwrap();
     let master = root.path().join("config.toml");
@@ -609,6 +677,24 @@ fn a_primary_cache_record_naming_a_missing_directory_counts_as_none() {
     let next = unleased_cache(&store);
     store.set_primary_cache_dir(&next).unwrap();
     assert_eq!(store.primary_cache_dir().unwrap(), Some(next));
+}
+
+#[test]
+fn a_publication_repairs_an_unusable_primary_cache_record() {
+    let root = tempfile::tempdir().unwrap();
+    let master = root.path().join("config.toml");
+    let store = CorpusStore::open(&master).unwrap();
+    std::fs::write(store.primary_cache_record(), b"not json").unwrap();
+    let kept = unleased_cache(&store);
+    let next = unleased_cache(&store);
+    assert!(store.primary_cache_dir().is_err());
+    assert!(store.lease_primary_cache().is_err());
+    CorpusStore::open(&master).unwrap();
+    assert!(kept.is_dir(), "an unusable record retires nothing");
+    store.set_primary_cache_dir(&next).unwrap();
+    assert_eq!(store.primary_cache_dir().unwrap(), Some(next.clone()));
+    assert!(next.is_dir());
+    assert!(!kept.exists(), "a good record lets retirement run");
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! Sprint 53 — Lists Edit Modal frozen-strings test.
+//! an earlier release — Lists Edit Modal frozen-strings test.
 //!
 //! Pins byte-for-byte every operator-facing string coined in S53
 //! (the frozen-strings table in `_catalog/CONFIG_GUIDE.md`). The four

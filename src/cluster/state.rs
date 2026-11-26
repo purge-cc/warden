@@ -35,6 +35,7 @@ pub(crate) struct MembershipContext {
     pub cluster_id: String,
     pub primary_node_id: String,
     pub acknowledgements: Mutex<super::acknowledgement::NodeAcknowledgements>,
+    pub(super) credentials: Arc<super::credential_set::CredentialSet>,
 }
 
 struct ObservedMembership {
@@ -55,6 +56,10 @@ pub struct ClusterState {
     primary_corpus: arc_swap::ArcSwapOption<(super::dto::ArtifactIdentity, String)>,
     membership_roster: arc_swap::ArcSwapOption<ObservedMembership>,
     peers: Mutex<Option<super::acknowledgement::PeerAcknowledgements>>,
+    /// Concurrent requests across both cluster mounts; nothing queues for one.
+    pub(super) request_permits: Arc<tokio::sync::Semaphore>,
+    /// Enrollments apart from the shared permits, so a stalled body holds none.
+    pub(super) enroll_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl ClusterState {
@@ -77,6 +82,10 @@ impl ClusterState {
             primary_corpus: arc_swap::ArcSwapOption::empty(),
             membership_roster: arc_swap::ArcSwapOption::empty(),
             peers: Mutex::new(None),
+            request_permits: Arc::new(tokio::sync::Semaphore::new(
+                super::node_control::REQUEST_PERMITS,
+            )),
+            enroll_permits: Arc::new(tokio::sync::Semaphore::new(super::routes::ENROLL_PERMITS)),
         }
     }
 
@@ -92,6 +101,7 @@ impl ClusterState {
             cluster_id,
             primary_node_id,
             acknowledgements: Mutex::default(),
+            credentials: Arc::default(),
         });
         Ok(())
     }
@@ -122,6 +132,39 @@ impl ClusterState {
                 roster,
                 observed: std::time::Instant::now(),
             })));
+    }
+
+    /// The membership roster last recorded, enriched from the acknowledgements in
+    /// memory, and its age in seconds; `None` without membership. No file I/O.
+    pub(crate) fn membership_view(
+        &self,
+        now: std::time::Instant,
+        stale: std::time::Duration,
+    ) -> Option<(Vec<super::membership::MemberView>, Option<u64>)> {
+        let context = self.membership.as_ref()?;
+        let observed = self.membership_roster.load_full();
+        let mut roster = observed
+            .as_ref()
+            .map_or_else(Vec::new, |observed| observed.roster.clone());
+        let desired = self
+            .policy()
+            .manifest
+            .as_deref()
+            .map(super::dto::ArtifactIdentity::from);
+        // Another artifact's corpus or a cleared pair reads pending, never a false current.
+        let corpus = self
+            .primary_corpus
+            .load_full()
+            .filter(|pair| desired.as_ref() == Some(&pair.0))
+            .map(|pair| pair.1.clone());
+        context
+            .acknowledgements
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .enrich(&mut roster, desired.as_ref(), corpus.as_deref(), now, stale);
+        let age =
+            observed.map(|observed| now.saturating_duration_since(observed.observed).as_secs());
+        Some((roster, age))
     }
 
     pub(crate) fn primary_pair_matches(
@@ -314,7 +357,7 @@ impl ClusterState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -368,7 +411,7 @@ mod tests {
     use crate::operator_rules::activation::ActivePolicyIdentity;
     use std::path::Path;
 
-    fn snapshot(master: &Path) -> Arc<PolicySnapshot> {
+    pub(crate) fn snapshot(master: &Path) -> Arc<PolicySnapshot> {
         let guard = acquire_for_migration(master).unwrap();
         let now = time::OffsetDateTime::now_utc();
         let loaded = loader::load_config_v5_with_policy_overlays_under_service_migration_guard(
@@ -386,6 +429,157 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    /// A membership primary advertising a policy, with no member recorded yet.
+    pub(crate) fn membership_primary(
+        root: &Path,
+    ) -> (ClusterState, super::super::dto::ArtifactIdentity) {
+        let master = root.join("config.toml");
+        std::fs::write(&master, "schema_version=5\n[server]\ndefault_profile='home'\n[profiles.home]\ndisplay_name='Home'\n[upstream]\nservers=['192.0.2.1:53']\n").unwrap();
+        let mut state = ClusterState::new(ClusterRole::Primary, 1, String::new(), Vec::new());
+        state
+            .configure_membership(master.clone(), "cluster".into(), "primary".into())
+            .unwrap();
+        let captured = snapshot(&master);
+        state
+            .update_policy(&acquire_for_migration(&master).unwrap(), captured)
+            .unwrap();
+        let desired =
+            super::super::dto::ArtifactIdentity::from(state.policy().manifest.as_deref().unwrap());
+        (state, desired)
+    }
+
+    pub(crate) fn member(
+        node_id: &str,
+        name: &str,
+        state: super::super::membership::MemberState,
+    ) -> super::super::membership::MemberView {
+        super::super::membership::MemberView {
+            node_id: node_id.into(),
+            name: name.into(),
+            state,
+            admitted_at: 1,
+            expires_at: None,
+            endpoint: None,
+            sync: None,
+            last_confirmation_secs: None,
+            fingerprint: Some("f".repeat(64)),
+        }
+    }
+
+    /// `node_id` acknowledges `desired` with `corpus` active, from 192.0.2.20.
+    pub(crate) fn acknowledge_member(
+        state: &ClusterState,
+        node_id: &str,
+        desired: &super::super::dto::ArtifactIdentity,
+        corpus: &str,
+        now: std::time::Instant,
+    ) {
+        state
+            .membership_context()
+            .unwrap()
+            .acknowledgements
+            .lock()
+            .unwrap()
+            .record(
+                node_id,
+                "192.0.2.20".into(),
+                super::super::acknowledgement::NodeAcknowledgement {
+                    persisted: Some(desired.clone()),
+                    active: Some(acknowledgement(desired.clone())),
+                    persisted_corpus: Some(corpus.into()),
+                    active_corpus: Some(corpus.into()),
+                },
+                now,
+            )
+            .unwrap();
+    }
+
+    fn sync_of(state: &ClusterState, node_id: &str, now: std::time::Instant) -> Option<String> {
+        let (roster, _) = state
+            .membership_view(now, std::time::Duration::from_secs(45))
+            .unwrap();
+        roster
+            .into_iter()
+            .find(|member| member.node_id == node_id)
+            .unwrap()
+            .sync
+    }
+
+    #[test]
+    fn a_revoked_member_reads_revoked_not_online() {
+        use super::super::membership::MemberState;
+        let root = tempfile::tempdir().unwrap();
+        let (state, desired) = membership_primary(root.path());
+        let now = std::time::Instant::now();
+        acknowledge_member(&state, "acked", &desired, &"e".repeat(64), now);
+        state.record_membership_roster(vec![
+            member("acked", "Acked", MemberState::Revoked),
+            member("silent", "Silent", MemberState::Revoked),
+        ]);
+        assert_eq!(sync_of(&state, "acked", now).as_deref(), Some("revoked"));
+        assert_eq!(
+            sync_of(&state, "silent", now),
+            None,
+            "no acknowledgement in memory"
+        );
+    }
+
+    #[test]
+    fn an_active_member_with_no_acknowledgement_is_offline() {
+        use super::super::membership::MemberState;
+        let root = tempfile::tempdir().unwrap();
+        let (state, _) = membership_primary(root.path());
+        state.record_membership_roster(vec![member("node", "Node", MemberState::Active)]);
+        let now = std::time::Instant::now();
+        let (roster, age) = state
+            .membership_view(now, std::time::Duration::from_secs(45))
+            .unwrap();
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0].sync, None);
+        assert_eq!(roster[0].endpoint, None);
+        assert_eq!(roster[0].last_confirmation_secs, None);
+        assert_eq!(age, Some(0));
+    }
+
+    #[test]
+    fn a_cleared_primary_pair_reads_pending_not_current() {
+        use super::super::membership::MemberState;
+        let root = tempfile::tempdir().unwrap();
+        let (state, desired) = membership_primary(root.path());
+        let corpus = "e".repeat(64);
+        let now = std::time::Instant::now();
+        acknowledge_member(&state, "node", &desired, &corpus, now);
+        state.record_membership_roster(vec![member("node", "Node", MemberState::Active)]);
+        state.set_primary_active_pair(desired.clone(), corpus.clone());
+        assert_eq!(sync_of(&state, "node", now).as_deref(), Some("current"));
+        state.clear_primary_active_pair();
+        assert_eq!(sync_of(&state, "node", now).as_deref(), Some("pending"));
+        let other = super::super::dto::ArtifactIdentity {
+            artifact_hash: "9".repeat(64),
+            ..desired
+        };
+        state.set_primary_active_pair(other, corpus);
+        assert_eq!(
+            sync_of(&state, "node", now).as_deref(),
+            Some("pending"),
+            "another artifact's corpus"
+        );
+        let later = now + std::time::Duration::from_secs(46);
+        assert_eq!(sync_of(&state, "node", later).as_deref(), Some("stale"));
+    }
+
+    #[test]
+    fn no_membership_gives_no_membership_view() {
+        let state = ClusterState::new(ClusterRole::Primary, 1, String::new(), Vec::new());
+        state.record_membership_roster(Vec::new());
+        assert!(state
+            .membership_view(
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(45)
+            )
+            .is_none());
     }
 
     fn active(snapshot: &PolicySnapshot) -> ActivePolicyIdentity {

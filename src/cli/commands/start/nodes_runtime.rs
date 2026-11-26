@@ -11,6 +11,7 @@ use crate::cluster::corpus::{is_not_found, CorpusAuxSource, CorpusManifest, Corp
 use crate::cluster::dto::ArtifactIdentity;
 use crate::cluster::node_control::{ActivePairProvider, ActivePolicyCorpus};
 use crate::config::schema::{ClusterRole, ConfigV1};
+use crate::config::settings::ListsConfig;
 use crate::filter::ip_filter::{parse_ip_blocklist, IpFilter};
 use crate::filter::FilterEngine;
 use crate::lists::manager::{ListManager, RefreshMode};
@@ -76,6 +77,13 @@ impl NodeCorpusRuntime {
         if let Some(manifest) = &self.secondary {
             self.store
                 .mark_active(&manifest.generation, &manifest.artifact)?;
+            // A settled poll no longer reaches `install_manifest`, which collected these.
+            if let Err(error) = self.store.collect_unreferenced() {
+                tracing::warn!(
+                    error = %format_args!("{error:#}"),
+                    "retired node corpus objects not collected"
+                );
+            }
         }
         Ok(())
     }
@@ -366,6 +374,15 @@ pub(super) fn clear_active(
     }
 }
 
+/// The IP list URLs a corpus for this config must carry.
+fn configured_ip_sources(config: &ConfigV1) -> &[String] {
+    if config.ip_blocklists.enabled {
+        &config.ip_blocklists.sources
+    } else {
+        &[]
+    }
+}
+
 pub(super) fn wire_live_manager(
     manager: &mut ListManager,
     config: &ConfigV1,
@@ -374,6 +391,9 @@ pub(super) fn wire_live_manager(
     primary: Option<&Arc<crate::cluster::ClusterState>>,
     pair_provider: Option<&Arc<RuntimeActivePairProvider>>,
 ) {
+    if primary.is_some() {
+        manager.set_node_ip_sources(configured_ip_sources(config).to_vec());
+    }
     let observe = observe.cloned();
     let primary_state = primary.cloned();
     let pair_provider = pair_provider.cloned();
@@ -424,10 +444,15 @@ pub(super) fn wire_live_manager(
 }
 
 /// Run on a blocking worker before the received policy can replace local files.
+///
+/// `installed` is the policy the local files hold and its `[lists]`. When the
+/// active corpus belongs to it, has the same bodies, and the caps match, the
+/// active build already proved the parse, so no list body is read again.
 pub(crate) fn preflight_received(
     master: &Path,
     config: &ConfigV1,
     artifact: &ArtifactIdentity,
+    installed: Option<(&ArtifactIdentity, &ListsConfig)>,
 ) -> anyhow::Result<()> {
     let store = CorpusStore::open(master)?;
     let manifest = store.manifest_for_artifact(&artifact.artifact_hash)?;
@@ -435,7 +460,7 @@ pub(crate) fn preflight_received(
         &manifest.artifact == artifact,
         "received corpus policy mismatch"
     );
-    preflight_received_manifest(master, config, &manifest)
+    preflight_against(master, config, &manifest, installed)
 }
 
 /// Validate an exact staged corpus without requiring it to be promoted first.
@@ -444,14 +469,17 @@ pub(crate) fn preflight_received_manifest(
     config: &ConfigV1,
     manifest: &CorpusManifest,
 ) -> anyhow::Result<()> {
+    preflight_against(master, config, manifest, None)
+}
+
+fn preflight_against(
+    master: &Path,
+    config: &ConfigV1,
+    manifest: &CorpusManifest,
+    installed: Option<(&ArtifactIdentity, &ListsConfig)>,
+) -> anyhow::Result<()> {
     let store = Arc::new(CorpusStore::open(master)?);
-    store.verify_manifest_objects(manifest)?;
-    let urls = if config.ip_blocklists.enabled {
-        config.ip_blocklists.sources.as_slice()
-    } else {
-        &[]
-    };
-    manifest.verify_auxiliary(urls)?;
+    manifest.verify_auxiliary(configured_ip_sources(config))?;
     parse_auxiliary(config, &store, &manifest.auxiliary)?;
     let catalog = manifest.catalog();
     let plan = ResolvedSourcePlan::build_for_schema(
@@ -473,6 +501,25 @@ pub(crate) fn preflight_received_manifest(
         );
         return Ok(());
     }
+    // The active corpus was parsed under the installed `[lists]`. A read
+    // error is no proof: the full preflight runs.
+    let proven = installed.is_some_and(|(policy, lists)| {
+        *lists == config.lists
+            && store
+                .pair_state()
+                .ok()
+                .and_then(|pair| pair.active)
+                .and_then(|generation| store.manifest(&generation).ok())
+                .is_some_and(|active| active.artifact == *policy && active.same_bodies(manifest))
+    });
+    if proven {
+        tracing::info!(
+            generation = %manifest.generation,
+            "policy preflight: the active corpus has the same bodies and lists; no list parse"
+        );
+        return Ok(());
+    }
+    store.verify_manifest_objects(manifest)?;
     let bits = SourceBitMap::from_plan(&plan)?;
     let masks = bits.project_policy(&config.blocklists, &config.profiles);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -631,6 +678,48 @@ pub(super) async fn prepare_ip_filter(
         parse_auxiliary(config, &context.store, &auxiliary)?
     };
     Ok((Some(Arc::new(IpFilter::with_ips(ips))), auxiliary))
+}
+
+/// The parsed body the last manifest kept for each IP source of `config`, for
+/// a boot on the copy: no fetch and no store write. A source with no usable
+/// body is left out, and a store that cannot be read gives none.
+pub(super) fn retained_ip_lists(
+    master: &Path,
+    config: &ConfigV1,
+) -> std::collections::HashMap<String, IpSet> {
+    let read = || -> anyhow::Result<_> {
+        let mut retained = std::collections::HashMap::new();
+        let Some(store) = CorpusStore::open_existing(master)? else {
+            return Ok(retained);
+        };
+        let pair = store.pair_state()?;
+        let Some(generation) = pair.active.or(pair.persisted) else {
+            return Ok(retained);
+        };
+        for source in store.manifest(&generation)?.auxiliary {
+            if !config.ip_blocklists.sources.contains(&source.url) {
+                continue;
+            }
+            match parse_auxiliary_source(config, &store, &source) {
+                Ok(ips) => {
+                    retained.insert(source.url, ips);
+                }
+                Err(error) => tracing::error!(
+                    url = %source.url,
+                    error = %format_args!("{error:#}"),
+                    "retained IP list unusable"
+                ),
+            }
+        }
+        Ok(retained)
+    };
+    read().unwrap_or_else(|error| {
+        tracing::error!(
+            error = %format_args!("{error:#}"),
+            "cannot read the retained IP lists; fetching every source"
+        );
+        Default::default()
+    })
 }
 
 type IpSet = std::collections::HashSet<std::net::IpAddr, ahash::RandomState>;
@@ -1171,6 +1260,71 @@ mod tests {
         preflight_received_manifest(&master, &ConfigV1::test_scaffold(), &manifest).unwrap();
     }
 
+    #[test]
+    fn a_policy_only_preflight_reads_no_list_body() {
+        let root = tempfile::tempdir().unwrap();
+        let master = root.path().join("config.toml");
+        let store = CorpusStore::open(&master).unwrap();
+        let mut config = ConfigV1::test_scaffold();
+        config.lists.sources = vec!["https://origin.example.test/rules".into()];
+        let plan = ResolvedSourcePlan::build_for_schema(
+            &crate::lists::catalog::Catalog::from_entries(vec![]),
+            &config.lists.sources,
+            &config.blocklists,
+            &config.profiles,
+            crate::lists::source_key::RowControlDefaults {
+                max_entries: config.lists.max_entries,
+                update_interval_secs: config.lists.update_interval_secs,
+            },
+            config.schema_version,
+        )
+        .unwrap();
+        let manifest = |artifact: &ArtifactIdentity, bytes: &[u8]| {
+            let sources = crate::cluster::corpus::source_inventory(&plan)
+                .into_iter()
+                .map(|source| crate::cluster::corpus::CorpusSource {
+                    source,
+                    body: crate::cluster::manifest::ObjectRef::of(bytes),
+                    fetched_at: 1,
+                })
+                .collect();
+            CorpusManifest::new(artifact.clone(), sources, Vec::new()).unwrap()
+        };
+        let bytes = b"a.example.test\nb.example.test\n";
+        let body = fixture(&store, bytes).body;
+        let installed = artifact();
+        let active = manifest(&installed, bytes);
+        store.install_manifest(&active).unwrap();
+        store.mark_active(&active.generation, &installed).unwrap();
+        let received = ArtifactIdentity {
+            artifact_hash: "e".repeat(64),
+            operator_policy_hash: "f".repeat(64),
+            ..installed.clone()
+        };
+        let candidate = manifest(&received, bytes);
+        store.prepare_manifest_private(&candidate).unwrap();
+        let active_lists = config.lists.clone();
+        let run = |config: &ConfigV1, manifest: &CorpusManifest, policy: &ArtifactIdentity| {
+            preflight_against(&master, config, manifest, Some((policy, &active_lists)))
+        };
+
+        preflight_against(&master, &config, &candidate, None).unwrap();
+        // A lowered cap runs the full preflight, and the parse refuses it.
+        let mut lowered = config.clone();
+        lowered.lists.max_total_domains = 1;
+        let error = format!("{:#}", run(&lowered, &candidate, &installed).unwrap_err());
+        assert!(error.contains("CorpusPreparationFailed"), "{error}");
+
+        // The proven pair passes without its body, so nothing read it.
+        std::fs::remove_file(store.object_path(&body.sha256).unwrap()).unwrap();
+        run(&config, &candidate, &installed).unwrap();
+        // Any other case runs the full preflight and finds the body gone.
+        assert!(preflight_against(&master, &config, &candidate, None).is_err());
+        assert!(run(&config, &candidate, &received).is_err());
+        let other_body = manifest(&received, b"c.example.test\n");
+        assert!(run(&config, &other_body, &installed).is_err());
+    }
+
     struct RefuseSome(Vec<std::net::SocketAddr>);
 
     #[async_trait::async_trait]
@@ -1486,6 +1640,54 @@ mod tests {
         assert!(error.to_string().contains("body cap"), "{error:#}");
     }
 
+    /// The host may resolve through itself, so every fetch of a boot on the
+    /// copy can fail. The sources here are refused before any connection, so
+    /// only a retained body can load one.
+    #[tokio::test]
+    async fn a_boot_on_the_copy_blocks_from_the_body_the_last_manifest_kept() {
+        for active in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let master = root.path().join("config.toml");
+            let mut config = refused_ip_source_config();
+            config
+                .ip_blocklists
+                .sources
+                .push("https://192.168.0.2/ips".into());
+            let context = NodeCorpusRuntime::load(&master, &config, true)
+                .unwrap()
+                .unwrap();
+            let retained = CorpusAuxSource {
+                url: config.ip_blocklists.sources[1].clone(),
+                ..fixture(&context.store, b"192.0.2.1\n192.0.2.2\n")
+            };
+            let manifest = CorpusManifest::new(artifact(), Vec::new(), vec![retained]).unwrap();
+            context.store.install_manifest(&manifest).unwrap();
+            if active {
+                context
+                    .store
+                    .mark_active(&manifest.generation, &manifest.artifact)
+                    .unwrap();
+            }
+            drop(context);
+
+            let client = reqwest::Client::new();
+            let filter = super::super::copy_boot_ip_filter(&master, &config, &client).await;
+            assert_eq!(filter.len(), 3, "active manifest: {active}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_boot_on_the_copy_with_an_unreadable_store_fetches_as_before() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(".warden-node-corpus"), b"not a directory").unwrap();
+        let master = root.path().join("config.toml");
+        let config = refused_ip_source_config();
+        assert!(retained_ip_lists(&master, &config).is_empty());
+        let client = reqwest::Client::new();
+        let filter = super::super::copy_boot_ip_filter(&master, &config, &client).await;
+        assert_eq!(filter.len(), 1, "the inline IP is lost");
+    }
+
     /// A client for a one-shot HTTPS origin at `ips.example.test` that
     /// answers `body`.
     async fn ip_origin(body: &'static [u8]) -> reqwest::Client {
@@ -1584,6 +1786,58 @@ mod tests {
         let corpus = root.path().join(".warden-node-corpus");
         assert_eq!(count(&corpus, "policy-"), 1);
         assert!(count(&corpus.join("manifests"), "") <= 1);
+    }
+
+    #[test]
+    fn secondary_activation_collects_only_the_retired_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(CorpusStore::open(&root.path().join("config.toml")).unwrap());
+        let artifact = ArtifactIdentity {
+            primary_lineage: "a".repeat(64),
+            policy_epoch: 1,
+            artifact_hash: "b".repeat(64),
+            config_revision: "c".repeat(64),
+            operator_policy_hash: "d".repeat(64),
+        };
+        let generation = |source: &CorpusAuxSource| {
+            CorpusManifest::new(artifact.clone(), Vec::new(), vec![source.clone()]).unwrap()
+        };
+        let retired = fixture(&store, b"192.0.2.1\n");
+        let old = generation(&retired);
+        store.install_manifest(&old).unwrap();
+        store.mark_active(&old.generation, &artifact).unwrap();
+
+        // A fetch in the poll task: its object is on disk with no pin, and once
+        // `desired` moves on only its lease keeps its candidate.
+        let bytes = b"192.0.2.3\n";
+        let in_flight = CorpusAuxSource {
+            body: crate::cluster::manifest::ObjectRef::of(bytes),
+            ..retired.clone()
+        };
+        let mut stage = store.stage(&in_flight.body).unwrap();
+        stage.write_chunk(bytes).unwrap();
+        stage.finish(&store).unwrap();
+        let lease = store.record_desired(&generation(&in_flight)).unwrap();
+
+        let current = fixture(&store, b"192.0.2.2\n");
+        let next = generation(&current);
+        store.install_manifest(&next).unwrap();
+        let retired = store.object_path(&retired.body.sha256).unwrap();
+        assert!(retired.exists(), "the active generation still holds it");
+
+        let context = NodeCorpusRuntime {
+            store: Arc::clone(&store),
+            secondary: Some(next),
+        };
+        context.mark_secondary_active().unwrap();
+        assert!(!retired.exists());
+        assert!(store.has_object(&current.body));
+        assert!(store.has_object(&in_flight.body));
+
+        drop(lease);
+        store.collect_unreferenced().unwrap();
+        assert!(!store.has_object(&in_flight.body));
+        assert!(store.has_object(&current.body));
     }
 
     #[test]

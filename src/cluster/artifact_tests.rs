@@ -157,6 +157,7 @@ fn artifact_toml_excludes_only_node_local_server_identity_fields() {
     config.server.listen = "127.0.0.1:15354".parse().unwrap();
     config.server.log_level = "trace".into();
     config.server.tcp_timeout_secs = 37;
+    config.server.max_in_flight_queries = 37;
     config.server.enforce_device_mac = false;
     config.server.allow_from = vec!["192.0.2.0/24".into()];
     config.server.default_blocked_ttl_secs = 42;
@@ -191,6 +192,7 @@ fn verifier_rejects_forged_node_local_server_fields_before_defaults() {
         ("listen", "\"127.0.0.1:15354\""),
         ("log_level", "\"trace\""),
         ("tcp_timeout_secs", "37"),
+        ("max_in_flight_queries", "37"),
     ] {
         let mut forged = manifest.clone();
         let mut forged_objects = objects.clone();

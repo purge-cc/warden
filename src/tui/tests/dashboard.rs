@@ -345,6 +345,19 @@ fn normal_header_is_quiet_and_faults_remain_visible_after_scrolling() {
 }
 
 #[test]
+fn the_last_good_copy_leads_the_notice_on_every_tab() {
+    let mut app = healthy_app();
+    app.daemon_status = Some(DaemonStatus {
+        last_known_good: Some("degraded: the config on disk does not load".into()),
+        ..Default::default()
+    });
+    app.active_leaf = crate::tui::app::Leaf::QueryLog;
+    let (notice, color) = health_notice(&app).unwrap();
+    assert!(notice.starts_with("degraded: the config on disk does not load"));
+    assert_eq!(color, T.error);
+}
+
+#[test]
 fn failed_read_is_never_rendered_as_zero_and_shows_the_actual_error_without_popup() {
     let mut app = healthy_app();
     inject_read_failure(&mut app, crate::tui::jobs::ReadRequest::Tracking);
@@ -479,6 +492,8 @@ fn hourly_totals_share_timestamp_window_and_high_block_rate_is_not_an_alarm() {
             queries,
             blocked,
             cache_hits: 0,
+            failed: 0,
+            refused: 0,
         },
     )
     .into();
@@ -492,4 +507,301 @@ fn no_test_module_remains_inline_in_dashboard_rs() {
         "dashboard.rs",
         include_str!("../tabs/dashboard.rs"),
     );
+}
+
+mod agents {
+    use super::*;
+    use crate::ipc::protocol::AgentAccessStatus;
+    use crate::mcp::notices::NoticeKind;
+    use crate::tui::agent_state::tests::{access_status, ago, app_with, credential, notice, plan};
+    use time::OffsetDateTime;
+
+    fn now() -> OffsetDateTime {
+        OffsetDateTime::now_utc()
+    }
+
+    /// A healthy dashboard whose daemon reports `access`.
+    fn agent_app(
+        access: AgentAccessStatus,
+        plans: usize,
+        notices: Vec<crate::mcp::approval_wire::NoticeLine>,
+    ) -> App {
+        let mut app = app_with(
+            access,
+            (0..plans).map(|n| plan(&format!("p{n}"))).collect(),
+            notices,
+        );
+        let status = app.daemon_status.take().unwrap();
+        app.connected = true;
+        app.last_status_read = Some(Instant::now());
+        app.last_tracking_read = Some(Instant::now());
+        app.last_lists_read = Some(Instant::now());
+        app.daemon_status = Some(DaemonStatus {
+            domain_count: 500_000,
+            ..status
+        });
+        app
+    }
+
+    fn two_credentials() -> AgentAccessStatus {
+        let mut access = access_status();
+        access.credentials = vec![credential("helper"), credential("reader")];
+        access
+    }
+
+    fn row(app: &mut App, width: u16, height: u16) -> Option<String> {
+        draw(app, width, height)
+            .lines()
+            .find(|line| line.contains("Agents:"))
+            .map(|line| line.trim().trim_matches('│').trim().to_owned())
+    }
+
+    fn shell(app: &mut App, width: u16, height: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| crate::tui::ui::draw_frame(f, app)).unwrap();
+        dump_buffer(term.backend().buffer())
+    }
+
+    #[test]
+    fn no_agents_row_without_agent_access() {
+        let mut app = healthy_app();
+        assert_eq!(row(&mut app, 80, 24), None);
+        assert!(health_notice(&app).is_none());
+    }
+
+    #[test]
+    fn the_row_says_off_when_access_is_off() {
+        let mut access = access_status();
+        access.enabled = false;
+        let mut app = agent_app(access, 0, Vec::new());
+        let line = row(&mut app, 80, 24).unwrap();
+        assert!(line.ends_with("off"), "{line}");
+        assert!(!line.contains("waiting"));
+    }
+
+    #[test]
+    fn off_with_a_waiting_plan_says_so_in_warning_colour() {
+        let mut access = access_status();
+        access.enabled = false;
+        let mut app = agent_app(access, 1, Vec::new());
+        let line = row(&mut app, 80, 24).unwrap();
+        assert!(line.ends_with("off · 1 waiting · open Agents"), "{line}");
+        assert_eq!(agent_row(&app, now()).unwrap().1, T.warning);
+    }
+
+    #[test]
+    fn the_row_shows_waiting_plans_where_to_answer_them_agents_and_the_last_action() {
+        let notices = vec![notice(
+            NoticeKind::AutonomousApply,
+            1,
+            &ago(now(), 210),
+            "helper",
+        )];
+        let mut app = agent_app(two_credentials(), 1, notices);
+        assert_eq!(
+            agent_row(&app, now()).unwrap().0,
+            [
+                "on",
+                "1 waiting",
+                "open Agents",
+                "2 agents",
+                "last action 3m ago"
+            ]
+        );
+        // At 80 columns the whole row fits now that the pointer is short;
+        // `fitting_parts` drops a part whole when one does not.
+        let line = row(&mut app, 80, 24).unwrap();
+        assert!(
+            line.ends_with("on · 1 waiting · open Agents · 2 agents · last action 3m ago"),
+            "{line}"
+        );
+        assert!(!line.contains('…'), "{line}");
+        assert_eq!(agent_row(&app, now()).unwrap().1, T.warning);
+    }
+
+    #[test]
+    fn a_newer_credential_use_is_labelled_as_a_use() {
+        let mut access = two_credentials();
+        access.credentials[1].last_used = Some(ago(now(), 30));
+        let notices = vec![notice(
+            NoticeKind::AutonomousApply,
+            1,
+            &ago(now(), 3600),
+            "helper",
+        )];
+        let mut app = agent_app(access, 0, notices);
+        let line = row(&mut app, 80, 24).unwrap();
+        assert!(
+            line.ends_with("on · 0 waiting · 2 agents · last use 30s ago"),
+            "{line}"
+        );
+        assert_eq!(agent_row(&app, now()).unwrap().1, T.text_primary);
+    }
+
+    #[test]
+    fn expired_credentials_are_not_counted_and_one_is_singular() {
+        let mut access = two_credentials();
+        access.credentials[1].expired = true;
+        let mut app = agent_app(access, 0, Vec::new());
+        assert!(row(&mut app, 80, 24).unwrap().ends_with(" · 1 agent"));
+        assert!(!row(&mut app, 80, 24).unwrap().contains("agents"));
+    }
+
+    #[test]
+    fn a_narrow_row_drops_whole_parts_from_the_end() {
+        let parts = [
+            "on".to_owned(),
+            "1 waiting".to_owned(),
+            "2 agents".to_owned(),
+        ];
+        assert_eq!(fitting_parts(&parts, 80), "on · 1 waiting · 2 agents");
+        assert_eq!(fitting_parts(&parts, 14), "on · 1 waiting");
+        assert_eq!(fitting_parts(&parts, 13), "on");
+        assert_eq!(fitting_parts(&parts, 1), "on");
+    }
+
+    #[test]
+    fn a_listener_that_is_not_served_is_flagged() {
+        let mut access = access_status();
+        access.serving = Some(false);
+        let mut app = agent_app(access, 0, Vec::new());
+        assert!(row(&mut app, 80, 24).unwrap().contains("on (not served)"));
+        assert_eq!(agent_row(&app, now()).unwrap().1, T.warning);
+    }
+
+    #[test]
+    fn on_a_secondary_the_row_says_agents_are_read_only_here() {
+        let mut access = two_credentials();
+        access.read_only = true;
+        let mut app = agent_app(access, 0, Vec::new());
+        // A secondary refuses the pending read; that is not a fault.
+        app.agent.page = None;
+        inject_read_failure(&mut app, crate::tui::jobs::ReadRequest::AgentPending);
+        let line = row(&mut app, 80, 24).unwrap();
+        assert!(
+            line.ends_with("on · agents read-only here · 2 agents"),
+            "{line}"
+        );
+        assert!(!line.contains("unreadable"));
+        assert_eq!(agent_row(&app, now()).unwrap().1, T.text_primary);
+    }
+
+    #[test]
+    fn the_row_says_approvals_unreadable_after_a_failed_read() {
+        let mut app = agent_app(two_credentials(), 0, Vec::new());
+        app.agent.page = None;
+        assert!(!row(&mut app, 80, 24).unwrap().contains("unreadable"));
+        inject_read_failure(&mut app, crate::tui::jobs::ReadRequest::AgentPending);
+        assert!(row(&mut app, 80, 24)
+            .unwrap()
+            .ends_with("on · approvals unreadable · 2 agents"));
+        assert_eq!(agent_row(&app, now()).unwrap().1, T.warning);
+    }
+
+    #[test]
+    fn a_change_a_limit_and_a_waiting_plan_reach_the_header_on_every_tab() {
+        let notices = vec![
+            notice(NoticeKind::AutonomousApply, 1, &ago(now(), 30), "helper"),
+            notice(NoticeKind::LimitHit, 2, &ago(now(), 20), "reader"),
+        ];
+        let mut app = agent_app(two_credentials(), 1, notices);
+        for leaf in [
+            crate::tui::app::Leaf::Dashboard,
+            crate::tui::app::Leaf::QueryLog,
+        ] {
+            app.active_leaf = leaf;
+            let (notice, color) = health_notice(&app).unwrap();
+            assert!(
+                notice.contains("1 agent plan waits for approval"),
+                "{notice}"
+            );
+            assert!(notice.contains("agent helper: Applied a change on its own"));
+            assert!(notice.contains("agent reader: Reached its hourly apply limit"));
+            assert_eq!(color, T.warning);
+        }
+        app.active_leaf = crate::tui::app::Leaf::QueryLog;
+        let rendered = shell(&mut app, 120, 24);
+        assert!(rendered.lines().next().unwrap().contains("agent reader"));
+    }
+
+    #[test]
+    fn the_header_stays_quiet_with_agent_access_and_nothing_new() {
+        let notices = vec![notice(
+            NoticeKind::AutonomousApply,
+            1,
+            &ago(now(), 3600),
+            "helper",
+        )];
+        let app = agent_app(two_credentials(), 0, notices);
+        assert!(health_notice(&app).is_none());
+    }
+
+    #[test]
+    fn a_hostile_credential_name_never_reaches_the_frame() {
+        let notices = vec![notice(
+            NoticeKind::AutonomousApply,
+            1,
+            &ago(now(), 30),
+            "ev\u{1b}[31mil\u{202e}",
+        )];
+        let mut app = agent_app(two_credentials(), 0, notices);
+        let rendered = shell(&mut app, 120, 24);
+        assert!(rendered.contains("agent ev"), "{rendered}");
+        assert!(!rendered.contains('\u{1b}') && !rendered.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn the_protection_issue_stays_in_the_header_when_the_system_card_is_full() {
+        let mut app = agent_app(two_credentials(), 1, Vec::new());
+        {
+            let status = app.daemon_status.as_mut().unwrap();
+            status.domain_count = 0;
+            status.upstream_servers = (0..5)
+                .map(|n| crate::ipc::protocol::UpstreamServerInfo {
+                    kind: "plain".into(),
+                    address: format!("192.0.2.{n}:53"),
+                })
+                .collect();
+        }
+        let rendered = shell(&mut app, 80, 24);
+        let header = rendered.lines().next().unwrap();
+        assert!(header.contains("No list corpus"), "{header}");
+    }
+
+    /// Prints the shell at both sizes between the capture markers.
+    fn capture(name: &str, app: &mut App) {
+        for (width, height) in [(80, 24), (80, 32)] {
+            println!("=== capture {name}-{width}x{height} ===");
+            println!("{}", shell(app, width, height));
+            println!("=== end ===");
+        }
+    }
+
+    #[test]
+    fn captures_of_the_agents_row_and_header() {
+        let notices = vec![notice(
+            NoticeKind::AutonomousApply,
+            1,
+            &ago(now(), 210),
+            "helper",
+        )];
+        let mut on = agent_app(two_credentials(), 1, notices);
+        capture("agents-on", &mut on);
+        let rendered = shell(&mut on, 80, 24);
+        assert!(rendered.contains("on · 1 waiting · open Agents · 2 agents"));
+        assert!(rendered.lines().next().unwrap().contains("1 agent plan"));
+
+        let mut off_access = two_credentials();
+        off_access.enabled = false;
+        let mut off = agent_app(off_access, 1, Vec::new());
+        capture("agents-off", &mut off);
+        assert!(shell(&mut off, 80, 24).contains("off · 1 waiting"));
+
+        let mut secondary_access = two_credentials();
+        secondary_access.read_only = true;
+        let mut secondary = agent_app(secondary_access, 0, Vec::new());
+        secondary.agent.page = None;
+        capture("agents-secondary", &mut secondary);
+        assert!(shell(&mut secondary, 80, 24).contains("agents read-only here"));
+    }
 }

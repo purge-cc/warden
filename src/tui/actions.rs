@@ -21,6 +21,12 @@ pub(crate) enum Surface {
     Tracking,
     Restore,
     Backup,
+    AgentAccess,
+    /// An agent access write that can issue a secret: quit waits for it.
+    AgentSecret,
+    /// Regenerate token, which issues a secret too: quit waits for it.
+    AgentToken,
+    AgentApproval,
     #[cfg(feature = "cluster")]
     Nodes,
 }
@@ -208,6 +214,10 @@ pub(super) fn detach_presentation(app: &mut App) {
         Surface::Tracking => app.settings.tracking_panel = None,
         Surface::Restore => app.settings.restore_modal = None,
         Surface::Backup => app.settings.backup_modal = None,
+        Surface::AgentAccess | Surface::AgentSecret | Surface::AgentToken => {
+            super::agent_access::detach(app)
+        }
+        Surface::AgentApproval => super::agent_activity::detach(app),
         #[cfg(feature = "cluster")]
         Surface::Nodes => app.nodes.dialog = None,
         Surface::Global => {}
@@ -235,11 +245,22 @@ pub(super) fn navigate_screen(app: &mut App, key: KeyCode) -> bool {
 /// Esc detaches the presentation, not the accepted operation. Tab navigation
 /// and quit do not wait for IPC. No form snapshot is restored on completion.
 pub(super) fn handle_busy_key(app: &mut App, key: KeyEvent) -> Option<bool> {
-    app.pending_action.as_ref()?;
+    let surface = app.pending_action.as_ref()?.surface;
     let previous_leaf = app.active_leaf;
     if (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         || key.code == KeyCode::Char('q')
     {
+        // The secret of a credential being created has nowhere to go once
+        // the program is gone.
+        let wait = match surface {
+            Surface::AgentSecret => Some("a credential is being created; wait"),
+            Surface::AgentToken => Some("a new token is being written; wait"),
+            _ => None,
+        };
+        if let Some(wait) = wait {
+            app.status_err(wait.into());
+            return Some(false);
+        }
         return Some(true);
     }
     match key.code {
@@ -259,6 +280,10 @@ pub(super) fn render_saving(frame: &mut ratatui::Frame, app: &App) {
     let Some(pending) = &app.pending_action else {
         return;
     };
+    // The token modal's footer says which keys work; this bar's do not.
+    if app.agent_secret.is_some() {
+        return;
+    }
     let area = frame.area();
     if area.height == 0 {
         return;
@@ -372,6 +397,13 @@ pub(super) fn report<D>(app: &mut App, result: WriteResult<D>, noun: &str) {
     };
     let reload_error = match result.reload {
         None | Some(ReloadOutcome::Reloaded) => None,
+        Some(ReloadOutcome::ReloadedWithoutApi(reason)) => Some(format!(
+            "daemon reloaded, but the API is down and retrying ({reason})"
+        )),
+        Some(ReloadOutcome::ReloadedNeedsRestart(reason)) => {
+            Some(format!("daemon reloaded. {reason}"))
+        }
+        Some(ReloadOutcome::Pending) => Some("reload still running, may still apply".to_owned()),
         Some(ReloadOutcome::DaemonUnreachable) => {
             Some("daemon not running, will activate on next start".to_owned())
         }

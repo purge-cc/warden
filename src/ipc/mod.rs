@@ -8,6 +8,6 @@ pub mod socket_server;
 
 pub use errors::{ipc_error, IpcError};
 pub use reload_coalescer::{
-    format_rule_reload_batched, ReloadCoalescer, DEFAULT_WINDOW as RELOAD_COALESCE_WINDOW,
-    RULE_RELOAD_BATCHED,
+    await_reply, format_rule_reload_batched, ReloadBatch, ReloadCoalescer, ReloadReply,
+    DEFAULT_WINDOW as RELOAD_COALESCE_WINDOW, RELOAD_OUTCOME_TIMEOUT, RULE_RELOAD_BATCHED,
 };

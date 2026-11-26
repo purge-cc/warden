@@ -3,7 +3,7 @@
 //! Only declared policy files enter the transaction inventory. Unreferenced
 //! files remain untouched, and the exclusive guard ends before reload is requested.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{BufRead, Read, Seek};
@@ -13,15 +13,20 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use rand_core::RngCore;
 
+use super::backup::PreRestoreCopy;
+use crate::cli::commands::audit_emit::{current_uid, persist_cli_mutation_audit};
+use crate::cli::commands::start::RestartOnlyRuntimeFingerprint;
+use crate::cli::exit_codes::FAILURE;
+use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
 use crate::config::custom_list::{self, PackOverlay};
 use crate::config::loader::{self, GuardedLoadFailure, LoaderOverlay};
 use crate::config::policy_revision::{
     capture_coherent_loaded_v5_under_migration_guard, PolicyMemberKind, PolicyMemberState,
-    PolicyRevisionInventory, PolicyRevisionMember,
+    PolicyRevision, PolicyRevisionInventory, PolicyRevisionMember, PolicyRevisionSnapshot,
 };
 use crate::config::policy_transaction::{
-    self, Persistence, ReceiptStore, RecoveryOutcome, RepairDestinationSet, RepairRequest,
-    TransactionRequest,
+    self, Persistence, ReceiptStore, RecoveryOutcome, RepairDestinationRevision,
+    RepairDestinationSet, RepairRequest, TransactionRequest,
 };
 use crate::config::schema::{
     ClusterConfig, ClusterRole, Id, NodeConfig, TARGET_SCHEMA_VERSION_V5 as SCHEMA_VERSION,
@@ -34,12 +39,24 @@ use crate::config::write_lock::{self, MigrationWriteLock};
 #[derive(Debug)]
 pub enum RestoreOutcome {
     /// The policy transaction committed durably. Its recovery copy is retained
-    /// by the transaction backend; no standalone master backup is created.
+    /// by the transaction backend.
     Restored {
+        /// The backup archive of the tree this restore replaced. A repair has
+        /// no loadable tree to archive, and a restore that changes nothing
+        /// takes no copy.
         pre_restore: Option<PathBuf>,
         changed: bool,
         /// Invalid or absent live configuration was repaired; unnamed paths remain.
         repair: bool,
+        /// The restart-only sections this restore changed. `None` when no
+        /// comparison is possible: a repair has no loaded config to compare.
+        restart_sections: Option<Vec<&'static str>>,
+        /// Policy revisions from the transaction receipt, for the audit record.
+        before_revision: String,
+        after_revision: String,
+        /// What went wrong after the restore committed, for the caller to
+        /// show: the TUI owns the terminal, so a print would land on its screen.
+        warnings: Vec<String>,
     },
     /// Candidate validation failed before any live policy file changed.
     ValidationFailed(Vec<String>),
@@ -68,9 +85,32 @@ const MAX_LISTING_BYTES: u64 = 8 << 10;
 /// Most bytes of tar's stderr quoted in an error.
 const MAX_TAR_STDERR_BYTES: u64 = 4096;
 
-/// Restore declared policy files without printing or signalling the daemon.
-/// The CLI wrapper [`run_restore`] requests reload after this function returns.
+/// Restore declared policy files without printing or signalling the daemon,
+/// and record a restore that changed policy in the audit log. The CLI wrapper
+/// [`run_restore`] requests reload after this function returns.
 pub fn restore_archive(live_config: &Path, archive: &Path) -> anyhow::Result<RestoreOutcome> {
+    match stage_archive(live_config, archive, false)? {
+        Ok(staged) => apply_staged(live_config, &staged, None),
+        Err(errors) => Ok(RestoreOutcome::ValidationFailed(errors)),
+    }
+}
+
+/// A validated archive held in memory, so the bytes listed before a prompt
+/// are the bytes restored after it.
+struct StagedArchive {
+    archive: PathBuf,
+    allow_other_host: bool,
+    loaded: loader::LoadedConfigV5,
+    inventory: PolicyRevisionInventory,
+}
+
+/// Pin, extract and validate `archive`. `Ok(Err(_))` carries the validation
+/// errors of a staged config that does not load.
+fn stage_archive(
+    live_config: &Path,
+    archive: &Path,
+    allow_other_host: bool,
+) -> anyhow::Result<Result<StagedArchive, Vec<String>>> {
     let staging = StagingDir::create()?;
     // The archive's directory may be writable by the daemon user. Every tar
     // run reads a private copy, so the bytes checked are the bytes extracted.
@@ -102,16 +142,74 @@ pub fn restore_archive(live_config: &Path, archive: &Path) -> anyhow::Result<Res
                     archive.display()
                 );
             }
-            return Ok(RestoreOutcome::ValidationFailed(
-                errors.iter().map(ToString::to_string).collect(),
-            ));
+            return Ok(Err(errors.iter().map(ToString::to_string).collect()));
         }
     };
-    let staged_inventory = staged_inventory(&staged)?;
-    let archived = membership(&staged.config.cluster, &staged.config.node);
+    let inventory = staged_inventory(&staged)?;
+    Ok(Ok(StagedArchive {
+        archive: archive.to_path_buf(),
+        allow_other_host,
+        loaded: staged,
+        inventory,
+    }))
+}
 
+/// Apply a staged archive. `listed` is the revision an operator confirmed:
+/// a tree that has moved on since then is refused.
+fn apply_staged(
+    live_config: &Path,
+    staged: &StagedArchive,
+    listed: Option<&LiveRevision>,
+) -> anyhow::Result<RestoreOutcome> {
+    let now = time::OffsetDateTime::now_utc();
     let guard = write_lock::acquire_for_migration(live_config)?;
-    restore_staged_locked(&guard, live_config, &staged_inventory, archived, now)
+    let mut copy = None;
+    let mut outcome = restore_staged_locked(&guard, live_config, staged, listed, &mut copy, now);
+    if let (Ok(RestoreOutcome::Restored { .. }), Some(copy)) = (&outcome, copy) {
+        if let Err(error) = copy.prune(&staged.archive, now) {
+            if let Ok(RestoreOutcome::Restored { warnings, .. }) = &mut outcome {
+                warnings.push(format!("retention prune: {error:#}"));
+            }
+        }
+    }
+    drop(guard);
+    let mut note_warning = None;
+    if let Ok(RestoreOutcome::Restored {
+        changed: true,
+        repair,
+        before_revision,
+        after_revision,
+        ..
+    }) = &outcome
+    {
+        persist_cli_mutation_audit(live_config, || {
+            AuditRecord::new(AuditEvent::Restore, AuditResult::Ok)
+                .with_uid(current_uid())
+                .with_action(if *repair {
+                    "config.restore.repair"
+                } else {
+                    "config.restore"
+                })
+                .with_files([live_config])
+                .with_pre_hash(Some(before_revision.clone()))
+                .with_post_hash(Some(after_revision.clone()))
+        });
+        // On another host the restored secrets open agent access there too;
+        // the marker lets `warden status` say so until each is replaced.
+        let parent = live_config.parent().unwrap_or_else(|| Path::new("."));
+        let credentials = &staged.loaded.config.api.credentials;
+        if let Err(error) = crate::mcp::status::note_restore(parent, credentials, now) {
+            note_warning = Some(format!(
+                "the restore is done, but its agent credentials are not noted: {error:#}"
+            ));
+        }
+    }
+    if let (Some(text), Ok(RestoreOutcome::Restored { warnings, .. })) =
+        (note_warning, &mut outcome)
+    {
+        warnings.push(text);
+    }
+    outcome
 }
 
 /// What ties a node to its cluster; `None` is standalone. A disabled
@@ -157,7 +255,9 @@ fn membership(cluster: &ClusterConfig, node: &NodeConfig) -> Option<Membership> 
 /// absent, it or one of these sections does not parse, or a section is
 /// absent while the master has `includes` (the loader may take it from an
 /// include).
-fn raw_live_membership(guard: &MigrationWriteLock) -> anyhow::Result<Option<Option<Membership>>> {
+fn raw_live_membership(
+    guard: &MigrationWriteLock,
+) -> anyhow::Result<(Option<Option<Membership>>, Option<String>)> {
     fn section<T: serde::de::DeserializeOwned + Default>(
         table: &mut toml::Table,
         key: &str,
@@ -172,17 +272,20 @@ fn raw_live_membership(guard: &MigrationWriteLock) -> anyhow::Result<Option<Opti
         .plan_master_target()?
         .read_original_capped(loader::MAX_TOTAL_BYTES)?
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let Some(mut table) = std::str::from_utf8(&bytes)
         .ok()
         .and_then(|text| text.parse::<toml::Table>().ok())
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
-    Ok(section::<ClusterConfig>(&mut table, "cluster")
-        .zip(section::<NodeConfig>(&mut table, "node"))
-        .map(|(cluster, node)| membership(&cluster, &node)))
+    let node = section::<NodeConfig>(&mut table, "node");
+    let node_id = node.as_ref().and_then(|node| node.id.clone());
+    let membership = section::<ClusterConfig>(&mut table, "cluster")
+        .zip(node)
+        .map(|(cluster, node)| membership(&cluster, &node));
+    Ok((membership, node_id))
 }
 
 /// Restore never changes cluster membership: the node credential, the
@@ -421,13 +524,101 @@ fn pin_archive(archive: &Path, staging: &Path) -> anyhow::Result<PathBuf> {
     Ok(pinned)
 }
 
-fn restore_staged_locked(
-    guard: &MigrationWriteLock,
+/// The live tree a list or a confirmation describes.
+#[derive(PartialEq)]
+enum LiveRevision {
+    Policy(PolicyRevision),
+    Repair(RepairDestinationRevision),
+}
+
+/// What a restore does to the live tree, from the inventories that drive it.
+#[derive(Default)]
+struct RestoreChanges {
+    delete: Vec<PathBuf>,
+    replace: Vec<PathBuf>,
+    add: Vec<PathBuf>,
+    /// A repair has no live inventory to compare, so it names what it writes.
+    write: Vec<PathBuf>,
+}
+
+impl RestoreChanges {
+    fn is_empty(&self) -> bool {
+        self.lines().next().is_none()
+    }
+
+    fn lines(&self) -> impl Iterator<Item = String> + '_ {
+        [
+            ("delete ", &self.delete),
+            ("replace", &self.replace),
+            ("add    ", &self.add),
+            ("write  ", &self.write),
+        ]
+        .into_iter()
+        .flat_map(|(verb, paths)| {
+            paths.iter().map(move |path| {
+                let name = path.display().to_string();
+                format!("  {verb} {}", crate::tui::text::terminal_safe(&name))
+            })
+        })
+    }
+}
+
+/// A restore that passed every check under the guard and has written nothing.
+struct Candidate<'g> {
+    receipts: ReceiptStore,
+    before: Option<(PolicyRevisionSnapshot, loader::LoadedConfigV5)>,
+    after: PolicyRevisionInventory,
+    destinations: Option<RepairDestinationSet<'g>>,
+}
+
+impl Candidate<'_> {
+    fn revision(&self) -> anyhow::Result<LiveRevision> {
+        match (&self.before, &self.destinations) {
+            (Some((snapshot, _)), _) => Ok(LiveRevision::Policy(snapshot.revision())),
+            (None, Some(destinations)) => Ok(LiveRevision::Repair(destinations.revision())),
+            (None, None) => anyhow::bail!("repair destinations were not captured"),
+        }
+    }
+
+    fn changes(&self) -> RestoreChanges {
+        let mut changes = RestoreChanges::default();
+        let Some((snapshot, _)) = &self.before else {
+            changes.write = self
+                .after
+                .members()
+                .iter()
+                .map(|member| member.path().to_path_buf())
+                .collect();
+            return changes;
+        };
+        let mut live: BTreeMap<_, _> = snapshot
+            .inventory()
+            .members()
+            .iter()
+            .filter(|member| matches!(member.state(), PolicyMemberState::Present(_)))
+            .map(|member| (member.path(), member.state()))
+            .collect();
+        for member in self.after.members() {
+            match live.remove(member.path()) {
+                None => changes.add.push(member.path().to_path_buf()),
+                Some(state) if state != member.state() => {
+                    changes.replace.push(member.path().to_path_buf());
+                }
+                Some(_) => {}
+            }
+        }
+        changes.delete = live.into_keys().map(Path::to_path_buf).collect();
+        changes
+    }
+}
+
+/// Every check a restore must pass, under the guard and before any write.
+fn check_candidate<'g>(
+    guard: &'g MigrationWriteLock,
     requested_master: &Path,
-    staged: &PolicyRevisionInventory,
-    archived: Option<Membership>,
+    staged: &StagedArchive,
     now: time::OffsetDateTime,
-) -> anyhow::Result<RestoreOutcome> {
+) -> anyhow::Result<Candidate<'g>> {
     guard.verify_master(requested_master)?;
     let active_transaction = crate::config::tree_io::inspect_at(
         guard.tree_io().root,
@@ -458,29 +649,33 @@ fn restore_staged_locked(
             ReceiptStore::open(&data, guard)?
         }
     };
-    let (before, live_membership) = match loader::load_config_v5_for_repair_under_migration_guard(
-        guard,
-        guard.canonical_master(),
-        now,
-    ) {
-        Ok(live) => (
-            Some(capture_coherent_loaded_v5_under_migration_guard(
-                guard, &live, now,
-            )?),
-            Some(membership(&live.config.cluster, &live.config.node)),
-        ),
-        Err(loader::EditorGuardedLoadFailure::Diagnostics(_)) => {
-            (None, raw_live_membership(guard)?)
-        }
-        Err(loader::EditorGuardedLoadFailure::Operational(error)) => return Err(error),
-    };
-    let repair = before.is_none();
+    let (before, (live_membership, live_node)) =
+        match loader::load_config_v5_for_repair_under_migration_guard(
+            guard,
+            guard.canonical_master(),
+            now,
+        ) {
+            Ok(live) => (
+                Some(capture_coherent_loaded_v5_under_migration_guard(
+                    guard, &live, now,
+                )?),
+                (
+                    Some(membership(&live.config.cluster, &live.config.node)),
+                    live.config.node.id.clone(),
+                ),
+            ),
+            Err(loader::EditorGuardedLoadFailure::Diagnostics(_)) => {
+                (None, raw_live_membership(guard)?)
+            }
+            Err(loader::EditorGuardedLoadFailure::Operational(error)) => return Err(error),
+        };
     let master_name = guard
         .canonical_master()
         .file_name()
         .context("master has no name")?;
     let after = PolicyRevisionInventory::new(
         staged
+            .inventory
             .members()
             .iter()
             .map(|member| {
@@ -500,16 +695,71 @@ fn restore_staged_locked(
             })
             .collect::<anyhow::Result<Vec<_>>>()?,
     )?;
+    let archived = membership(&staged.loaded.config.cluster, &staged.loaded.config.node);
     refuse_membership_change(guard, live_membership, archived)?;
+    if let (false, Some(live), Some(archived)) = (
+        staged.allow_other_host,
+        &live_node,
+        &staged.loaded.config.node.id,
+    ) {
+        anyhow::ensure!(
+            live == archived,
+            "refusing restore: this archive came from another host (its [node] id is {archived}, \
+             this node's is {live}); live config unchanged. Pass `--allow-other-host` to restore \
+             it here; the daemon then needs a restart."
+        );
+    }
     // On a secondary the replicated files belong to the ownership ledger;
     // replacing them would fail every later artifact apply.
     #[cfg(feature = "cluster")]
-    crate::cluster::ledger::refuse_owned_changes(guard, &after, !repair)?;
-    let destinations = if repair {
+    crate::cluster::ledger::refuse_owned_changes(guard, &after, before.is_some())?;
+    let destinations = if before.is_none() {
         Some(RepairDestinationSet::capture(guard, &after)?)
     } else {
         None
     };
+    Ok(Candidate {
+        receipts,
+        before,
+        after,
+        destinations,
+    })
+}
+
+/// What the restore would change, and the revision that list describes.
+fn preview_restore(
+    live_config: &Path,
+    staged: &StagedArchive,
+) -> anyhow::Result<(RestoreChanges, LiveRevision)> {
+    let guard = write_lock::acquire_for_migration(live_config)?;
+    let now = time::OffsetDateTime::now_utc();
+    let candidate = check_candidate(&guard, live_config, staged, now)?;
+    Ok((candidate.changes(), candidate.revision()?))
+}
+
+fn restore_staged_locked(
+    guard: &MigrationWriteLock,
+    requested_master: &Path,
+    staged: &StagedArchive,
+    listed: Option<&LiveRevision>,
+    copy: &mut Option<PreRestoreCopy>,
+    now: time::OffsetDateTime,
+) -> anyhow::Result<RestoreOutcome> {
+    let candidate = check_candidate(guard, requested_master, staged, now)?;
+    let revision = candidate.revision()?;
+    anyhow::ensure!(
+        listed.is_none_or(|listed| *listed == revision),
+        "refusing restore: the live config changed after this list was made, and nothing was \
+         restored. Run the restore again to see the new list."
+    );
+    let unchanged = candidate.changes().is_empty();
+    let Candidate {
+        receipts,
+        before,
+        after,
+        destinations,
+    } = candidate;
+    let repair = before.is_none();
     let after_paths: BTreeSet<_> = after.members().iter().map(|member| member.path()).collect();
     let mut toml_overlay = LoaderOverlay::default();
     let mut pack_overlay = PackOverlay::default();
@@ -612,6 +862,13 @@ fn restore_staged_locked(
             ]);
             anyhow::bail!("restored pack graph differs from its closed inventory");
         }
+        // Last, so a refused candidate leaves no archive behind.
+        if let (false, Some((_, live))) = (unchanged, &before) {
+            *copy = Some(
+                PreRestoreCopy::take(guard, live, now)
+                    .context("refusing restore: cannot save a copy of the live config")?,
+            );
+        }
         Ok(())
     };
     let result = if let Some(before) = &before {
@@ -651,10 +908,18 @@ fn restore_staged_locked(
         return Ok(RestoreOutcome::ValidationFailed(errors));
     }
     let restored = |receipt: &policy_transaction::BaseReceipt| RestoreOutcome::Restored {
-        pre_restore: None,
+        pre_restore: copy.as_ref().map(|copy| copy.path().to_path_buf()),
         changed: receipt.changed_members != 0,
         repair,
+        restart_sections: restart_sections(before.as_ref(), &staged.loaded),
+        before_revision: receipt.before_revision.clone(),
+        after_revision: receipt.after_revision.clone(),
+        warnings: Vec::new(),
     };
+    // Named when the state is uncertain: it may be the only way back.
+    let saved = copy.as_ref().map_or(String::new(), |copy| {
+        format!("; previous config saved as {}", copy.path().display())
+    });
     // `commit` never errs, so an Err comes from prepare, which leaves live
     // members alone.
     let (stage, transaction, failure) = match result {
@@ -677,20 +942,47 @@ fn restore_staged_locked(
         Ok(Some(receipt)) if receipt.persistence == Persistence::Committed => {
             Ok(restored(&receipt))
         }
-        Ok(Some(receipt)) if receipt.persistence == Persistence::Aborted => anyhow::bail!(
-            "restore rolled back after a {stage} failure (transaction {}): live config \
-             unchanged; daemon activation was not requested: {failure}",
-            receipt.transaction_id
-        ),
+        Ok(Some(receipt)) if receipt.persistence == Persistence::Aborted => {
+            discard(copy);
+            anyhow::bail!(
+                "restore rolled back after a {stage} failure (transaction {}): live config \
+                 unchanged; daemon activation was not requested: {failure}",
+                receipt.transaction_id
+            )
+        }
         Ok(None) if stage == "prepare" => {
+            discard(copy);
             anyhow::bail!("{failure}; live config unchanged")
         }
-        Ok(_) => Err(uncertain_restore(&transaction, &lookup_request, &failure)),
+        Ok(_) => Err(uncertain_restore(
+            &transaction,
+            &lookup_request,
+            &format!("{failure}{saved}"),
+        )),
         Err(error) => Err(uncertain_restore(
             &transaction,
             &lookup_request,
-            &format!("{failure}; recovery: {error:#}"),
+            &format!("{failure}; recovery: {error:#}{saved}"),
         )),
+    }
+}
+
+/// What the daemon's reload check compares, read from the two trees on disk.
+fn restart_sections(
+    before: Option<&(PolicyRevisionSnapshot, loader::LoadedConfigV5)>,
+    after: &loader::LoadedConfigV5,
+) -> Option<Vec<&'static str>> {
+    let fingerprint = |loaded: &loader::LoadedConfigV5| {
+        let projected = loaded.config.validation_projection().ok()?;
+        RestartOnlyRuntimeFingerprint::from_config(&projected).ok()
+    };
+    let (_, before) = before?;
+    Some(fingerprint(before)?.changed_sections(&fingerprint(after)?))
+}
+
+fn discard(copy: &mut Option<PreRestoreCopy>) {
+    if let Some(copy) = copy.take() {
+        copy.discard();
     }
 }
 
@@ -716,44 +1008,144 @@ fn pack_id(path: &Path) -> anyhow::Result<Id> {
 }
 
 /// CLI entry point. Returns the intended process exit code (0 success,
-/// 1 staged-config validation failure); hard I/O / archive errors
-/// propagate as `Err`. Prints the human summary and, given a `pid_file`,
+/// 1 staged-config validation failure or a restore not confirmed); hard
+/// I/O / archive errors propagate as `Err`. Lists what will change and asks
+/// first, unless `yes`. Prints the human summary and, given a `pid_file`,
 /// sends `SIGHUP` so a running daemon reloads.
 pub fn run_restore(
     live_config: &Path,
     archive: &Path,
     pid_file: Option<&Path>,
+    yes: bool,
+    allow_other_host: bool,
 ) -> anyhow::Result<i32> {
-    match restore_archive(live_config, archive)? {
-        RestoreOutcome::ValidationFailed(errs) => {
-            eprintln!(
-                "staged config failed validation ({} error(s)) — live config untouched:",
-                errs.len()
-            );
-            for e in &errs {
-                eprintln!("  - {e}");
-            }
-            Ok(1)
+    use std::io::IsTerminal;
+    run_restore_to(
+        &mut std::io::stdout(),
+        live_config,
+        archive,
+        pid_file,
+        yes,
+        allow_other_host,
+        std::io::stdin().is_terminal(),
+        read_answer,
+    )
+}
+
+fn read_answer() -> anyhow::Result<String> {
+    use std::io::Write;
+    eprint!("Type yes to restore: ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("reading the answer from stdin")?;
+    Ok(line)
+}
+
+fn confirmed(
+    terminal: bool,
+    answer: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<bool> {
+    if !terminal {
+        eprintln!(
+            "warden config restore needs a terminal to ask, or `--yes` to accept this list. \
+             Nothing changed."
+        );
+        return Ok(false);
+    }
+    if answer()?.trim() == "yes" {
+        return Ok(true);
+    }
+    eprintln!("Not restored. Nothing changed.");
+    Ok(false)
+}
+
+fn validation_failed(errors: &[String]) -> i32 {
+    eprintln!(
+        "staged config failed validation ({} error(s)) — live config untouched:",
+        errors.len()
+    );
+    for error in errors {
+        eprintln!("  - {error}");
+    }
+    FAILURE
+}
+
+/// [`run_restore`] with stdout, the terminal check and the answer as
+/// parameters, so a test reads what the operator would have seen.
+#[allow(clippy::too_many_arguments)]
+fn run_restore_to(
+    out: &mut dyn std::io::Write,
+    live_config: &Path,
+    archive: &Path,
+    pid_file: Option<&Path>,
+    yes: bool,
+    allow_other_host: bool,
+    terminal: bool,
+    answer: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<i32> {
+    let staged = match stage_archive(live_config, archive, allow_other_host)? {
+        Ok(staged) => staged,
+        Err(errors) => return Ok(validation_failed(&errors)),
+    };
+    let (changes, listed) = preview_restore(live_config, &staged)?;
+    if !changes.is_empty() {
+        if changes.write.is_empty() {
+            writeln!(
+                out,
+                "restoring {} will change {}:",
+                archive.display(),
+                live_config.display()
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{} does not load, so restoring {} is a repair. No copy is taken. It deletes \
+                 nothing and writes:",
+                live_config.display(),
+                archive.display()
+            )?;
         }
+        for line in changes.lines() {
+            writeln!(out, "{line}")?;
+        }
+        if !yes && !confirmed(terminal, answer)? {
+            return Ok(FAILURE);
+        }
+    }
+    match apply_staged(live_config, &staged, Some(&listed))? {
+        RestoreOutcome::ValidationFailed(errors) => Ok(validation_failed(&errors)),
         RestoreOutcome::Restored {
             pre_restore,
             changed,
             repair,
+            restart_sections,
+            warnings,
+            ..
         } => {
+            for warning in &warnings {
+                eprintln!("warning: {warning}");
+            }
             if !changed {
-                println!("config already matches the archive; no reload requested");
+                writeln!(
+                    out,
+                    "config already matches the archive; no reload requested"
+                )?;
                 return Ok(0);
             }
             if let Some(prev) = &pre_restore {
-                println!("saved previous config as {}", prev.display());
+                writeln!(out, "saved previous config as {}", prev.display())?;
             }
             if repair {
-                println!(
-                    "repaired invalid config at {}; unnamed paths retained",
+                writeln!(
+                    out,
+                    "repaired invalid config at {}; unnamed paths retained; no copy taken",
                     live_config.display()
-                );
+                )?;
             } else {
-                println!("restored config to {}", live_config.display());
+                writeln!(out, "restored config to {}", live_config.display())?;
             }
             if let Some(pid) = pid_file {
                 if let Err(e) = send_sighup_from_pid(pid) {
@@ -761,17 +1153,29 @@ pub fn run_restore(
                         "note: SIGHUP reload failed: {e} — run `systemctl reload purge-warden` manually"
                     );
                 } else {
-                    println!("sent SIGHUP — daemon activation is pending");
+                    writeln!(out, "sent SIGHUP — daemon activation is pending")?;
                 }
-                // The CLI cannot see the daemon's start-time values, so this
-                // is conditional; the journal line is the proof.
-                println!(
+            }
+            // The CLI cannot see the daemon's start-time values, so these are
+            // conditional; the journal line is the proof.
+            match restart_sections {
+                Some(sections) if sections.is_empty() => {}
+                Some(sections) => writeln!(
+                    out,
+                    "note: sections changed that need a restart: {}. Unless the daemon \
+                     already runs these values, it refuses every reload until `systemctl \
+                     restart purge-warden`. The journal then shows `reload requires daemon \
+                     restart`.",
+                    sections.join(", ")
+                )?,
+                None => writeln!(
+                    out,
                     "note: if the restored config changes a setting that applies only \
                      at daemon start (for example the listen address, cache, API, \
                      tracking retention or a security enabled flag), the daemon refuses \
                      this reload and every later one until `systemctl restart \
                      purge-warden`. The journal then shows `reload requires daemon restart`."
-                );
+                )?,
             }
             Ok(0)
         }
@@ -798,7 +1202,7 @@ impl StagingDir {
     /// succeeds on EEXIST — so a local attacker could pre-create the dir or
     /// plant a symlink there and interpose on the validate↔install window (a
     /// classic TOCTOU; these flows may run privileged and write into system
-    /// config dirs). `OsRng` (CSPRNG, per CLAUDE.md) names it and
+    /// config dirs). `OsRng` (CSPRNG, per the project rules) names it and
     /// `DirBuilder::create` (NOT create_dir_all) fails on EEXIST, so we either
     /// own a freshly-made `0o700` directory or we abort.
     ///
@@ -1160,6 +1564,14 @@ display_name = "Default"
 servers = ["192.0.2.1:53"]
 "#;
 
+    fn run_restore_yes(
+        live: &Path,
+        archive: &Path,
+        pid_file: Option<&Path>,
+    ) -> anyhow::Result<i32> {
+        run_restore(live, archive, pid_file, true, false)
+    }
+
     #[test]
     fn restore_roundtrip_reinstates_identical_config() {
         let dir = tempfile::tempdir().unwrap();
@@ -1168,7 +1580,7 @@ servers = ["192.0.2.1:53"]
         let archive = run_backup(&config, None).unwrap();
         std::fs::write(&config, format!("{BASE}\n# edited\n")).unwrap();
 
-        assert_eq!(run_restore(&config, &archive, None).unwrap(), 0);
+        assert_eq!(run_restore_yes(&config, &archive, None).unwrap(), 0);
         assert_eq!(std::fs::read_to_string(&config).unwrap(), BASE);
         assert!(!dir.path().join(migration_journal::TXN_DIR_NAME).exists());
         assert!(dir.path().join(policy_transaction::STORE_DIR_NAME).is_dir());
@@ -1287,8 +1699,9 @@ servers = ["192.0.2.1:53"]
             restore_archive(&alias, &archive).unwrap(),
             RestoreOutcome::Restored {
                 changed: true,
-                pre_restore: None,
+                pre_restore: Some(_),
                 repair: false,
+                ..
             }
         ));
         assert!(std::fs::symlink_metadata(&alias)
@@ -1352,7 +1765,7 @@ servers = ["192.0.2.1:53"]
         std::fs::remove_dir_all(dir.path().join("custom")).unwrap();
         std::fs::write(&config, BASE).unwrap();
 
-        assert_eq!(run_restore(&config, &archive, None).unwrap(), 0);
+        assert_eq!(run_restore_yes(&config, &archive, None).unwrap(), 0);
         assert_eq!(
             std::fs::read_to_string(&slice).unwrap(),
             "[profiles.kids]\ndisplay_name = \"Kids\"\n",
@@ -1386,7 +1799,7 @@ servers = ["192.0.2.1:53"]
         std::fs::remove_file(&extra).unwrap();
         std::fs::write(&config, BASE).unwrap();
 
-        assert_eq!(run_restore(&config, &archive, None).unwrap(), 0);
+        assert_eq!(run_restore_yes(&config, &archive, None).unwrap(), 0);
         assert!(
             extra.exists(),
             "a top-level include FILE was captured but not reinstalled"
@@ -1413,7 +1826,7 @@ servers = ["192.0.2.1:53"]
         let live = tempfile::tempdir().unwrap();
         let live_config = live.path().join("config.toml");
         std::fs::write(&live_config, BASE).unwrap();
-        assert_eq!(run_restore(&live_config, &archive, None).unwrap(), 0);
+        assert_eq!(run_restore_yes(&live_config, &archive, None).unwrap(), 0);
 
         // … but restore promotes only what the staged master declares,
         // and BASE declares no includes.
@@ -1443,7 +1856,7 @@ servers = ["192.0.2.1:53"]
         let live = tempfile::tempdir().unwrap();
         let live_config = live.path().join("config.toml");
         std::fs::write(&live_config, BASE).unwrap();
-        assert_eq!(run_restore(&live_config, &archive, None).unwrap(), 0);
+        assert_eq!(run_restore_yes(&live_config, &archive, None).unwrap(), 0);
 
         let restored = live.path().join("packs").join("minecraft.txt");
         assert!(
@@ -1474,7 +1887,7 @@ servers = ["192.0.2.1:53"]
         let live = tempfile::tempdir().unwrap();
         let live_config = live.path().join("config.toml");
         std::fs::write(&live_config, BASE).unwrap();
-        assert_eq!(run_restore(&live_config, &archive, None).unwrap(), 0);
+        assert_eq!(run_restore_yes(&live_config, &archive, None).unwrap(), 0);
 
         assert!(
             !live.path().join("packs").join("stowaway.txt").exists(),
@@ -1567,7 +1980,7 @@ servers = ["192.0.2.1:53"]
         let swap = live.path().join("packs/.mine.txt.swp");
         std::fs::write(&swap, b"swap\n").unwrap();
 
-        assert_eq!(run_restore(&live_config, &archive, None).unwrap(), 0);
+        assert_eq!(run_restore_yes(&live_config, &archive, None).unwrap(), 0);
         assert_eq!(std::fs::read_to_string(&live_config).unwrap(), BASE);
         assert!(
             !live.path().join("packs/mine.txt").exists(),
@@ -1596,7 +2009,7 @@ servers = ["192.0.2.1:53"]
         std::fs::write(&orphan, "||orphan.example.test^\n").unwrap();
         let orphan_inode = std::fs::metadata(&orphan).unwrap().ino();
 
-        assert_eq!(run_restore(&live_config, &archive, None).unwrap(), 0);
+        assert_eq!(run_restore_yes(&live_config, &archive, None).unwrap(), 0);
         loader::load_config_v5(&live_config, time::OffsetDateTime::now_utc()).unwrap();
         assert!(!retired.exists());
         assert_eq!(
@@ -1638,7 +2051,7 @@ servers = ["192.0.2.1:53"]
         .unwrap();
         let (_output, archive) = raw_archive(bad_dir.path());
 
-        let rc = run_restore(&live, &archive, None).unwrap();
+        let rc = run_restore_yes(&live, &archive, None).unwrap();
         assert_eq!(rc, 1, "invalid archive must not overwrite live config");
         assert_eq!(std::fs::read_to_string(&live).unwrap(), BASE);
     }
@@ -2427,7 +2840,7 @@ servers = ["192.0.2.1:53"]
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("config.toml");
         let missing = dir.path().join("no-such-archive.tar.gz");
-        let err = run_restore(&live, &missing, None);
+        let err = run_restore_yes(&live, &missing, None);
         assert!(err.is_err());
     }
 
@@ -2818,6 +3231,43 @@ servers = ["192.0.2.1:53"]
         assert!(shown.contains("live config untouched"), "{shown}");
         assert_no_restore_artifacts(live_dir.path());
         assert_eq!(snapshot(live_dir.path()), before);
+    }
+
+    #[test]
+    fn run_restore_emits_restore_event() {
+        let (_source, _live, live_config, archive) = edited_live_and_archive();
+        let before = capture_policy_revision(&live_config);
+        assert_eq!(run_restore_yes(&live_config, &archive, None).unwrap(), 0);
+
+        let record = crate::cli::commands::audit_emit::last_record(&live_config);
+        assert_eq!(record.event, AuditEvent::Restore);
+        assert_eq!(record.action.as_deref(), Some("config.restore"));
+        assert_eq!(record.files, vec![live_config.display().to_string()]);
+        assert_eq!(record.pre_hash, Some(before));
+        assert_eq!(
+            record.post_hash,
+            Some(capture_policy_revision(&live_config))
+        );
+        assert_eq!(record.uid, current_uid());
+
+        // A restore that changes nothing records nothing.
+        let log = crate::cli::commands::audit::audit_log_path_for(&live_config);
+        let lines = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(run_restore_yes(&live_config, &archive, None).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), lines);
+    }
+
+    /// Revision of a policy made of the master alone.
+    fn capture_policy_revision(master: &Path) -> String {
+        PolicyRevisionInventory::new(vec![PolicyRevisionMember::present(
+            PolicyMemberKind::Master,
+            PathBuf::from("config.toml"),
+            std::fs::read(master).unwrap(),
+        )
+        .unwrap()])
+        .unwrap()
+        .revision()
+        .to_string()
     }
 
     // ── failed commits settle before return ─────────────────
@@ -3225,5 +3675,687 @@ servers = ["192.0.2.1:53"]
             ));
             assert_eq!(std::fs::read_to_string(&master).unwrap(), BASE);
         }
+    }
+
+    #[test]
+    fn a_restore_with_agent_credentials_leaves_their_ids_for_status() {
+        let src = tempfile::tempdir().unwrap();
+        let src_config = src.path().join("config.toml");
+        std::fs::write(
+            &src_config,
+            format!(
+                "{BASE}\n[api]\nmcp_enabled = true\n\n[[api.credentials]]\nname = \"laptop\"\n\
+                 id = \"aaaaaaaaaaaa\"\nhash = \"{}\"\nlevel = \"read-only\"\n",
+                "c".repeat(64)
+            ),
+        )
+        .unwrap();
+        let archive = run_backup(&src_config, None).unwrap();
+
+        let live = tempfile::tempdir().unwrap();
+        let live_config = live.path().join("config.toml");
+        std::fs::write(&live_config, BASE).unwrap();
+        assert!(matches!(
+            restore_archive(&live_config, &archive).unwrap(),
+            RestoreOutcome::Restored { changed: true, .. }
+        ));
+        let marker = crate::mcp::status::read_restore(live.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(marker.ids, ["aaaaaaaaaaaa"]);
+
+        // A config without credentials notes nothing.
+        let plain = tempfile::tempdir().unwrap();
+        let plain_config = plain.path().join("config.toml");
+        std::fs::write(&plain_config, BASE).unwrap();
+        let archive = run_backup(&plain_config, None).unwrap();
+        std::fs::write(&plain_config, format!("{BASE}\n# edited\n")).unwrap();
+        assert!(matches!(
+            restore_archive(&plain_config, &archive).unwrap(),
+            RestoreOutcome::Restored { changed: true, .. }
+        ));
+        assert_eq!(
+            crate::mcp::status::read_restore(plain.path()).unwrap(),
+            None
+        );
+    }
+
+    /// A live tree and an archive that differ in all three ways, plus an
+    /// undeclared live pack that no restore may name or touch.
+    fn tree_with_every_change() -> (tempfile::TempDir, PathBuf, tempfile::TempDir, PathBuf) {
+        let source = tempfile::tempdir().unwrap();
+        let source_config = source.path().join("config.toml");
+        std::fs::write(
+            &source_config,
+            format!("{BASE}\n[[custom_lists]]\nid = \"archived\"\n"),
+        )
+        .unwrap();
+        std::fs::create_dir(source.path().join("packs")).unwrap();
+        std::fs::write(
+            source.path().join("packs/archived.txt"),
+            "||a.example.test^\n",
+        )
+        .unwrap();
+        let archive = run_backup(&source_config, None).unwrap();
+
+        let live = tempfile::tempdir().unwrap();
+        let live_config = live.path().join("config.toml");
+        std::fs::write(
+            &live_config,
+            format!("{BASE}\n[[custom_lists]]\nid = \"newer\"\n"),
+        )
+        .unwrap();
+        std::fs::create_dir(live.path().join("packs")).unwrap();
+        std::fs::write(live.path().join("packs/newer.txt"), "||n.example.test^\n").unwrap();
+        std::fs::write(live.path().join("packs/orphan.txt"), "||o.example.test^\n").unwrap();
+        (live, live_config, source, archive)
+    }
+
+    fn no_answer() -> anyhow::Result<String> {
+        panic!("this path must not ask")
+    }
+
+    fn output(bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn the_list_names_each_change_and_the_restore_does_exactly_that() {
+        let (live, live_config, _source, archive) = tree_with_every_change();
+        let mut out = Vec::new();
+
+        let code = run_restore_to(
+            &mut out,
+            &live_config,
+            &archive,
+            None,
+            true,
+            false,
+            true,
+            no_answer,
+        )
+        .unwrap();
+
+        assert_eq!(code, 0);
+        let text = output(out);
+        assert!(text.contains("  delete  packs/newer.txt\n"), "{text}");
+        assert!(text.contains("  replace config.toml\n"), "{text}");
+        assert!(text.contains("  add     packs/archived.txt\n"), "{text}");
+        assert!(!text.contains("orphan"), "{text}");
+        assert!(!live.path().join("packs/newer.txt").exists());
+        assert!(live.path().join("packs/archived.txt").exists());
+        assert!(live.path().join("packs/orphan.txt").exists());
+    }
+
+    #[test]
+    fn only_a_typed_yes_restores() {
+        for (answer, restored) in [("yes\n", true), ("y\n", false), ("\n", false)] {
+            let (live, live_config, _source, archive) = tree_with_every_change();
+            let before = std::fs::read_to_string(&live_config).unwrap();
+            let mut out = Vec::new();
+
+            let code = run_restore_to(
+                &mut out,
+                &live_config,
+                &archive,
+                None,
+                false,
+                false,
+                true,
+                || Ok(answer.to_owned()),
+            )
+            .unwrap();
+
+            let text = output(out);
+            assert!(text.contains("  delete  packs/newer.txt\n"), "{text}");
+            assert_eq!(code, if restored { 0 } else { 1 }, "{answer:?}");
+            assert_eq!(!live.path().join("packs/newer.txt").exists(), restored);
+            assert_eq!(
+                std::fs::read_to_string(&live_config).unwrap() == before,
+                !restored
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_terminal_or_yes_the_list_prints_and_nothing_changes() {
+        let (live, live_config, _source, archive) = tree_with_every_change();
+        let before = std::fs::read_to_string(&live_config).unwrap();
+        let mut out = Vec::new();
+
+        let code = run_restore_to(
+            &mut out,
+            &live_config,
+            &archive,
+            None,
+            false,
+            false,
+            false,
+            no_answer,
+        )
+        .unwrap();
+
+        assert_eq!(code, 1);
+        let text = output(out);
+        assert!(text.contains("  delete  packs/newer.txt\n"), "{text}");
+        assert!(!text.contains("restored config"), "{text}");
+        assert_eq!(std::fs::read_to_string(&live_config).unwrap(), before);
+        assert!(live.path().join("packs/newer.txt").exists());
+    }
+
+    #[test]
+    fn a_tree_changed_at_the_prompt_is_not_restored_over() {
+        let (live, live_config, _source, archive) = tree_with_every_change();
+        let edited = format!(
+            "{}\n# edited at the prompt\n",
+            std::fs::read_to_string(&live_config).unwrap()
+        );
+        let mut out = Vec::new();
+
+        let error = run_restore_to(
+            &mut out,
+            &live_config,
+            &archive,
+            None,
+            false,
+            false,
+            true,
+            || {
+                std::fs::write(&live_config, &edited).unwrap();
+                Ok("yes\n".to_owned())
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("changed"), "{error:#}");
+        assert!(error.to_string().contains("live config"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&live_config).unwrap(), edited);
+        assert!(live.path().join("packs/newer.txt").exists());
+    }
+
+    #[test]
+    fn a_restore_with_nothing_to_change_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, BASE).unwrap();
+        let archive = run_backup(&config, None).unwrap();
+        let mut out = Vec::new();
+
+        let code = run_restore_to(
+            &mut out, &config, &archive, None, false, false, false, no_answer,
+        )
+        .unwrap();
+
+        assert_eq!(code, 0);
+        assert!(output(out).contains("config already matches the archive"));
+        let backups = dir.path().join("backups");
+        assert_eq!(super::super::backup::list_backups(&backups).len(), 1);
+    }
+
+    #[test]
+    fn yes_with_list_is_refused_rather_than_ignored() {
+        use clap::Parser;
+        let parsed =
+            crate::cli::Cli::try_parse_from(["warden", "config", "restore", "--list", "--yes"]);
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn a_repair_lists_what_it_writes_and_still_asks() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("config.toml"), BASE).unwrap();
+        let (_output, archive) = raw_archive(source.path());
+        let live = tempfile::tempdir().unwrap();
+        let master = live.path().join("config.toml");
+        std::fs::write(&master, "[broken").unwrap();
+        let mut out = Vec::new();
+
+        let code = run_restore_to(
+            &mut out, &master, &archive, None, false, false, false, no_answer,
+        )
+        .unwrap();
+
+        assert_eq!(code, 1);
+        assert_eq!(std::fs::read_to_string(&master).unwrap(), "[broken");
+        let text = output(out);
+        assert!(text.contains("does not load"), "{text}");
+        assert!(text.contains("No copy is taken"), "{text}");
+        assert!(text.contains("  write   config.toml\n"), "{text}");
+
+        let mut out = Vec::new();
+        let code = run_restore_to(
+            &mut out, &master, &archive, None, true, false, false, no_answer,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read_to_string(&master).unwrap(), BASE);
+        let text = output(out);
+        assert!(text.contains("no copy taken"), "{text}");
+        assert!(!live.path().join("backups").exists());
+    }
+
+    #[test]
+    fn a_restore_saves_the_tree_it_replaces_and_that_copy_undoes_it() {
+        let (live, live_config, _source, archive) = tree_with_every_change();
+        // A backup from the same second must not block the copy.
+        let same_second = run_backup(&live_config, None).unwrap();
+        let before = std::fs::read(&live_config).unwrap();
+        let mut out = Vec::new();
+
+        run_restore_to(
+            &mut out,
+            &live_config,
+            &archive,
+            None,
+            true,
+            false,
+            false,
+            no_answer,
+        )
+        .unwrap();
+
+        let text = output(out);
+        let copy = text
+            .lines()
+            .find_map(|line| line.strip_prefix("saved previous config as "))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_ne!(copy, same_second);
+        assert_eq!(copy.parent(), Some(live.path().join("backups").as_path()));
+        assert_ne!(std::fs::read(&live_config).unwrap(), before);
+
+        assert_eq!(run_restore_yes(&live_config, &copy, None).unwrap(), 0);
+        assert_eq!(std::fs::read(&live_config).unwrap(), before);
+        assert!(live.path().join("packs/newer.txt").exists());
+    }
+
+    /// The list is what the operator confirms, and a name in it comes from
+    /// the archive: no name may act on the terminal or fake a row.
+    #[test]
+    fn the_change_list_shows_no_control_character_of_a_name() {
+        let changes = RestoreChanges {
+            add: vec![PathBuf::from("a\x1b[2J\r  delete b.toml")],
+            ..RestoreChanges::default()
+        };
+
+        let lines: Vec<String> = changes.lines().collect();
+
+        assert_eq!(lines, ["  add     a\u{FFFD}[2J\u{FFFD}  delete b.toml"]);
+    }
+
+    /// A self-contained root is also the state directory, so the config copy
+    /// sits beside the master. It is node state: a restore keeps it, saves no
+    /// part of it, and takes none from an archive.
+    #[test]
+    fn a_restore_keeps_the_config_copy_out_of_what_it_moves() {
+        use crate::config::last_good::DIR_NAME;
+
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("config.toml"), BASE).unwrap();
+        let stale = source.path().join(DIR_NAME).join("current");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("manifest.json"), "stale").unwrap();
+        let (_output, archive) = raw_archive(source.path());
+
+        let live = tempfile::tempdir().unwrap();
+        let live_config = live.path().join("config.toml");
+        std::fs::write(&live_config, format!("{BASE}\n# live\n")).unwrap();
+        let kept = live.path().join(DIR_NAME).join("current");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("manifest.json"), "kept").unwrap();
+
+        let mut out = Vec::new();
+        run_restore_to(
+            &mut out,
+            &live_config,
+            &archive,
+            None,
+            true,
+            false,
+            false,
+            no_answer,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&live_config).unwrap(), BASE);
+        assert_eq!(
+            std::fs::read_to_string(kept.join("manifest.json")).unwrap(),
+            "kept"
+        );
+        let text = output(out);
+        let copy = text
+            .lines()
+            .find_map(|line| line.strip_prefix("saved previous config as "))
+            .unwrap_or_else(|| panic!("{text}"));
+        let listing = std::process::Command::new("tar")
+            .arg("-tzf")
+            .arg(copy)
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        let listing = String::from_utf8(listing.stdout).unwrap();
+        assert!(listing.contains("config.toml"), "{listing}");
+        assert!(!listing.contains(DIR_NAME), "{listing}");
+    }
+
+    #[test]
+    fn a_failed_retention_prune_comes_back_in_the_outcome() {
+        let (_live, live_config, _source, archive) = tree_with_every_change();
+        let target = archive.clone();
+        let outcome = write_lock::with_test_hook(
+            move |event| {
+                if event == write_lock::TestEvent::AfterArchivePinned {
+                    std::fs::remove_file(&target).unwrap();
+                }
+            },
+            || restore_archive(&live_config, &archive),
+        )
+        .unwrap();
+        match outcome {
+            RestoreOutcome::Restored {
+                changed: true,
+                warnings,
+                ..
+            } => {
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(warnings[0].starts_with("retention prune:"), "{warnings:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_outcome_names_the_copy_for_a_caller_with_no_prompt() {
+        let (_live, live_config, _source, archive) = tree_with_every_change();
+
+        let outcome = restore_archive(&live_config, &archive).unwrap();
+
+        let RestoreOutcome::Restored {
+            pre_restore: Some(copy),
+            ..
+        } = outcome
+        else {
+            panic!("no copy named: {outcome:?}");
+        };
+        assert!(copy.exists());
+    }
+
+    #[test]
+    fn restoring_the_oldest_archive_at_the_retention_limit_keeps_it() {
+        let (_live, live_config, _source, archive) = tree_with_every_change();
+        let backups = tempfile::tempdir().unwrap();
+        let text = std::fs::read_to_string(&live_config).unwrap();
+        std::fs::write(
+            &live_config,
+            format!(
+                "{text}\n[backup]\ndir = {:?}\nretention_count = 3\n",
+                backups.path()
+            ),
+        )
+        .unwrap();
+        let named = |stamp: &str| backups.path().join(format!("config-{stamp}.tar.gz"));
+        let oldest = named("20200101T000000Z");
+        std::fs::copy(&archive, &oldest).unwrap();
+        for stamp in ["20200102T000000Z", "20200103T000000Z", "20200104T000000Z"] {
+            std::fs::write(named(stamp), "newer").unwrap();
+        }
+
+        assert_eq!(run_restore_yes(&live_config, &oldest, None).unwrap(), 0);
+
+        assert!(oldest.exists(), "the restored archive was pruned");
+        assert!(!named("20200102T000000Z").exists(), "retention did not run");
+        assert!(named("20200103T000000Z").exists());
+        assert!(named("20200104T000000Z").exists());
+    }
+
+    /// With the clock moved back, the copy sorts below archives dated later,
+    /// so the count limit reaches it first. The output has already named it.
+    #[test]
+    fn retention_spares_the_copy_when_the_clock_moved_back() {
+        let (_live, live_config, _source, archive) = tree_with_every_change();
+        let backups = tempfile::tempdir().unwrap();
+        let text = std::fs::read_to_string(&live_config).unwrap();
+        std::fs::write(
+            &live_config,
+            format!(
+                "{text}\n[backup]\ndir = {:?}\nretention_count = 3\n",
+                backups.path()
+            ),
+        )
+        .unwrap();
+        for stamp in ["20990101T000000Z", "20990102T000000Z", "20990103T000000Z"] {
+            let later = backups.path().join(format!("config-{stamp}.tar.gz"));
+            std::fs::write(later, "later").unwrap();
+        }
+
+        let mut out = Vec::new();
+        run_restore_to(
+            &mut out,
+            &live_config,
+            &archive,
+            None,
+            true,
+            false,
+            false,
+            no_answer,
+        )
+        .unwrap();
+
+        let text = output(out);
+        let copy = text
+            .lines()
+            .find_map(|line| line.strip_prefix("saved previous config as "))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(Path::new(copy).exists(), "the named copy was pruned");
+    }
+
+    #[test]
+    fn a_refused_restore_leaves_the_archive_count_unchanged() {
+        for refuse in [
+            || policy_transaction::set_undo_cap_for_test(Some(1)),
+            policy_transaction::fail_at_promotion_for_test,
+        ] {
+            let (_source, live, live_config, archive) = edited_live_and_archive();
+            run_backup(&live_config, None).unwrap();
+
+            refuse();
+            let refused = restore_archive(&live_config, &archive);
+            policy_transaction::set_undo_cap_for_test(None);
+
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("live config unchanged"), "{error}");
+            let backups = live.path().join("backups");
+            assert_eq!(super::super::backup::list_backups(&backups).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_tree_the_backup_refuses_is_not_restored_over() {
+        let (live, live_config, _source, archive) = tree_with_every_change();
+        std::os::unix::fs::symlink("config.toml", live.path().join("active.toml")).unwrap();
+        let before = std::fs::read(&live_config).unwrap();
+
+        let error = run_restore_yes(&live_config, &archive, None).unwrap_err();
+
+        let text = format!("{error:#}");
+        assert!(text.contains("symlink member active.toml"), "{text}");
+        assert!(text.contains("live config unchanged"), "{text}");
+        assert_eq!(std::fs::read(&live_config).unwrap(), before);
+        assert!(live.path().join("packs/newer.txt").exists());
+    }
+
+    #[test]
+    fn a_restore_that_cannot_save_its_copy_changes_nothing() {
+        let (live, live_config, _source, archive) = tree_with_every_change();
+        let not_a_directory = live.path().join("not-a-directory");
+        std::fs::write(&not_a_directory, "").unwrap();
+        let text = std::fs::read_to_string(&live_config).unwrap();
+        let guarded = format!("{text}\n[backup]\ndir = {not_a_directory:?}\n");
+        std::fs::write(&live_config, &guarded).unwrap();
+
+        let error = run_restore_yes(&live_config, &archive, None).unwrap_err();
+
+        let text = format!("{error:#}");
+        assert!(text.contains("cannot save a copy"), "{text}");
+        assert!(text.contains("live config unchanged"), "{text}");
+        assert_eq!(std::fs::read_to_string(&live_config).unwrap(), guarded);
+        assert!(live.path().join("packs/newer.txt").exists());
+    }
+
+    fn with_node(id: &str) -> String {
+        format!("{BASE}\n[node]\nid = \"{id}\"\n")
+    }
+
+    const NODE_A: &str = "00000000-0000-4000-8000-00000000000a";
+    const NODE_B: &str = "00000000-0000-4000-8000-00000000000b";
+
+    fn archive_of(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("config.toml"), text).unwrap();
+        raw_archive(source.path())
+    }
+
+    fn restored_here(live: &str, archived: &str, allow_other_host: bool) -> anyhow::Result<i32> {
+        let (_output, archive) = archive_of(archived);
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, live).unwrap();
+        let result = run_restore(&config, &archive, None, true, allow_other_host);
+        let expected = if matches!(result, Ok(0)) {
+            archived
+        } else {
+            live
+        };
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), expected);
+        result
+    }
+
+    #[test]
+    fn an_archive_from_another_host_needs_the_flag() {
+        let (live, other) = (with_node(NODE_A), with_node(NODE_B));
+
+        let text = format!("{:#}", restored_here(&live, &other, false).unwrap_err());
+
+        assert!(text.contains(NODE_A), "{text}");
+        assert!(text.contains(NODE_B), "{text}");
+        assert!(text.contains("--allow-other-host"), "{text}");
+        assert!(text.contains("live config unchanged"), "{text}");
+        assert_eq!(restored_here(&live, &other, true).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_archive_from_this_host_or_with_no_id_needs_no_flag() {
+        let edited = format!("{}\n# edited\n", with_node(NODE_A));
+        assert_eq!(
+            restored_here(&edited, &with_node(NODE_A), false).unwrap(),
+            0
+        );
+        assert_eq!(restored_here(&with_node(NODE_A), BASE, false).unwrap(), 0);
+        assert_eq!(restored_here(BASE, &with_node(NODE_A), false).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_repair_compares_the_node_id_it_can_still_read() {
+        let live = format!("damaged = true\n{}", &with_node(NODE_A)[BASE.len()..]);
+
+        let text = format!(
+            "{:#}",
+            restored_here(&live, &with_node(NODE_B), false).unwrap_err()
+        );
+
+        assert!(text.contains("--allow-other-host"), "{text}");
+        assert_eq!(restored_here(&live, &with_node(NODE_B), true).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_screen_path_has_no_flag_and_refuses_another_host() {
+        let (_output, archive) = archive_of(&with_node(NODE_B));
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, with_node(NODE_A)).unwrap();
+
+        let error = restore_archive(&config, &archive).unwrap_err();
+
+        assert!(
+            error.to_string().contains("--allow-other-host"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn allow_other_host_does_not_pass_the_membership_refusal() {
+        let member = format!(
+            "{}\n[cluster]\nenabled = true\nmembership_version = 1\n\
+             cluster_id = \"00000000-0000-4000-8000-000000000002\"\n\
+             primary_node_id = \"{NODE_B}\"\nprimary_cert_fingerprint = \"{}\"\n",
+            with_node(NODE_B),
+            "ab".repeat(32)
+        );
+
+        let text = format!(
+            "{:#}",
+            restored_here(&with_node(NODE_A), &member, true).unwrap_err()
+        );
+
+        assert!(text.contains("from standalone to primary"), "{text}");
+    }
+
+    #[test]
+    fn allow_other_host_with_list_is_refused_rather_than_ignored() {
+        use clap::Parser;
+        let parsed = crate::cli::Cli::try_parse_from([
+            "warden",
+            "config",
+            "restore",
+            "--list",
+            "--allow-other-host",
+        ]);
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn the_restart_line_names_what_changed_and_only_then() {
+        let restart_output = |live: &str, archived: &str| {
+            let (_output, archive) = archive_of(archived);
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("config.toml");
+            std::fs::write(&config, live).unwrap();
+            let mut out = Vec::new();
+            run_restore_to(
+                &mut out, &config, &archive, None, true, true, false, no_answer,
+            )
+            .unwrap();
+            output(out)
+        };
+        let moved = with_node(NODE_B).replace("127.0.0.1:15353", "127.0.0.1:15354");
+
+        let text = restart_output(&with_node(NODE_A), &moved);
+        assert!(
+            text.contains("need a restart: node identity, server startup fields."),
+            "{text}"
+        );
+        assert!(text.contains("systemctl restart purge-warden"), "{text}");
+
+        let edited = format!("{}\n# edited\n", with_node(NODE_A));
+        let text = restart_output(&edited, &with_node(NODE_A));
+        assert!(text.contains("restored config"), "{text}");
+        assert!(!text.contains("restart"), "{text}");
+    }
+
+    #[test]
+    fn a_repair_cannot_compare_so_it_keeps_the_conditional_note() {
+        let (_output, archive) = archive_of(BASE);
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[broken").unwrap();
+        let mut out = Vec::new();
+
+        run_restore_to(
+            &mut out, &config, &archive, None, true, false, false, no_answer,
+        )
+        .unwrap();
+
+        let text = output(out);
+        assert!(text.contains("applies only at daemon start"), "{text}");
     }
 }

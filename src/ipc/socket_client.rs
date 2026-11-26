@@ -11,6 +11,8 @@ use tokio::net::UnixStream;
 
 use super::auth_token::{load_token, NO_TOKEN_FILE_MSG};
 use super::protocol::{CommandTier, IpcCommand, IpcResponse, OPERATOR_RULES_MAX_BYTES};
+use super::reload_coalescer::RELOAD_OUTCOME_TIMEOUT;
+use crate::config::write_lock::LOCK_DEADLINE;
 
 /// Deadline applied to every phase of an IPC exchange — connect, write,
 /// read. One constant so [`send_command`]'s documented bound cannot drift
@@ -24,11 +26,44 @@ pub const FORCE_LIST_REFRESH_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15
 /// Terminal operator-rule apply may queue behind other bounded jobs.
 pub const OPERATOR_RULES_APPLY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15 * 60 + 15);
 
+/// The request was written, or may have been, but no usable reply came back.
+/// For a command that changes state the daemon may have carried it out.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{cause}; the daemon may have received the request and carried it out: check the current state before retrying"
+)]
+pub struct ReplyLost {
+    pub cause: String,
+}
+
+/// True when `error` is a [`ReplyLost`]: the outcome of the command is unknown.
+pub fn reply_lost(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ReplyLost>().is_some()
+}
+
+/// A broken pipe or a reset means the daemon closed the socket before it
+/// read the whole request, so it did not act on it.
+fn lost_reply(command: &IpcCommand, error: anyhow::Error) -> anyhow::Error {
+    let unread = error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+        )
+    });
+    if command.tier() == CommandTier::ReadOnly || unread {
+        return error;
+    }
+    ReplyLost {
+        cause: format!("{error:#}"),
+    }
+    .into()
+}
+
 #[derive(Clone, Copy)]
-struct CommandTimeouts {
-    connect: Duration,
-    write: Duration,
-    read: Duration,
+pub(crate) struct CommandTimeouts {
+    pub(crate) connect: Duration,
+    pub(crate) write: Duration,
+    pub(crate) read: Duration,
 }
 
 const ORDINARY_COMMAND_TIMEOUTS: CommandTimeouts = CommandTimeouts {
@@ -47,6 +82,23 @@ const OPERATOR_RULES_APPLY_TIMEOUTS: CommandTimeouts = CommandTimeouts {
     connect: IPC_TIMEOUT,
     write: IPC_TIMEOUT,
     read: OPERATOR_RULES_APPLY_RESPONSE_TIMEOUT,
+};
+
+/// The daemon answers a reload once it ends, or after
+/// [`RELOAD_OUTCOME_TIMEOUT`] that it is still running; the read waits for
+/// that answer plus the ordinary margin.
+const RELOAD_TIMEOUTS: CommandTimeouts = CommandTimeouts {
+    connect: IPC_TIMEOUT,
+    write: IPC_TIMEOUT,
+    read: Duration::from_secs(RELOAD_OUTCOME_TIMEOUT.as_secs() + IPC_TIMEOUT.as_secs()),
+};
+
+/// The legacy device, tracking and profile writers wait for the config write
+/// lock for up to [`LOCK_DEADLINE`]; the reply must be able to outlive that.
+const LEGACY_CONFIG_WRITE_TIMEOUTS: CommandTimeouts = CommandTimeouts {
+    connect: IPC_TIMEOUT,
+    write: IPC_TIMEOUT,
+    read: Duration::from_secs(LOCK_DEADLINE.as_secs() + 15),
 };
 
 #[cfg(feature = "cluster")]
@@ -104,10 +156,15 @@ where
 ///   authenticate through the daemon's local socket ownership check instead.
 /// - `ReadOnly` commands are sent as-is. No token lookup happens, so
 ///   `warden status` works even on a fresh install with no token.
+/// - For a command that is not `ReadOnly`, a failure once the connection is
+///   open is a [`ReplyLost`], unless it is a broken pipe or a reset.
 /// - Ordinary commands apply [`IPC_TIMEOUT`] independently to connect,
 ///   write, and read. `ForceListRefresh`, `ForgetList`, `OperatorRulesPlan`
 ///   and `OperatorRulesApply` keep the short connect/write limits but extend
-///   the read while waiting for their terminal response.
+///   the read while waiting for their terminal response. The device,
+///   tracking and profile writers, and `AgentJournal`, which reads under
+///   the same lock, extend it to [`LOCK_DEADLINE`] + 15 s, and `Reload` to
+///   [`RELOAD_OUTCOME_TIMEOUT`] + [`IPC_TIMEOUT`].
 pub async fn send_command(socket_path: &Path, command: &IpcCommand) -> anyhow::Result<IpcResponse> {
     send_command_with_timeouts(socket_path, command, timeouts_for(command)).await
 }
@@ -133,14 +190,45 @@ fn timeouts_for(command: &IpcCommand) -> CommandTimeouts {
         }
         IpcCommand::OperatorRulesPlan { .. }
         | IpcCommand::OperatorRulesApply { .. }
-        | IpcCommand::OperatorRulesReplay { .. } => OPERATOR_RULES_APPLY_TIMEOUTS,
+        | IpcCommand::OperatorRulesReplay { .. }
+        | IpcCommand::AgentApprove { .. } => OPERATOR_RULES_APPLY_TIMEOUTS,
+        IpcCommand::DeviceAdd { .. }
+        | IpcCommand::DeviceUpdate { .. }
+        | IpcCommand::DeviceRemove { .. }
+        | IpcCommand::DevicePromote { .. }
+        | IpcCommand::TrackingConfigUpdate { .. }
+        | IpcCommand::ProfileCreate { .. }
+        | IpcCommand::ProfileUpdate { .. }
+        | IpcCommand::ProfileDelete { .. }
+        | IpcCommand::AgentJournal { .. } => LEGACY_CONFIG_WRITE_TIMEOUTS,
+        IpcCommand::Reload { .. } => RELOAD_TIMEOUTS,
         _ => ORDINARY_COMMAND_TIMEOUTS,
+    }
+}
+
+/// `command` with the token `found` in the token file. A missing file
+/// refuses the command here — a plain error up-front is much friendlier
+/// than letting the daemon bounce us with "missing token" — except a
+/// `Reload`: the daemon admits one from its own uid while no admin token
+/// is set, so it decides.
+fn with_found_token(
+    command: IpcCommand,
+    found: std::io::Result<Option<String>>,
+) -> anyhow::Result<IpcCommand> {
+    match found {
+        Ok(Some(tok)) => Ok(command.with_token(Some(tok))),
+        Ok(None) if matches!(command, IpcCommand::Reload { .. }) => Ok(command),
+        Ok(None) => anyhow::bail!("{NO_TOKEN_FILE_MSG}"),
+        Err(e) => anyhow::bail!(
+            "could not read the token file at /var/lib/purge-warden/token: {e}. \
+             Run `warden token regenerate` to recreate it."
+        ),
     }
 }
 
 /// Internal timeout seam keeps tests short without changing the public
 /// fifteen-minute force-refresh contract.
-async fn send_command_with_timeouts(
+pub(crate) async fn send_command_with_timeouts(
     socket_path: &Path,
     command: &IpcCommand,
     timeouts: CommandTimeouts,
@@ -152,6 +240,19 @@ async fn send_command_with_timeouts(
     let command = match command.tier() {
         CommandTier::ReadOnly => command,
         CommandTier::Admin if is_local_node_lifecycle(&command) => command,
+        // The daemon admits the agent approval verbs from its own uid, so
+        // an agent-only host with no admin token can still approve.
+        CommandTier::Admin
+            if matches!(
+                command,
+                IpcCommand::AgentPending
+                    | IpcCommand::AgentApprove { .. }
+                    | IpcCommand::AgentReject { .. }
+                    | IpcCommand::AgentJournal { .. }
+            ) =>
+        {
+            command
+        }
         CommandTier::Mutating | CommandTier::Admin if command.token().is_some() => {
             // Caller already attached a token explicitly — do not override.
             // `warden token regenerate` relies on this: it must authenticate
@@ -160,19 +261,7 @@ async fn send_command_with_timeouts(
             // new plaintext that it is about to persist.
             command
         }
-        CommandTier::Mutating | CommandTier::Admin => {
-            // Auto-discover the token. If the file does not exist, refuse
-            // to send the command — a plain error up-front is much friendlier
-            // than letting the daemon bounce us with "missing token".
-            match load_token() {
-                Ok(Some(tok)) => command.with_token(Some(tok)),
-                Ok(None) => anyhow::bail!("{NO_TOKEN_FILE_MSG}"),
-                Err(e) => anyhow::bail!(
-                    "could not read the token file at /var/lib/purge-warden/token: {e}. \
-                     Run `warden token regenerate` to recreate it."
-                ),
-            }
-        }
+        CommandTier::Mutating | CommandTier::Admin => with_found_token(command, load_token())?,
     };
 
     // Serialize and enforce the complete post-auth envelope before opening a
@@ -190,26 +279,31 @@ async fn send_command_with_timeouts(
         .await
         .map_err(|_| anyhow::anyhow!("connection timeout"))??;
 
-    let (reader, mut writer) = stream.into_split();
-    write_command_line(&mut writer, &cmd_json, timeouts.write).await?;
+    let exchange = async {
+        let (reader, mut writer) = stream.into_split();
+        write_command_line(&mut writer, &cmd_json, timeouts.write).await?;
 
-    // Read response line
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    tokio::time::timeout(timeouts.read, reader.read_line(&mut line))
+        // Read response line
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        tokio::time::timeout(timeouts.read, reader.read_line(&mut line))
+            .await
+            .map_err(|_| anyhow::anyhow!("response timeout"))??;
+
+        if line.is_empty() {
+            anyhow::bail!("daemon closed connection without response");
+        }
+        if command.is_operator_rules()
+            && line.trim_end_matches(['\r', '\n']).len() > OPERATOR_RULES_MAX_BYTES
+        {
+            anyhow::bail!("operator-rules response exceeds the 60 KiB IPC limit");
+        }
+
+        Ok(serde_json::from_str::<IpcResponse>(line.trim())?)
+    };
+    let response = exchange
         .await
-        .map_err(|_| anyhow::anyhow!("response timeout"))??;
-
-    if line.is_empty() {
-        anyhow::bail!("daemon closed connection without response");
-    }
-    if command.is_operator_rules()
-        && line.trim_end_matches(['\r', '\n']).len() > OPERATOR_RULES_MAX_BYTES
-    {
-        anyhow::bail!("operator-rules response exceeds the 60 KiB IPC limit");
-    }
-
-    let response: IpcResponse = serde_json::from_str(line.trim())?;
+        .map_err(|error| lost_reply(&command, error))?;
     if matches!(&command, IpcCommand::QueryLogs { client_ips, .. } if !client_ips.is_empty())
         && matches!(
             &response,
@@ -338,6 +432,25 @@ mod tests {
         .expect("a command-sized line must not reach the deadline");
     }
 
+    #[test]
+    fn only_a_reload_goes_without_a_token_file_and_only_when_the_file_is_missing() {
+        let reload = IpcCommand::Reload { token: None };
+        assert_eq!(with_found_token(reload.clone(), Ok(None)).unwrap(), reload);
+        let found = with_found_token(reload.clone(), Ok(Some("t".into()))).unwrap();
+        assert_eq!(found.token(), Some("t"));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let refused = with_found_token(reload, Err(denied)).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("could not read the token file"),
+            "{refused}"
+        );
+        let shutdown = IpcCommand::Shutdown { token: None };
+        let refused = with_found_token(shutdown, Ok(None)).unwrap_err();
+        assert_eq!(refused.to_string(), NO_TOKEN_FILE_MSG);
+    }
+
     /// `send_command`'s rustdoc names a number; this is what makes the
     /// number true rather than aspirational.
     #[test]
@@ -387,6 +500,75 @@ mod tests {
             timeouts_for(&plan).read,
             OPERATOR_RULES_APPLY_RESPONSE_TIMEOUT
         );
+        assert_eq!(timeouts_for(&IpcCommand::Status).read, IPC_TIMEOUT);
+    }
+
+    /// The daemon may take its whole wait to answer a reload; the read
+    /// must outlast it, while connect and write stay short.
+    #[test]
+    fn reload_read_outlasts_the_daemon_wait() {
+        let timeouts = timeouts_for(&IpcCommand::Reload { token: None });
+        assert_eq!(timeouts.connect, IPC_TIMEOUT);
+        assert_eq!(timeouts.write, IPC_TIMEOUT);
+        assert_eq!(timeouts.read, RELOAD_OUTCOME_TIMEOUT + IPC_TIMEOUT);
+        assert_eq!(timeouts.read, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn legacy_config_writers_wait_past_the_lock_deadline() {
+        let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        let writers = [
+            IpcCommand::DeviceAdd {
+                client: Default::default(),
+                token: None,
+            },
+            IpcCommand::DeviceUpdate {
+                name: "laptop".into(),
+                patch: Default::default(),
+                token: None,
+            },
+            IpcCommand::DeviceRemove {
+                name: "laptop".into(),
+                token: None,
+            },
+            IpcCommand::DevicePromote {
+                ip,
+                name: "laptop".into(),
+                profile: "default".into(),
+                owner: None,
+                device_type: None,
+                department: None,
+                token: None,
+            },
+            IpcCommand::TrackingConfigUpdate {
+                patch: Default::default(),
+                token: None,
+            },
+            IpcCommand::ProfileCreate {
+                id: "kids".into(),
+                display_name: "Kids".into(),
+                token: None,
+            },
+            IpcCommand::ProfileUpdate {
+                id: "kids".into(),
+                patch: Default::default(),
+                token: None,
+            },
+            IpcCommand::ProfileDelete {
+                id: "kids".into(),
+                token: None,
+            },
+        ];
+        for command in &writers {
+            let timeouts = timeouts_for(command);
+            assert!(timeouts.read > LOCK_DEADLINE, "{command:?}");
+            assert_eq!(timeouts.read, LOCK_DEADLINE + Duration::from_secs(15));
+            assert_eq!(timeouts.connect, IPC_TIMEOUT, "{command:?}");
+            assert_eq!(timeouts.write, IPC_TIMEOUT, "{command:?}");
+        }
+        // Each journal page waits for the same lock.
+        let journal = timeouts_for(&IpcCommand::AgentJournal { before: None });
+        assert_eq!(journal.read, LOCK_DEADLINE + Duration::from_secs(15));
         assert_eq!(timeouts_for(&IpcCommand::Status).read, IPC_TIMEOUT);
     }
 
@@ -448,6 +630,79 @@ mod tests {
         ordinary_server.await.unwrap();
     }
 
+    /// Serve one connection: read the request line or not, then close it.
+    async fn send_to_closing_peer(command: IpcCommand, read_first: bool) -> anyhow::Error {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("closing.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            if read_first {
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).await.unwrap();
+                assert!(line.ends_with('\n'), "{line:?}");
+            }
+        });
+        let timeouts = CommandTimeouts {
+            connect: Duration::from_secs(1),
+            write: Duration::from_secs(1),
+            read: Duration::from_secs(1),
+        };
+        let err = send_command_with_timeouts(&socket, &command, timeouts)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        err
+    }
+
+    fn refresh() -> IpcCommand {
+        IpcCommand::ForceListRefresh {
+            token: Some("test".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_the_daemon_closed_unread_is_not_a_lost_reply() {
+        let err = send_to_closing_peer(refresh(), false).await;
+        let kind = err.downcast_ref::<std::io::Error>().map(|io| io.kind());
+        assert!(
+            matches!(
+                kind,
+                Some(std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)
+            ),
+            "{err:#}"
+        );
+        assert!(!reply_lost(&err), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_missing_after_the_daemon_read_the_request_is_lost() {
+        let err = send_to_closing_peer(refresh(), true).await;
+        assert!(reply_lost(&err), "{err:#}");
+        assert!(
+            err.to_string().starts_with(
+                "daemon closed connection without response; the daemon may have received the request"
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_socket_is_not_a_lost_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = send_command(&dir.path().join("missing.sock"), &refresh())
+            .await
+            .unwrap_err();
+        assert!(!reply_lost(&err), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_read_only_command_keeps_the_plain_transport_error() {
+        let err = send_to_closing_peer(IpcCommand::Status, true).await;
+        assert!(!reply_lost(&err), "{err:#}");
+        assert_eq!(err.to_string(), "daemon closed connection without response");
+    }
+
     #[tokio::test]
     async fn client_send_status() {
         let state = Arc::new(test_state());
@@ -484,6 +739,7 @@ mod tests {
             &sock_path,
             &IpcCommand::Query {
                 domain: "example.com".into(),
+                client_ip: None,
             },
         )
         .await
@@ -494,6 +750,7 @@ mod tests {
                 domain,
                 blocked,
                 blocked_by,
+                resolution,
             } => {
                 assert_eq!(domain, "example.com");
                 assert!(blocked, "a missing resolver must fail closed");
@@ -501,6 +758,7 @@ mod tests {
                     blocked_by.is_none(),
                     "a missing resolver has no policy attribution"
                 );
+                assert!(resolution.is_none(), "no client was named");
             }
             other => panic!("unexpected response: {other:?}"),
         }
@@ -546,6 +804,7 @@ mod tests {
             filter: Arc::new(FilterEngine::new()),
             cache: DnsCache::new(&cache_config),
             profiles: None,
+            query_load: Default::default(),
             stats: None,
             listen_addr: "127.0.0.1:15353".into(),
             upstream_mode: "plain".into(),
@@ -566,7 +825,7 @@ mod tests {
             local_records_hits: None,
             log_ring: None,
             notification_tx: None,
-            list_labels: Arc::new(vec![None; 64]),
+            list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
             list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::ipc::socket_server::ListManagerEndpoint::EmptyStable,
             )),
@@ -577,6 +836,9 @@ mod tests {
             cluster_observe: None,
             #[cfg(feature = "cluster")]
             node_controller: None,
+            mcp: None,
+            dns_allow_from: None,
+            audit: None,
         }
     }
 }

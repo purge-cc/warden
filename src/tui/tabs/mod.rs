@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod custom_lists;
 pub mod dashboard;
 pub mod devices;
@@ -231,6 +232,7 @@ mod scroll_persistence_tests {
             hourly_queries: Vec::new(),
             hourly_blocked: None,
             unfiltered: false,
+            mac_drop: None,
         }
     }
 

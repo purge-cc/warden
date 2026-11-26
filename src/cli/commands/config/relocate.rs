@@ -19,7 +19,9 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{ensure, Context};
 
+use crate::cli::commands::audit_emit::{current_uid, persist_cli_mutation_audit};
 use crate::cli::exit_codes;
+use crate::config::audit::{self, AuditEvent, AuditRecord, AuditResult};
 use crate::config::loader::{self, EditorGuardedLoadFailure};
 use crate::config::policy_revision::{self, PolicyMemberKind, PolicyMemberState};
 use crate::config::relocate_receipt::{
@@ -54,7 +56,13 @@ const CLUSTER_STORES: [&str; 6] = [
     ".warden-node-control",
 ];
 /// Top-level names that hold node state and never move with the config set.
-const STATE_NAMES: [&str; 4] = ["logs", "audit", "data", "backups"];
+const STATE_NAMES: [&str; 5] = [
+    "logs",
+    "audit",
+    "data",
+    "backups",
+    crate::config::last_good::DIR_NAME,
+];
 
 /// Where relocate acts. Production uses the fixed system paths.
 pub(crate) struct Layout {
@@ -215,6 +223,24 @@ fn invoker_refusal(explicit_config: bool, euid: u32) -> Option<Refusal> {
 pub(crate) fn relocate(layout: &Layout, options: Options) -> anyhow::Result<Outcome> {
     let mut outcome = relocate_locked(layout, options)?;
     if let Some(root) = outcome.relabel.take() {
+        let master = root.join(MASTER);
+        let source = if root == layout.etc {
+            &layout.legacy
+        } else {
+            &layout.etc
+        };
+        // A relocate renames, so the master's bytes and hash do not change.
+        let hash = audit::hash_file(&master).ok();
+        persist_cli_mutation_audit(&master, || {
+            AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+                .with_uid(current_uid())
+                .with_action("config.relocate")
+                .with_fields_before(source.join(MASTER).display().to_string())
+                .with_fields_after(master.display().to_string())
+                .with_files([&master])
+                .with_pre_hash(hash.clone())
+                .with_post_hash(hash)
+        });
         relabel(&root, &layout.search_path, &mut outcome);
     }
     Ok(outcome)
@@ -830,7 +856,7 @@ fn known_name(direction: Direction, name: &OsStr) -> bool {
         return true;
     }
     match direction {
-        Direction::Forward => write_lock::reserved_component(name) || name == ".warden-tui-uor",
+        Direction::Forward => write_lock::reserved_component(name),
         Direction::Reverse => {
             name == WRITE_LOCK_FILE
                 || name == policy_transaction::STORE_DIR_NAME

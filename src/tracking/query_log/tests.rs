@@ -37,7 +37,7 @@ fn entry_without_client_name() {
 
 #[test]
 fn entry_with_cname_chain_via_round_trips() {
-    // §4.5 Sprint 2/2: a CNAME chain block populates
+    // §4.5 an earlier release: a CNAME chain block populates
     // `cname_chain_via` with the offending hop. The TUI Query Log
     // renders this as `qname → offending` plus a `[CNAME]` badge.
     let mut entry = sample_entry("apex.example.com", true);
@@ -98,7 +98,7 @@ fn resolved_query_log_path_joins_relative_against_config_dir() {
 
 #[test]
 fn resolved_query_log_path_redirects_etc_master_to_var_lib() {
-    // Preserves the Sprint 34 state-dir redirection so the reader
+    // Preserves the an earlier release state-dir redirection so the reader
     // looks where the writer actually writes on an FHS v1 install.
     let out = resolved_query_log_path(
         Path::new("./query.log"),
@@ -109,7 +109,7 @@ fn resolved_query_log_path_redirects_etc_master_to_var_lib() {
 
 #[test]
 fn resolved_query_log_path_strips_embedded_curdir() {
-    // Sprint 39: the legacy join of `./query.log` onto the state
+    // an earlier release: the legacy join of `./query.log` onto the state
     // dir leaked a `./` component into the final path, producing
     // cosmetically ugly log lines like
     // `/var/lib/purge-warden/./query.log`. The helper now
@@ -144,7 +144,7 @@ fn resolved_query_log_path_ignores_daemon_cwd() {
     assert!(!out.starts_with(std::env::current_dir().unwrap_or_default()));
 }
 
-// ── Sprint 38 QLP2: daily rotation + backstop + prune ────
+// ── an earlier release: daily rotation + backstop + prune ────
 
 fn ymd(y: i32, m: u8, d: u8) -> time::Date {
     time::Date::from_calendar_date(y, time::Month::try_from(m).unwrap(), d).unwrap()
@@ -268,7 +268,7 @@ fn prune_old_files_deletes_beyond_retention() {
     }
     std::fs::write(&log_path, "current\n").unwrap();
 
-    prune_old_files(&log_path, 3);
+    prune_old_files(&log_path, 3, &mut false);
 
     let kept: Vec<String> = std::fs::read_dir(dir.path())
         .unwrap()
@@ -302,8 +302,11 @@ fn prune_old_files_ignores_unrecognised_siblings() {
     // use a distant past so it falls outside any plausible
     // retention window.
     std::fs::write(dir.path().join("query.log.2000-01-01"), "ancient\n").unwrap();
+    // A recent file, so the pass counts as a normal one.
+    let today = time::OffsetDateTime::now_utc().date();
+    std::fs::write(daily_path(&log_path, today, None), "recent\n").unwrap();
 
-    prune_old_files(&log_path, 7);
+    prune_old_files(&log_path, 7, &mut false);
 
     assert!(dir.path().join("query.log.backup").exists());
     assert!(dir.path().join("query.log.save").exists());
@@ -312,6 +315,93 @@ fn prune_old_files_ignores_unrecognised_siblings() {
         !dir.path().join("query.log.2000-01-01").exists(),
         "old dated file pruned"
     );
+}
+
+/// Only `query.log.DATE` and `query.log.DATE.N` are log files. A snapshot
+/// named after a date is the operator's: a prune past retention leaves it.
+#[test]
+fn prune_leaves_a_snapshot_named_after_a_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("query.log");
+    let today = time::OffsetDateTime::now_utc().date();
+    std::fs::write(daily_path(&log_path, today, None), "recent\n").unwrap();
+    let snapshots = [
+        "query.log.2000-01-01.tar.gz",
+        "query.log.2000-01-01.gz",
+        "query.log.2000-01-01.1.gz",
+        "query.log.2000-01-01.+1",
+        "query.log.2000-01-01.",
+    ];
+    let logs = ["query.log.2000-01-01", "query.log.2000-01-01.2"];
+    for name in snapshots.iter().chain(&logs) {
+        std::fs::write(dir.path().join(name), "old\n").unwrap();
+    }
+
+    prune_old_files(&log_path, 7, &mut false);
+
+    for name in snapshots {
+        assert!(dir.path().join(name).exists(), "{name} was deleted");
+    }
+    for name in logs {
+        assert!(!dir.path().join(name).exists(), "{name} was kept");
+    }
+}
+
+/// Counts WARN events, so a test can pin how often a line is logged.
+struct WarnCount(Arc<AtomicU64>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCount {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn warnings_during(run: impl FnOnce()) -> u64 {
+    use tracing_subscriber::layer::SubscriberExt;
+    let count = Arc::new(AtomicU64::new(0));
+    let subscriber = tracing_subscriber::registry().with(WarnCount(Arc::clone(&count)));
+    tracing::subscriber::with_default(subscriber, run);
+    count.load(Ordering::Relaxed)
+}
+
+/// A clock that jumps past retention puts every dated file behind the
+/// cutoff at once. The pass then deletes nothing and says so once.
+#[test]
+fn a_pass_that_would_delete_every_dated_file_is_skipped_and_logged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("query.log");
+    let today = time::OffsetDateTime::now_utc().date();
+    let day = |age: i64| daily_path(&log_path, today - time::Duration::days(age), None);
+    std::fs::write(day(30), "old\n").unwrap();
+    std::fs::write(day(8), "newest\n").unwrap();
+
+    let mut held = false;
+    let warnings = warnings_during(|| {
+        prune_old_files(&log_path, 7, &mut held);
+        prune_old_files(&log_path, 7, &mut held);
+    });
+    assert!(day(30).exists() && day(8).exists(), "nothing deleted");
+    assert_eq!(warnings, 1, "one line for one episode");
+
+    // A file exactly `retention_days` old is not past it: the pass runs,
+    // and only then is the next episode worth a line of its own.
+    std::fs::write(day(7), "kept\n").unwrap();
+    prune_old_files(&log_path, 7, &mut held);
+    assert!(
+        !day(30).exists() && !day(8).exists(),
+        "a normal pass prunes"
+    );
+    assert!(day(7).exists(), "the boundary file stays");
+    std::fs::remove_file(day(7)).unwrap();
+    std::fs::write(day(9), "stale\n").unwrap();
+    let warnings = warnings_during(|| prune_old_files(&log_path, 7, &mut held));
+    assert_eq!(warnings, 1, "a new episode logs again");
 }
 
 #[test]
@@ -563,7 +653,7 @@ fn the_unpaged_wrapper_still_matches_a_cursorless_page() {
     write_paging_file(&log_path, "p", 60);
     write_paging_file(&dir.path().join("query.log.2026-04-07"), "s", 60);
 
-    let (legacy, state) = read_log_entries_with_state(&log_path, 75, None, false, None, 7, None);
+    let (legacy, state, _) = read_log_entries_with_state(&log_path, 75, None, false, None, 7, None);
     let page = read_log_page(&log_path, 75, &QueryLogFilters::default(), 7, None);
     assert_eq!(domains_of(&legacy), domains_of(&page.entries));
     assert_eq!(state, page.file_state);
@@ -730,7 +820,7 @@ fn an_unparseable_cidr_installs_no_subnet_predicate() {
     ));
 }
 
-// ── Sprint 38 QLP4: tail reader + rotated-file reader ────
+// ── an earlier release: tail reader + rotated-file reader ────
 
 fn write_entries(path: &Path, domains: &[(&str, bool)]) {
     let mut content = String::new();
@@ -817,6 +907,30 @@ fn tail_reader_applies_filters_before_limit() {
     assert!(blocked.iter().all(|e| e.result == "BLOCKED"));
 }
 
+/// The read filter keeps what `log_mode = blocked_only` keeps.
+#[test]
+fn blocked_only_keeps_blocks_and_security_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("query.log");
+    let mut content = String::new();
+    for result in [
+        "ALLOWED", "BLOCKED", "FAILED", "REFUSED", "RRL_DROP", "RRL_SLIP",
+    ] {
+        let entry = QueryLogEntry {
+            result: result.into(),
+            ..sample_entry("x.example", false)
+        };
+        content.push_str(&serde_json::to_string(&entry).unwrap());
+        content.push('\n');
+    }
+    std::fs::write(&log_path, content).unwrap();
+
+    let (kept, _) = read_log_entries_tail(&log_path, 10, None, true, None, None);
+    let mut results: Vec<&str> = kept.iter().map(|e| e.result.as_str()).collect();
+    results.sort_unstable();
+    assert_eq!(results, ["BLOCKED", "REFUSED", "RRL_DROP"]);
+}
+
 #[test]
 fn rotated_reader_fills_across_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -849,7 +963,8 @@ fn rotated_reader_fills_across_files() {
     }
     write_entries(&yesterday_path, &y_events);
 
-    let (entries, state) = read_log_entries_with_state(&log_path, 12, None, false, None, 7, None);
+    let (entries, state, _) =
+        read_log_entries_with_state(&log_path, 12, None, false, None, 7, None);
     assert!(matches!(state, crate::ipc::protocol::QueryLogFileState::Ok));
     assert_eq!(entries.len(), 12);
     // 5 from current (newest-first), then 7 from yesterday.
@@ -878,7 +993,7 @@ fn rotated_reader_respects_retention_cap() {
         );
     }
 
-    let (entries, _state) =
+    let (entries, _state, _) =
         read_log_entries_with_state(&log_path, 1000, None, false, None, 7, None);
     assert_eq!(
         entries.len(),
@@ -891,7 +1006,8 @@ fn rotated_reader_respects_retention_cap() {
 fn rotated_reader_returns_missing_when_all_absent() {
     let dir = tempfile::tempdir().unwrap();
     let log_path = dir.path().join("query.log");
-    let (entries, state) = read_log_entries_with_state(&log_path, 10, None, false, None, 7, None);
+    let (entries, state, _) =
+        read_log_entries_with_state(&log_path, 10, None, false, None, 7, None);
     assert!(entries.is_empty());
     assert!(matches!(
         state,
@@ -899,7 +1015,7 @@ fn rotated_reader_returns_missing_when_all_absent() {
     ));
 }
 
-// ── Sprint 38 QLP6: legacy rotation migration ────────────
+// ── an earlier release: legacy rotation migration ────────────
 
 /// Set the mtime of a file to a target UTC date (noon UTC). Uses
 /// a shell-friendly invocation of `touch -t` so the test works
@@ -1014,10 +1130,10 @@ fn migrate_legacy_rotated_files_ignores_unrelated_siblings() {
     assert!(dir.path().join("logs.tar.gz").exists());
 }
 
-// ── Sprint 41: client substring + since cutoff ────────────
+// ── an earlier release: client substring + since cutoff ────────────
 
 /// Build an entry with a specific UTC timestamp offset (seconds from
-/// "now") for the Sprint 41 cutoff tests. Positive `age_secs` = older.
+/// "now") for the an earlier release cutoff tests. Positive `age_secs` = older.
 fn entry_at_age(domain: &str, age_secs: i64, client_name: Option<&str>) -> QueryLogEntry {
     let ts_epoch = time::OffsetDateTime::now_utc().unix_timestamp() - age_secs;
     let ts = time::OffsetDateTime::from_unix_timestamp(ts_epoch).unwrap();
@@ -1059,7 +1175,7 @@ fn client_filter_substring_matches_partial_name() {
     ));
 }
 
-/// Domains are lowercased at ingestion (CLAUDE.md rule 3), so before this
+/// Domains are lowercased at ingestion (the project rules rule 3), so before this
 /// fix a capital letter in the domain filter could never match anything —
 /// the filter did not merely inconvenience the operator, it contradicted a
 /// house rule and returned zero rows permanently.
@@ -1151,7 +1267,7 @@ fn parse_timestamp_epoch_round_trips() {
     assert_eq!(parsed_back.hour(), 15);
     assert!(parse_timestamp_epoch("not-a-timestamp").is_none());
 
-    // query-log-02 (rev-2606): the writer formats RFC 3339 with
+    // query-log-02 (an internal review): the writer formats RFC 3339 with
     // fractional seconds (production lines look like
     // `...:57.745067301Z`). The reader must accept that shape and
     // floor to whole seconds — the pre-fix hand-rolled `[second]Z`
@@ -1163,7 +1279,7 @@ fn parse_timestamp_epoch_round_trips() {
     assert_eq!(sub, whole, "subsecond timestamp floors to the same epoch");
 }
 
-/// query-log-02 (rev-2606): the `since` cutoff must filter the
+/// query-log-02 (an internal review): the `since` cutoff must filter the
 /// nanosecond-precision timestamps the writer actually emits. Every
 /// other fixture in this module is second-precision — the one shape
 /// production never writes — which is exactly what let the bug ship:
@@ -1201,7 +1317,7 @@ fn classify_line_cutoff_filters_subsecond_production_timestamps() {
     assert_eq!(entries[0].domain, "new.example");
 }
 
-/// rev-2606 style roundup: `dated_siblings_newest_first` must window
+/// an internal review style roundup: `dated_siblings_newest_first` must window
 /// by distinct DATE, not file count. A busy day with a size-backstop
 /// sibling must not consume an extra day-slot and shrink the window.
 #[test]
@@ -1233,6 +1349,271 @@ fn dated_siblings_window_by_distinct_date_not_file_count() {
     assert!(
         !names.contains(&"query.log.2026-06-08".to_string()),
         "third date is outside the 2-day window: {names:?}"
+    );
+}
+
+/// Set a file's mtime, so a test states the order the writer left the
+/// files in instead of depending on how fast it wrote them.
+fn set_mtime_secs(path: &Path, secs: u64) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+fn sibling_names(primary: &Path, retention_days: u32) -> Vec<String> {
+    dated_siblings_newest_first(primary, retention_days)
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The reader walks what the prune owns: a size file, never a snapshot
+/// named after a date.
+#[test]
+fn the_reader_walks_a_size_file_and_skips_a_snapshot_named_after_a_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = dir.path().join("query.log");
+    let size_file = dir.path().join("query.log.2026-06-10.1");
+    let snapshot = dir.path().join("query.log.2026-06-10.tar.gz");
+    write_raw_entries(&primary, &[entry_at_age("current.example", 60, None)]);
+    write_raw_entries(&size_file, &[entry_at_age("size.example", 90, None)]);
+    write_raw_entries(&snapshot, &[entry_at_age("snapshot.example", 120, None)]);
+
+    assert_eq!(sibling_names(&primary, 7), ["query.log.2026-06-10.1"]);
+    let page = read_log_page(&primary, 10, &QueryLogFilters::default(), 7, None);
+    let mut domains = domains_of(&page.entries);
+    domains.sort();
+    assert_eq!(domains, ["current.example", "size.example"]);
+}
+
+/// Files of one date walk by age, not by suffix. `query.log.D` holds the
+/// newest part of D and sorts below every size file by suffix alone, and
+/// a collision file is newer still, so no suffix rule gives this order.
+#[test]
+fn dated_siblings_of_one_date_walk_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = dir.path().join("query.log");
+    write_paging_file(&primary, "live", 1);
+    // Oldest to newest, as the writer leaves them.
+    let written = [
+        ("query.log.2026-06-09", "older-date"),
+        ("query.log.2026-06-10.1", "size-1"),
+        ("query.log.2026-06-10.2", "size-2"),
+        ("query.log.2026-06-10", "midnight"),
+        ("query.log.2026-06-10.3", "collision"),
+    ];
+    for (age, (name, prefix)) in written.iter().enumerate() {
+        let file = dir.path().join(name);
+        write_paging_file(&file, prefix, 2);
+        set_mtime_secs(&file, 1_000 + age as u64);
+    }
+
+    assert_eq!(
+        sibling_names(&primary, 7),
+        [
+            "query.log.2026-06-10.3",
+            "query.log.2026-06-10",
+            "query.log.2026-06-10.2",
+            "query.log.2026-06-10.1",
+            "query.log.2026-06-09",
+        ]
+    );
+
+    // A page across midnight is the newest rows, in order: the size files
+    // wait for a later page.
+    let page = read_log_page(&primary, 5, &QueryLogFilters::default(), 7, None);
+    let newest = [
+        ("live", 0),
+        ("collision", 1),
+        ("collision", 0),
+        ("midnight", 1),
+        ("midnight", 0),
+    ]
+    .map(|(prefix, i)| paging_domain(prefix, i));
+    assert_eq!(domains_of(&page.entries), newest);
+
+    // On equal mtimes, after a copy that did not keep them, the suffix
+    // still gives one order.
+    for (name, _) in written {
+        set_mtime_secs(&dir.path().join(name), 1_000);
+    }
+    assert_eq!(
+        sibling_names(&primary, 7),
+        [
+            "query.log.2026-06-10.3",
+            "query.log.2026-06-10.2",
+            "query.log.2026-06-10.1",
+            "query.log.2026-06-10",
+            "query.log.2026-06-09",
+        ]
+    );
+}
+
+/// Two days of traffic with the size backstop deleting the start of
+/// each: the page reports the first row still kept, whatever it returns.
+#[test]
+fn oldest_kept_is_the_first_row_of_the_oldest_file_the_reader_can_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("query.log");
+    let (first_day, second_day) = (ymd(2026, 6, 9), ymd(2026, 6, 10));
+    let stamp = |part: u32| format!("2026-06-09T12:{part:02}:00Z");
+    // One stretch of traffic, as `query.log` holds it before a rotation.
+    let write_part = |part: u32| {
+        let mut entry = sample_entry(&paging_domain("part", part), false);
+        entry.timestamp = stamp(part);
+        let mut later = sample_entry(&paging_domain("later", part), false);
+        later.timestamp = format!("{}.5Z", stamp(part).trim_end_matches('Z'));
+        write_raw_entries(&log_path, &[entry, later]);
+        set_mtime_secs(&log_path, 1_000 + u64::from(part));
+    };
+    // Two size files a day, so each third rotation deletes the oldest.
+    for part in 0..3 {
+        write_part(part);
+        rotate_on_size_backstop(&log_path, first_day, 2);
+    }
+    write_part(3);
+    rotate_daily(&log_path, first_day);
+    for part in 4..7 {
+        write_part(part);
+        rotate_on_size_backstop(&log_path, second_day, 2);
+    }
+    write_part(7);
+    rotate_daily(&log_path, second_day);
+    write_part(8);
+
+    let all = QueryLogFilters::default();
+    let page = read_log_page(&log_path, 1000, &all, 7, None);
+    let domains = domains_of(&page.entries);
+    assert!(
+        !domains.contains(&paging_domain("part", 0))
+            && !domains.contains(&paging_domain("part", 4)),
+        "the backstop deleted both days' first parts: {domains:?}"
+    );
+    assert_eq!(
+        domains.last(),
+        Some(&paging_domain("part", 1)),
+        "part 1 is the first row kept"
+    );
+    assert_eq!(page.oldest_kept, Some(stamp(1)));
+
+    // What the page returns does not move it: not a small limit, not a
+    // cutoff that keeps the walk off the older files.
+    let page = read_log_page(&log_path, 1, &all, 7, None);
+    assert_eq!(page.oldest_kept, Some(stamp(1)));
+    let (_, _, unpaged) = read_log_entries_with_state(&log_path, 1, None, false, None, 7, None);
+    assert_eq!(unpaged, Some(stamp(1)));
+    let today = QueryLogFilters::new(
+        None,
+        false,
+        None,
+        Some(parse_timestamp_epoch("2026-06-11T00:00:00Z").unwrap()),
+    );
+    let page = read_log_page(&log_path, 10, &today, 7, None);
+    assert_eq!(page.oldest_kept, Some(stamp(1)));
+
+    // A date past the read window is on disk, but no reader can see it.
+    let page = read_log_page(&log_path, 1000, &all, 1, None);
+    assert_eq!(page.oldest_kept, Some(stamp(5)));
+}
+
+/// An oldest file with no usable row gives way to the next newer one. A
+/// damaged first line does not, when a row follows it.
+/// One row of `age` seconds in `path`, returned as its timestamp.
+fn row_at_age(path: &Path, age: i64) -> String {
+    let entry = entry_at_age("row.example", age, None);
+    write_raw_entries(path, std::slice::from_ref(&entry));
+    entry.timestamp
+}
+
+/// The size rotation deletes only once every suffix of a date is used, so
+/// the top suffix marks a date that lost its start, and `.1` is what is left.
+#[test]
+fn rows_cut_before_is_the_first_row_of_the_newest_date_at_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = dir.path().join("query.log");
+    row_at_age(&primary, 60);
+    let today = time::OffsetDateTime::now_utc().date();
+    let day = |days| today - time::Duration::days(days);
+    let file = |days, index| daily_path(&primary, day(days), index);
+
+    // Oldest first, as the rotation leaves them: two dates at the cap.
+    row_at_age(&file(3, Some(1)), 400);
+    row_at_age(&file(3, Some(3)), 390);
+    let yesterday_first = row_at_age(&file(2, Some(1)), 300);
+    row_at_age(&file(2, Some(2)), 290);
+    row_at_age(&file(2, Some(3)), 280);
+    // A newer date below the cap does not hide it.
+    row_at_age(&file(1, None), 200);
+    row_at_age(&file(1, Some(1)), 190);
+    assert_eq!(
+        rows_cut_before(&primary, 7, 3),
+        Some(yesterday_first),
+        "the newest date at the cap gives its `.1`"
+    );
+
+    // Today can be the date at the cap.
+    let today_first = row_at_age(&file(0, Some(1)), 100);
+    row_at_age(&file(0, Some(3)), 90);
+    assert_eq!(rows_cut_before(&primary, 7, 3), Some(today_first));
+}
+
+#[test]
+fn rows_cut_before_is_none_with_no_date_at_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = dir.path().join("query.log");
+    row_at_age(&primary, 60);
+    assert_eq!(rows_cut_before(&primary, 7, 3), None, "no sibling at all");
+
+    let today = time::OffsetDateTime::now_utc().date();
+    row_at_age(&daily_path(&primary, today, None), 100);
+    row_at_age(&daily_path(&primary, today, Some(1)), 90);
+    row_at_age(&daily_path(&primary, today, Some(2)), 80);
+    assert_eq!(rows_cut_before(&primary, 7, 3), None, "below the cap");
+
+    // Without a size limit nothing is deleted, and a file with no suffix
+    // is no mark.
+    assert_eq!(rows_cut_before(&primary, 7, 0), None, "no size limit");
+}
+
+#[test]
+fn oldest_kept_skips_what_holds_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("query.log");
+    let all = QueryLogFilters::default();
+    let oldest = || read_log_page(&log_path, 10, &all, 7, None).oldest_kept;
+    assert_eq!(oldest(), None, "no file, no time");
+
+    let row = |ts: &str| {
+        let mut entry = sample_entry("row.example", false);
+        entry.timestamp = ts.into();
+        serde_json::to_string(&entry).unwrap()
+    };
+    std::fs::write(&log_path, row("2026-06-11T00:00:00Z") + "\n").unwrap();
+    assert_eq!(
+        oldest().as_deref(),
+        Some("2026-06-11T00:00:00Z"),
+        "the live file alone"
+    );
+
+    let damaged = format!("{{\"torn\n{}\n", row("2026-06-10T00:00:00Z"));
+    std::fs::write(dir.path().join("query.log.2026-06-10"), damaged).unwrap();
+    assert_eq!(
+        oldest().as_deref(),
+        Some("2026-06-10T00:00:00Z"),
+        "the row after a damaged line"
+    );
+
+    // Neither an empty file nor a row with a time no one can compare.
+    std::fs::write(dir.path().join("query.log.2026-06-09"), "").unwrap();
+    let no_time = row("yesterday") + "\n";
+    std::fs::write(dir.path().join("query.log.2026-06-08"), no_time).unwrap();
+    assert_eq!(
+        oldest().as_deref(),
+        Some("2026-06-10T00:00:00Z"),
+        "older files with no usable row"
     );
 }
 
@@ -1269,6 +1650,24 @@ fn since_cutoff_none_means_no_cutoff() {
     );
     let (entries, _) = read_log_entries_tail(&log_path, 10, None, false, None, None);
     assert_eq!(entries.len(), 2);
+}
+
+#[test]
+fn a_line_with_an_unreadable_time_is_dropped_under_a_cutoff_and_kept_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("query.log");
+    let mut bad = sample_entry("bad-time.example", false);
+    bad.timestamp = "not-a-timestamp".into();
+    write_raw_entries(&log_path, &[bad, entry_at_age("good.example", 60, None)]);
+
+    let cutoff = time::OffsetDateTime::now_utc().unix_timestamp() - 3_600;
+    let (entries, _) = read_log_entries_tail(&log_path, 10, None, false, None, Some(cutoff));
+    let domains: Vec<_> = entries.iter().map(|e| e.domain.as_str()).collect();
+    assert_eq!(domains, ["good.example"]);
+
+    let (entries, _) = read_log_entries_tail(&log_path, 10, None, false, None, None);
+    let domains: Vec<_> = entries.iter().map(|e| e.domain.as_str()).collect();
+    assert_eq!(domains, ["good.example", "bad-time.example"]);
 }
 
 #[test]

@@ -6,6 +6,8 @@ fn bucket(timestamp: u64, queries: u64, blocked: u64) -> TimeBucketDto {
         queries,
         blocked,
         cache_hits: 0,
+        failed: 0,
+        refused: 0,
     }
 }
 
@@ -74,6 +76,44 @@ fn block_rate_keeps_unavailable_no_queries_and_real_zero_percent_distinct() {
     assert!(text(&no_queries).contains("0/0"));
     assert!(!text(&no_queries).contains("0.0%"));
     assert!(text(&zero_percent).contains("0.0%"));
+}
+
+#[test]
+fn a_security_refusal_leaves_the_rolling_block_rate() {
+    let storm = TimeBucketDto {
+        refused: 90,
+        ..bucket(20 * HOUR_SECS, 100, 92)
+    };
+    let window = rolling_block_window(&[storm], 20 * HOUR_SECS + 60, "1h", 1);
+    assert_eq!((window.blocked, window.queries), (2, 10));
+}
+
+#[test]
+fn the_block_rate_card_counts_the_refusals_of_the_last_24h_when_there_are_any() {
+    let anchor = 100 * HOUR_SECS + 1_800;
+    let refusals = |hours_ago: u64, refused: u64| TimeBucketDto {
+        refused,
+        ..bucket(anchor - hours_ago * HOUR_SECS, refused, refused)
+    };
+    let render = |buckets: Vec<TimeBucketDto>, height: u16| {
+        let mut app = App::new();
+        app.tracking.hourly = buckets;
+        let area = Rect::new(0, 0, 40, height);
+        let mut buf = Buffer::empty(area);
+        render_block_rate(&mut buf, area, &app, anchor);
+        (0..height)
+            .map(|y| line_text(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let storm = vec![refusals(0, 90), refusals(23, 9), refusals(24, 500)];
+    let card = render(storm.clone(), 13);
+    assert!(card.contains("refused 24h: 99 (security)"), "{card}");
+    assert!(!render(storm, 12).contains("refused"));
+
+    assert!(!render(vec![bucket(anchor, 100, 20)], 13).contains("refused"));
+    assert!(!render(vec![refusals(24, 500)], 13).contains("refused"));
 }
 
 #[test]

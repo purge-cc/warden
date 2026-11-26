@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use crate::config::journal::{JournalCursor, JournalPage};
 use crate::ipc::protocol::{DeviceViewDto, LocalRecordsHitEntry, QueryLogRequest};
 use crate::lists::status::BlocklistStatusDto;
 use crate::tracking::log_ring::LogLevel;
@@ -34,6 +35,8 @@ pub(crate) enum ReadResource {
     OperatorCatalog,
     OperatorRules,
     OperatorRuleCounts,
+    AgentPending,
+    AgentJournal,
     #[cfg(feature = "cluster")]
     ClusterStatus,
     #[cfg(feature = "cluster")]
@@ -54,6 +57,8 @@ impl ReadResource {
         Self::OperatorCatalog,
         Self::OperatorRules,
         Self::OperatorRuleCounts,
+        Self::AgentPending,
+        Self::AgentJournal,
         #[cfg(feature = "cluster")]
         Self::ClusterStatus,
         #[cfg(feature = "cluster")]
@@ -96,6 +101,11 @@ pub(crate) enum ReadRequest {
         /// inventory snapshot.
         lists: Vec<(String, String, String)>,
     },
+    AgentPending,
+    /// The agent entries older than `before`; `None` is the newest page.
+    AgentJournal {
+        before: Option<JournalCursor>,
+    },
     #[cfg(feature = "cluster")]
     ClusterStatus,
     #[cfg(feature = "cluster")]
@@ -117,6 +127,8 @@ impl ReadRequest {
             Self::OperatorCatalog => ReadResource::OperatorCatalog,
             Self::OperatorRules { .. } => ReadResource::OperatorRules,
             Self::OperatorRuleCounts { .. } => ReadResource::OperatorRuleCounts,
+            Self::AgentPending => ReadResource::AgentPending,
+            Self::AgentJournal { .. } => ReadResource::AgentJournal,
             #[cfg(feature = "cluster")]
             Self::ClusterStatus => ReadResource::ClusterStatus,
             #[cfg(feature = "cluster")]
@@ -187,6 +199,7 @@ impl ReadRequest {
             (Self::OperatorRuleCounts { lists: a }, Self::OperatorRuleCounts { lists: b }) => {
                 a == b
             }
+            (Self::AgentJournal { before: a }, Self::AgentJournal { before: b }) => a == b,
             _ => self.resource() == other.resource(),
         }
     }
@@ -259,6 +272,16 @@ impl ReadRequest {
                 .map(ReadValue::OperatorRuleCounts)
                 .map_err(|error| error.to_string());
             }
+            Self::AgentPending => poller
+                .fetch_agent_pending()
+                .await
+                .map(Box::new)
+                .map(ReadValue::AgentPending),
+            Self::AgentJournal { before } => poller
+                .fetch_agent_journal(before)
+                .await
+                .map(Box::new)
+                .map(ReadValue::AgentJournal),
             #[cfg(feature = "cluster")]
             Self::ClusterStatus => poller
                 .fetch_cluster_status()
@@ -294,6 +317,8 @@ pub(crate) enum ReadValue {
     OperatorCatalog(Box<super::operator_policy::PolicyCatalog>),
     OperatorRules(super::operator_policy::PolicyRules),
     OperatorRuleCounts(Vec<super::operator_policy::PolicyRuleCounts>),
+    AgentPending(Box<super::agent_state::AgentPendingPage>),
+    AgentJournal(Box<JournalPage>),
     #[cfg(feature = "cluster")]
     ClusterStatus(Box<crate::ipc::protocol::ClusterStatusDto>),
     #[cfg(feature = "cluster")]
@@ -424,6 +449,19 @@ impl ReadScheduler {
 
     pub(crate) fn error(&self, resource: ReadResource) -> Option<&str> {
         self.slots[resource.index()].error.as_deref()
+    }
+
+    /// Ask again for the last request of `resource` when its reply failed. A
+    /// leaf with no cadence of its own would otherwise keep that error until
+    /// the operator asks again, long after the failure ended.
+    pub(crate) fn retry_failed(&mut self, resource: ReadResource) {
+        let slot = &self.slots[resource.index()];
+        if slot.error.is_none() {
+            return;
+        }
+        if let Some(request) = slot.desired.clone() {
+            self.request(request, ReadReason::Automatic);
+        }
     }
 
     /// At most one task per resource; callers must spawn every returned task.

@@ -10,13 +10,35 @@
 //!   (`fc00::/7`), IPv6 link-local (`fe80::/10`), multicast, or unspecified
 //!   ranges — any class an attacker could use to pivot a redirect into the
 //!   local network.
-//! - Redirects are capped at 3 hops.
+//!   IPv6 forms that carry an IPv4 address (mapped, compatible, translated,
+//!   NAT64, 6to4) are judged by that address. A redirect target is also
+//!   refused in a reserved range that a DNS answer may still hold, such as
+//!   198.18.0.0/15 (`is_reserved_literal`). An operator's own URL may name
+//!   one.
+//! - A fetch follows at most 2 redirects, so it makes at most 3 requests.
+//! - A hostname a redirect names is checked after resolution, against the
+//!   same ranges, by a resolver the client connects through.
 //!
-//! Hostname-based attacks (attacker-controlled DNS pointing a public-looking
-//! hostname at `127.0.0.1`) are out of scope here: the operator's DNS is
-//! assumed honest for the narrow set of configured list URLs. If this becomes
-//! a concern, the right fix is a custom `reqwest::dns::Resolve` that rejects
-//! private IPs at connect time, not at URL-validation time.
+//! # What is trusted
+//!
+//! The name the operator configured is trusted: a redirect to that same host
+//! is followed, and the DNS answer for it is not filtered. A list mirror on
+//! the LAN is a normal setup, and its name resolves to a private address. The
+//! operator chose that name, while a redirect target is chosen by the remote
+//! server, so only the target is filtered.
+//!
+//! One client serves every source and `reqwest`'s resolver sees only a name,
+//! not the hop it serves. So the redirect policy marks each target that is not
+//! the first host, and the resolver filters marked names only. Its answer is
+//! the list the connector dials, with no second lookup, so nothing can change
+//! between the check and the connect. A pooled connection would carry a hop
+//! past the resolver, so list clients keep none.
+//!
+//! **The limit is a proxy.** `reqwest` honours `ALL_PROXY` and `HTTPS_PROXY`.
+//! The proxy then resolves the target and this resolver sees only the proxy's
+//! own name, so a proxied fetch keeps the checks on URLs and redirects but has
+//! no filter after resolution. Refusing cross-host redirects there would break
+//! every list behind a redirect on a host whose only way out is that proxy.
 //!
 //! Body-size enforcement lives in `manager::read_bounded_body`, not here.
 //!
@@ -48,9 +70,13 @@
 //! expires resets the idle timer forever. `max_body_bytes` bounds bytes;
 //! nothing else bounds wall-clock.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::error::Error;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::{Action, Attempt, Policy};
 use reqwest::Url;
 
@@ -120,8 +146,8 @@ pub fn build_list_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
     Ok(client)
 }
 
-/// The user agent and SSRF redirect policy every list-fetching client must
-/// carry, in one place.
+/// The user agent, SSRF redirect policy and resolver every list-fetching
+/// client must carry, in one place.
 ///
 /// Both constructors go through this so the redirect policy cannot be
 /// forgotten in one of them, and so the two cannot drift apart when a
@@ -141,9 +167,13 @@ pub fn build_list_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
 /// regardless of the feature, so a client that must not advertise
 /// compression has to say so explicitly.
 fn base_builder() -> reqwest::ClientBuilder {
+    let marks = Arc::new(RedirectMarks::default());
     reqwest::Client::builder()
         .user_agent("purge-warden/0.1")
-        .redirect(list_redirect_policy())
+        .redirect(list_redirect_policy(Arc::clone(&marks)))
+        .dns_resolver(Arc::new(ListResolver { marks }))
+        // An idle connection to a marked host would serve the hop unresolved.
+        .pool_max_idle_per_host(0)
 }
 
 /// Absolute wall-clock ceiling on one bulk list download.
@@ -216,26 +246,158 @@ pub fn build_bulk_list_client_with(
     Ok(client)
 }
 
+/// The redirects a list download follows; the next one is refused.
+const MAX_REDIRECTS: usize = 2;
+
 /// Redirect policy for list downloads.
 ///
 /// Rejects any redirect that would send the request to a non-HTTPS URL or to
-/// a literal private/loopback/link-local/ULA IP. Caps the redirect chain at
-/// 3 hops.
-fn list_redirect_policy() -> Policy {
-    Policy::custom(|attempt: Attempt| -> Action {
-        if attempt.previous().len() >= 3 {
-            return attempt.error("list download: too many redirects");
+/// a literal private/loopback/link-local/ULA IP, and marks every other host
+/// but the first for [`ListResolver`]. `previous()` already holds the first
+/// URL at the first check, so the cap below allows 2 redirects: 3 requests.
+fn list_redirect_policy(marks: Arc<RedirectMarks>) -> Policy {
+    Policy::custom(move |attempt: Attempt| -> Action {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            let host = redirect_host(attempt.url());
+            return attempt.error(RedirectRefused::TooMany { host });
         }
         if attempt.url().scheme() != "https" {
-            return attempt.error("list download: non-HTTPS redirect refused");
+            let host = redirect_host(attempt.url());
+            return attempt.error(RedirectRefused::NotHttps { host });
         }
-        if let Some(ip) = url_host_ip(attempt.url()) {
-            if is_disallowed_ip(ip) {
-                return attempt.error("list download: redirect to disallowed IP refused");
-            }
+        let first = attempt.previous().first().and_then(Url::host_str);
+        match check_redirect_target(attempt.url(), first, &marks, Instant::now()) {
+            Ok(()) => attempt.follow(),
+            Err(refused) => attempt.error(refused),
         }
-        attempt.follow()
     })
+}
+
+/// The host a refusal names: the server chose the URL, so never the rest.
+fn redirect_host(url: &Url) -> String {
+    url.host_str().unwrap_or("a URL with no host").to_string()
+}
+
+/// Refuse a target that is a disallowed literal IP. Mark any other target
+/// unless it is `first`, the host of the URL the operator configured.
+///
+/// `Url` lowercases a host, so another case is the same name. A trailing dot
+/// is not, so it gets a mark of its own and the safe side.
+fn check_redirect_target(
+    target: &Url,
+    first: Option<&str>,
+    marks: &RedirectMarks,
+    now: Instant,
+) -> Result<(), RedirectRefused> {
+    let host = target.host_str().unwrap_or_default();
+    if url_host_ip(target).is_some_and(|ip| is_disallowed_ip(ip) || is_reserved_literal(ip)) {
+        return Err(RedirectRefused::Local {
+            host: host.to_string(),
+        });
+    }
+    if first != Some(host) {
+        marks.mark(host, now);
+    }
+    Ok(())
+}
+
+/// A redirect the guard refused.
+///
+/// The remote server chooses this text and it reaches the stored failure
+/// reason and the journal, so it holds the host alone, never a URL. A name
+/// that sinkholes to `0.0.0.0` lands in `Local` too, hence "local".
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RedirectRefused {
+    #[error("redirect refused: {host} resolves only to private or local addresses")]
+    Local { host: String },
+    #[error("redirect refused: the redirect to {host} is not HTTPS")]
+    NotHttps { host: String },
+    #[error(
+        "redirect refused: the redirect to {host} is over the limit of {}",
+        MAX_REDIRECTS
+    )]
+    TooMany { host: String },
+}
+
+/// How long a host a redirect named stays filtered.
+///
+/// Well over the 30 s the bulk client allows for connect and headers. A mark
+/// is not consumed, because a concurrent fetch of that name could use it up
+/// first. So while it lives, a configured fetch of that name is filtered too:
+/// a list server can fail every refresh of a LAN mirror while the redirecting
+/// list stays configured, and the last good copy stays.
+const REDIRECT_MARK_TTL: Duration = Duration::from_secs(120);
+
+/// The hosts redirects named, each with the moment its mark lapses.
+#[derive(Default)]
+struct RedirectMarks(Mutex<HashMap<String, Instant>>);
+
+impl RedirectMarks {
+    fn mark(&self, host: &str, now: Instant) {
+        let mut marks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        marks.retain(|_, lapses| *lapses > now);
+        marks.insert(host.to_string(), now + REDIRECT_MARK_TTL);
+    }
+
+    fn is_marked(&self, host: &str, now: Instant) -> bool {
+        let marks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        marks.get(host).is_some_and(|lapses| *lapses > now)
+    }
+}
+
+/// The system resolver, less the disallowed addresses for a marked name.
+struct ListResolver {
+    marks: Arc<RedirectMarks>,
+}
+
+impl ListResolver {
+    /// The host to filter `name` under, or `None` if it is not filtered.
+    ///
+    /// A mark holds the host as `Url` parsed it, but the connector gets the
+    /// target as the server wrote it: `LOCALHOST` or `%6Cocalhost` for a mark
+    /// on `localhost`. So `name` goes through `Url` before the lookup.
+    fn filtered_host(&self, name: &str, now: Instant) -> Option<String> {
+        let parsed = Url::parse(&format!("https://{name}/")).ok();
+        match parsed.as_ref().and_then(Url::host_str) {
+            Some(host) if self.marks.is_marked(host, now) => Some(host.to_string()),
+            Some(_) => None,
+            // No check could have marked this form, so nothing vouches for it.
+            None => Some(name.to_string()),
+        }
+    }
+}
+
+impl Resolve for ListResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let filtered = self.filtered_host(name.as_str(), Instant::now());
+        Box::pin(lookup(name, filtered))
+    }
+}
+
+async fn lookup(
+    name: Name,
+    filtered: Option<String>,
+) -> Result<Addrs, Box<dyn Error + Send + Sync>> {
+    let answer = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+    let addrs = match filtered {
+        Some(host) => allowed_addrs(&host, answer)?,
+        None => answer,
+    };
+    Ok(Box::new(addrs.into_iter()))
+}
+
+/// Drop the disallowed addresses from an answer. Nothing left is a refusal.
+fn allowed_addrs(
+    host: &str,
+    mut addrs: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, RedirectRefused> {
+    addrs.retain(|addr| !is_disallowed_ip(addr.ip()));
+    if addrs.is_empty() {
+        return Err(RedirectRefused::Local {
+            host: host.to_string(),
+        });
+    }
+    Ok(addrs)
 }
 
 /// Validate a URL before an initial fetch.
@@ -279,7 +441,7 @@ pub fn validate_list_url(url_str: &str) -> Result<(), UrlGuardError> {
 /// `Url::host_str()` returns IPv6 literals bracketed (`[::1]`), which
 /// `IpAddr::from_str` refuses. Strip brackets first, then parse. Domain
 /// hosts produce `None` because the parse fails on dots/letters.
-fn url_host_ip(url: &Url) -> Option<IpAddr> {
+pub(crate) fn url_host_ip(url: &Url) -> Option<IpAddr> {
     let raw = url.host_str()?;
     let trimmed = raw
         .strip_prefix('[')
@@ -331,12 +493,54 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     if (segs[0] & 0xffc0) == 0xfe80 {
         return true;
     }
-    // IPv4-mapped IPv6 (::ffff:0:0/96) — forward to IPv4 checks so that
-    // ::ffff:127.0.0.1 is rejected just like 127.0.0.1.
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_disallowed_ipv4(v4);
+    embedded_ipv4(v6).is_some_and(is_disallowed_ipv4)
+}
+
+/// The IPv4 address an IPv6 form carries, judged in its place, so that
+/// ::ffff:127.0.0.1 is refused just like 127.0.0.1.
+fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    // IPv4-mapped IPv6 (::ffff:0:0/96) and IPv4-compatible (::/96).
+    if let Some(v4) = v6.to_ipv4() {
+        return Some(v4);
     }
-    false
+    let segs = v6.segments();
+    let o = v6.octets();
+    // IPv4-translated (::ffff:0:0:0/96): the IPv4 address is the last 32 bits.
+    if segs[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    // NAT64 (64:ff9b::/96): the IPv4 address is the last 32 bits.
+    if segs[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    // 6to4 (2002::/16): the IPv4 address follows the prefix.
+    if segs[0] == 0x2002 {
+        return Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+    None
+}
+
+/// True if the IP is in a reserved range refused in a literal host that the
+/// operator did not write, a redirect target or a URL an agent names:
+/// 192.0.0.0/24, 198.18.0.0/15 and 240.0.0.0/4, also in an IPv6 form, and
+/// local-use NAT64 64:ff9b:1::/48, Teredo 2001::/32 and the deprecated
+/// site-local fec0::/10. A DNS answer may hold one (some resolvers map names
+/// into 198.18.0.0/15), so the filter on resolved hops keeps them.
+pub(crate) fn is_reserved_literal(ip: IpAddr) -> bool {
+    let reserved_v4 = |v4: Ipv4Addr| {
+        let [a, b, c, _] = v4.octets();
+        (a, b, c) == (192, 0, 0) || (a == 198 && (b & 0xfe) == 18) || a >= 240
+    };
+    match ip {
+        IpAddr::V4(v4) => reserved_v4(v4),
+        IpAddr::V6(v6) => {
+            let [a, b, c, ..] = v6.segments();
+            (a, b, c) == (0x64, 0xff9b, 1)
+                || (a, b) == (0x2001, 0)
+                || (a & 0xffc0) == 0xfec0
+                || embedded_ipv4(v6).is_some_and(reserved_v4)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -567,6 +771,448 @@ mod tests {
     fn build_list_client_succeeds() {
         let client = build_list_client(Duration::from_secs(10));
         assert!(client.is_ok());
+    }
+
+    /// The catalog URL is a constant, so no test can watch these two clients
+    /// meet a redirect. This pin is what keeps them on the policy above.
+    #[test]
+    fn the_tui_fetches_its_catalog_through_the_hardened_client() {
+        for source in [
+            include_str!("../tui/mod.rs"),
+            include_str!("../tui/tabs/lists.rs"),
+        ] {
+            assert!(!source.contains("reqwest::Client::builder()"));
+            assert!(source.contains("http_client::build_list_client("));
+        }
+    }
+
+    // ── IPv4 carried inside IPv6 ──────────────────────────────────────
+
+    #[test]
+    fn ipv6_forms_of_a_private_ipv4_are_refused() {
+        for literal in [
+            // IPv4-compatible
+            "::7f00:1",
+            "::a00:1",
+            "::a9fe:a9fe",
+            // NAT64
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "64:ff9b::c0a8:101",
+            // 6to4
+            "2002:7f00:1::",
+            "2002:a00:1::",
+            "2002:c0a8:101:1::1",
+        ] {
+            let parsed: Ipv6Addr = literal.parse().unwrap();
+            assert!(is_disallowed_ipv6(parsed), "{literal}");
+            let url = format!("https://[{literal}]/list.txt");
+            assert!(
+                matches!(
+                    validate_list_url(&url),
+                    Err(UrlGuardError::DisallowedHost(_))
+                ),
+                "{literal}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_forms_of_a_public_ipv4_pass() {
+        for literal in ["::c000:201", "64:ff9b::c000:201", "2002:c000:201::1"] {
+            let parsed: Ipv6Addr = literal.parse().unwrap();
+            assert!(!is_disallowed_ipv6(parsed), "{literal}");
+        }
+    }
+
+    // ── redirect marks ────────────────────────────────────────────────
+
+    /// Run one hop against fresh marks, as the redirect policy would.
+    fn hop(first: &str, target: &str) -> (RedirectMarks, Result<(), RedirectRefused>) {
+        let marks = RedirectMarks::default();
+        let first = Url::parse(first).unwrap();
+        let target = Url::parse(target).unwrap();
+        let result = check_redirect_target(&target, first.host_str(), &marks, Instant::now());
+        (marks, result)
+    }
+
+    fn marked(marks: &RedirectMarks) -> Vec<String> {
+        let map = marks.0.lock().unwrap();
+        let mut hosts: Vec<String> = map.keys().cloned().collect();
+        hosts.sort();
+        hosts
+    }
+
+    #[test]
+    fn a_hop_to_the_first_host_leaves_no_mark() {
+        let (marks, result) = hop("https://mirror.example/a", "https://mirror.example:8443/b");
+        assert!(result.is_ok());
+        assert!(marked(&marks).is_empty());
+    }
+
+    #[test]
+    fn a_hop_to_another_host_is_marked() {
+        let (marks, result) = hop("https://lists.example/a", "https://cdn.example/b?c=d");
+        assert!(result.is_ok());
+        assert_eq!(marked(&marks), ["cdn.example"]);
+    }
+
+    #[test]
+    fn a_host_in_another_case_is_the_same_name() {
+        let (marks, result) = hop("https://Mirror.Example/a", "https://MIRROR.example/b");
+        assert!(result.is_ok());
+        assert!(marked(&marks).is_empty());
+    }
+
+    #[test]
+    fn a_host_with_a_trailing_dot_is_marked_under_that_name() {
+        let (marks, result) = hop("https://mirror.example/a", "https://mirror.example./b");
+        assert!(result.is_ok());
+        assert_eq!(marked(&marks), ["mirror.example."]);
+
+        let (marks, result) = hop("https://mirror.example./a", "https://mirror.example/b");
+        assert!(result.is_ok());
+        assert_eq!(marked(&marks), ["mirror.example"]);
+    }
+
+    #[test]
+    fn a_literal_private_target_is_refused_even_as_the_first_host() {
+        let (marks, result) = hop("https://[fd00::1]/a", "https://[fd00::1]/b");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "redirect refused: [fd00::1] resolves only to private or local addresses"
+        );
+        assert!(marked(&marks).is_empty());
+    }
+
+    #[test]
+    fn a_mark_lapses_at_its_ttl_and_goes_at_the_next_insert() {
+        let marks = RedirectMarks::default();
+        let start = Instant::now();
+        let lapse = start + REDIRECT_MARK_TTL;
+        marks.mark("cdn.example", start);
+        assert!(marks.is_marked("cdn.example", lapse - Duration::from_secs(1)));
+        assert!(!marks.is_marked("cdn.example", lapse));
+        assert!(!marks.is_marked("other.example", start));
+
+        marks.mark("other.example", lapse);
+        assert_eq!(marked(&marks), ["other.example"]);
+    }
+
+    #[test]
+    fn a_mark_covers_every_form_the_connector_can_pass() {
+        let marks = Arc::new(RedirectMarks::default());
+        let now = Instant::now();
+        marks.mark("localhost", now);
+        let resolver = ListResolver { marks };
+        for name in ["localhost", "LOCALHOST", "LocalHost", "%6Cocalhost"] {
+            let host = resolver.filtered_host(name, now);
+            assert_eq!(host.as_deref(), Some("localhost"), "{name}");
+        }
+        assert_eq!(resolver.filtered_host("other.example", now), None);
+        // `Url` refuses it, so no check saw it, and it is filtered as it stands.
+        let host = resolver.filtered_host("a%00b", now);
+        assert_eq!(host.as_deref(), Some("a%00b"));
+    }
+
+    // ── filtered answers ──────────────────────────────────────────────
+
+    #[test]
+    fn a_mixed_answer_keeps_only_the_allowed_addresses() {
+        let answer: Vec<SocketAddr> = ["192.0.2.1:0", "10.0.0.1:0", "[::1]:0", "[2001:db8::1]:0"]
+            .iter()
+            .map(|addr| addr.parse().unwrap())
+            .collect();
+        let kept = allowed_addrs("cdn.example", answer).unwrap();
+        assert_eq!(
+            kept,
+            [
+                "192.0.2.1:0".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::1]:0".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_with_nothing_allowed_is_refused_by_host() {
+        for addr in ["10.0.0.1:0", "0.0.0.0:0", "[64:ff9b::7f00:1]:0"] {
+            let refused = allowed_addrs("cdn.example", vec![addr.parse().unwrap()]).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "redirect refused: cdn.example resolves only to private or local addresses"
+            );
+        }
+    }
+
+    // ── reserved ranges, refused in a redirect literal only ───────────
+
+    /// `host`, as a URL writes it, is refused as a redirect target, while an
+    /// operator's URL and an answer that hold `addr` keep it.
+    fn refused_as_a_redirect_literal_only(host: &str, addr: &str) {
+        let url = format!("https://{host}/list.txt");
+        assert!(validate_list_url(&url).is_ok(), "{host}");
+        let (marks, result) = hop("https://lists.example/a", &url);
+        assert!(
+            matches!(result, Err(RedirectRefused::Local { .. })),
+            "{host}"
+        );
+        assert!(marked(&marks).is_empty(), "{host}");
+        let answer: Vec<SocketAddr> = vec![addr.parse().unwrap()];
+        assert!(is_reserved_literal(answer[0].ip()), "{host}");
+        assert_eq!(
+            allowed_addrs("cdn.example", answer.clone()).unwrap(),
+            answer
+        );
+    }
+
+    fn reserved(ip: &str) -> bool {
+        is_reserved_literal(ip.parse().unwrap())
+    }
+
+    #[test]
+    fn local_use_nat64_is_refused_as_a_redirect_literal() {
+        refused_as_a_redirect_literal_only("[64:ff9b:1::a00:1]", "[64:ff9b:1::a00:1]:0");
+    }
+
+    #[test]
+    fn teredo_is_refused_as_a_redirect_literal() {
+        refused_as_a_redirect_literal_only("[2001::5ef5:79fd]", "[2001::5ef5:79fd]:0");
+        assert!(!reserved("2001:db8::1"));
+    }
+
+    #[test]
+    fn site_local_is_refused_as_a_redirect_literal() {
+        refused_as_a_redirect_literal_only("[fec0::1]", "[fec0::1]:0");
+        refused_as_a_redirect_literal_only("[feff::1]", "[feff::1]:0");
+    }
+
+    #[test]
+    fn benchmarking_is_refused_as_a_redirect_literal() {
+        refused_as_a_redirect_literal_only("198.18.0.1", "198.18.0.1:0");
+        refused_as_a_redirect_literal_only("198.19.255.254", "198.19.255.254:0");
+        refused_as_a_redirect_literal_only("[::ffff:198.18.0.1]", "[::ffff:198.18.0.1]:0");
+        refused_as_a_redirect_literal_only("[::ffff:0:c612:1]", "[::ffff:0:c612:1]:0");
+        assert!(!reserved("198.20.0.1"));
+        assert!(!reserved("198.17.255.254"));
+    }
+
+    #[test]
+    fn reserved_class_e_is_refused_as_a_redirect_literal() {
+        refused_as_a_redirect_literal_only("240.0.0.1", "240.0.0.1:0");
+        refused_as_a_redirect_literal_only("[64:ff9b::f000:1]", "[64:ff9b::f000:1]:0");
+    }
+
+    #[test]
+    fn ietf_protocol_assignments_are_refused_as_a_redirect_literal() {
+        refused_as_a_redirect_literal_only("192.0.0.1", "192.0.0.1:0");
+        assert!(!reserved("192.0.1.1"));
+    }
+
+    /// An operator's existing `[ip_blocklists]` source or `[[blocklists]]`
+    /// row at a reserved literal keeps loading.
+    #[test]
+    fn an_operator_url_at_a_reserved_literal_still_passes_the_guard() {
+        for url in ["https://198.18.0.10/ips.txt", "https://[fec0::10]/ips.txt"] {
+            assert!(validate_list_url(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn an_ipv4_translated_address_is_judged_by_its_ipv4_address() {
+        assert!(matches!(
+            validate_list_url("https://[::ffff:0:7f00:1]/a.txt"),
+            Err(UrlGuardError::DisallowedHost(_))
+        ));
+        assert!(validate_list_url("https://[::ffff:0:c000:20a]/a.txt").is_ok());
+    }
+
+    // ── redirects through the real client ─────────────────────────────
+    //
+    // The policy refuses a hop that is not HTTPS, so these need TLS. The
+    // client is `base_builder()` with the mock's root. `lists.test` plays a
+    // configured public host: its override skips the filter on purpose.
+
+    /// Serve TLS on loopback for `lists.test` and `localhost`. `GET /go?TO`
+    /// answers 302 to `TO`, anything else 200 `ok`. A connection stays open
+    /// between requests, so a client that pools can reuse it.
+    async fn spawn_tls_origin() -> (SocketAddr, reqwest::Certificate) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let names = vec!["lists.test".to_string(), "localhost".to_string()];
+        let cert = rcgen::generate_simple_self_signed(names).unwrap();
+        let root = reqwest::Certificate::from_pem(cert.cert.pem().as_bytes()).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut tls = BufReader::new(tls);
+                    loop {
+                        let mut request = String::new();
+                        let mut line = String::from("start");
+                        while line != "\r\n" {
+                            line.clear();
+                            match tls.read_line(&mut line).await {
+                                Ok(n) if n > 0 => request.push_str(&line),
+                                _ => return,
+                            }
+                        }
+                        let path = request.split_whitespace().nth(1).unwrap_or("/");
+                        let response = match path.split_once('?') {
+                            Some((_, to)) => format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n"
+                            ),
+                            None => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string(),
+                        };
+                        if tls.get_mut().write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, root)
+    }
+
+    fn origin_client(addr: SocketAddr, root: &reqwest::Certificate) -> reqwest::Client {
+        base_builder()
+            .no_proxy()
+            .add_root_certificate(root.clone())
+            .resolve("lists.test", addr)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+    }
+
+    /// The body, or the reason the manager would store for the failure.
+    async fn fetch(client: &reqwest::Client, url: &str) -> String {
+        match client.get(url).send().await {
+            Ok(response) => response.text().await.unwrap(),
+            Err(e) => crate::lists::manager::classify_fetch_error(&e),
+        }
+    }
+
+    const LOCALHOST_REFUSED: &str =
+        "redirect refused: localhost resolves only to private or local addresses";
+
+    #[tokio::test]
+    async fn a_configured_name_on_a_private_address_keeps_working() {
+        let (addr, root) = spawn_tls_origin().await;
+        let client = origin_client(addr, &root);
+        let port = addr.port();
+        let url = format!("https://localhost:{port}/list.txt");
+        assert_eq!(fetch(&client, &url).await, "ok");
+    }
+
+    #[tokio::test]
+    async fn a_same_host_redirect_on_a_private_address_keeps_working() {
+        let (addr, root) = spawn_tls_origin().await;
+        let client = origin_client(addr, &root);
+        let port = addr.port();
+        for target in [
+            format!("https://localhost:{port}/go?https://localhost:{port}/list.txt"),
+            format!("https://localhost:{port}/go?https://LOCALHOST:{port}/list.txt"),
+        ] {
+            assert_eq!(fetch(&client, &target).await, "ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_a_private_name_is_refused_by_host_alone() {
+        let (addr, root) = spawn_tls_origin().await;
+        let client = origin_client(addr, &root);
+        let port = addr.port();
+        let url = format!("https://lists.test:{port}/go?https://localhost:{port}/a/b?token=c");
+        assert_eq!(fetch(&client, &url).await, LOCALHOST_REFUSED);
+
+        // Fail closed: the same name is filtered for a direct fetch too,
+        // for as long as the mark lives.
+        let direct = format!("https://localhost:{port}/list.txt");
+        assert_eq!(fetch(&client, &direct).await, LOCALHOST_REFUSED);
+    }
+
+    #[tokio::test]
+    async fn the_mark_finds_the_name_the_resolver_sees() {
+        let (addr, root) = spawn_tls_origin().await;
+        let port = addr.port();
+        let upper = format!("https://lists.test:{port}/go?https://LOCALHOST:{port}/list.txt");
+        let client = origin_client(addr, &root);
+        assert_eq!(fetch(&client, &upper).await, LOCALHOST_REFUSED);
+
+        // A resolver may fail `localhost.` outright, so the pin is only that
+        // the hop never arrives.
+        for first in ["lists.test", "localhost"] {
+            let dotted = format!("https://{first}:{port}/go?https://localhost.:{port}/list.txt");
+            let client = origin_client(addr, &root);
+            assert_ne!(fetch(&client, &dotted).await, "ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_a_private_literal_names_the_host_alone() {
+        let (addr, root) = spawn_tls_origin().await;
+        let client = origin_client(addr, &root);
+        let port = addr.port();
+        let url = format!("https://lists.test:{port}/go?https://127.0.0.1:{port}/a?token=c");
+        assert_eq!(
+            fetch(&client, &url).await,
+            "redirect refused: 127.0.0.1 resolves only to private or local addresses"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_cannot_carry_a_marked_hop() {
+        let (addr, root) = spawn_tls_origin().await;
+        let client = origin_client(addr, &root);
+        let port = addr.port();
+        let direct = format!("https://localhost:{port}/list.txt");
+        assert_eq!(fetch(&client, &direct).await, "ok");
+
+        let url = format!("https://lists.test:{port}/go?{direct}");
+        assert_eq!(fetch(&client, &url).await, LOCALHOST_REFUSED);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_follows_two_redirects_and_refuses_a_third() {
+        let (addr, root) = spawn_tls_origin().await;
+        let client = origin_client(addr, &root);
+        let port = addr.port();
+        let hop = format!("https://lists.test:{port}/go?");
+        let end = format!("https://lists.test:{port}/list.txt");
+        assert_eq!(fetch(&client, &format!("{hop}{hop}{end}")).await, "ok");
+        let reason = fetch(&client, &format!("{hop}{hop}{hop}{end}")).await;
+        assert_eq!(
+            reason,
+            "redirect refused: the redirect to lists.test is over the limit of 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_plain_http_is_refused_by_host_alone() {
+        let (addr, root) = spawn_tls_origin().await;
+        let client = origin_client(addr, &root);
+        let port = addr.port();
+        let url = format!("https://lists.test:{port}/go?http://lists.test:{port}/a?token=c");
+        assert_eq!(
+            fetch(&client, &url).await,
+            "redirect refused: the redirect to lists.test is not HTTPS"
+        );
     }
 
     // ── bulk-download timeouts ────────────────────────────────────────

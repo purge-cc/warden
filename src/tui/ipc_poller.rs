@@ -8,6 +8,7 @@ use anyhow::Result;
 
 use std::net::IpAddr;
 
+use crate::config::journal::{JournalCursor, JournalPage};
 use crate::config::settings::ClientConfig;
 #[cfg(feature = "cluster")]
 use crate::ipc::protocol::ClusterStatusDto;
@@ -15,9 +16,11 @@ use crate::ipc::protocol::{
     DaemonLogDto, DevicePatch, DeviceViewDto, IpcCommand, IpcResponse, LocalRecordsHitEntry,
     ProfileUpdatePatch, QueryLogDto, QueryLogFileState, QueryLogRequest, TrackingPatch,
 };
-use crate::ipc::socket_client::send_command;
+use crate::ipc::socket_client::{send_command, ReplyLost};
 use crate::lists::status::BlocklistStatusDto;
+use crate::mcp::approval_wire::AgentReply;
 use crate::tracking::query_log::QueryLogCursor;
+use crate::tui::agent_state::AgentPendingPage;
 use crate::tui::app::{DaemonStatus, TrackingData};
 
 #[derive(Debug, thiserror::Error)]
@@ -176,8 +179,13 @@ impl IpcPoller {
                 lists_cycle,
                 lists_truncated,
                 upstream_servers,
+                agent_access,
+                health,
                 ..
             } => Ok(DaemonStatus {
+                last_known_good: health
+                    .as_ref()
+                    .and_then(|health| health.last_known_good().map(str::to_owned)),
                 pid,
                 listen,
                 upstream_mode,
@@ -200,8 +208,44 @@ impl IpcPoller {
                 lists_cycle,
                 lists_truncated,
                 upstream_servers,
+                agent_access,
             }),
             other => Self::bail_unexpected("Status", other),
+        }
+    }
+
+    /// The plans waiting for the operator and the recent agent notices. A
+    /// refusal (a secondary, no agent state) keeps the daemon's own text.
+    pub(crate) async fn fetch_agent_pending(&self) -> Result<AgentPendingPage> {
+        match send_command(&self.socket_path, &IpcCommand::AgentPending).await? {
+            IpcResponse::Agent {
+                reply: AgentReply::Pending { plans, notices },
+            } => Ok(AgentPendingPage { plans, notices }),
+            other => Self::bail_unexpected("AgentPending", other),
+        }
+    }
+
+    /// The agent entries of the journal older than `before`; the daemon has
+    /// escaped every text of the page. The reply has no size cap, so a page of
+    /// large entries is read whole, within the read timeout.
+    pub(crate) async fn fetch_agent_journal(
+        &self,
+        before: Option<JournalCursor>,
+    ) -> Result<JournalPage> {
+        let command = IpcCommand::AgentJournal { before };
+        // The verb only reads, so a lost reply is a plain failure to retry,
+        // not the "may have been carried out" of a write.
+        let response = send_command(&self.socket_path, &command)
+            .await
+            .map_err(|error| match error.downcast::<ReplyLost>() {
+                Ok(lost) => anyhow::anyhow!(lost.cause),
+                Err(error) => error,
+            })?;
+        match response {
+            IpcResponse::Agent {
+                reply: AgentReply::Journal { page },
+            } => Ok(page),
+            other => Self::bail_unexpected("AgentJournal", other),
         }
     }
 
@@ -371,6 +415,8 @@ impl IpcPoller {
                 top_blocked_24h,
                 top_queried_24h,
                 top_blocked_lists_24h,
+                queries_failed: _,
+                refused_security_total: _,
             } => {
                 // Compute the per-minute rate before constructing the
                 // struct so the renderer is purely formatting (and the
@@ -519,6 +565,8 @@ impl IpcPoller {
                 file_state,
                 next_cursor,
                 cursor_stale,
+                oldest_kept: _,
+                rows_cut_before: _,
             } => Ok(QueryLogPollResult {
                 entries,
                 logging_enabled,
@@ -749,11 +797,13 @@ mod tests {
             upstream_mode: "plain".into(),
             upstream_count: 2,
             upstream_servers: Vec::new(),
+            agent_access: None,
             domain_count: 500_000,
             cache_entries: 1234,
             list_count: 3,
             uptime_secs: 3600,
             query_log_drops: None,
+            dns_load: None,
             version: "0.37.0".into(),
             cache_cap: 0,
             lists_active: 8,
@@ -770,6 +820,7 @@ mod tests {
             top_lists_24h_supported: false,
             resource_budget: None,
             cache_weighted_size: 0,
+            health: None,
         }
     }
 
@@ -941,6 +992,20 @@ mod tests {
         );
         server.await.unwrap();
     }
+    #[test]
+    fn status_reply_keeps_the_agent_access_block() {
+        let block = crate::tui::agent_state::tests::access_status();
+        let mut response = status_response(None, None, 0);
+        let IpcResponse::Status { agent_access, .. } = &mut response else {
+            unreachable!()
+        };
+        *agent_access = Some(block.clone());
+        let projected = IpcPoller::status_from_response(response).unwrap();
+        assert_eq!(projected.agent_access, Some(block));
+        let legacy = IpcPoller::status_from_response(status_response(None, None, 0)).unwrap();
+        assert_eq!(legacy.agent_access, None);
+    }
+
     #[test]
     fn tracking_enabled_projection_preserves_unknown_false_and_true() {
         for enabled in [None, Some(false), Some(true)] {

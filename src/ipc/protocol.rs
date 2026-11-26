@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::schema::blocklist::ListPolicy;
 use crate::config::schema::profile::BlockResponseV1;
+use crate::config::schema::validator::DEVICE_WITHOUT_MAC_IS_DROPPED;
 use crate::config::settings::{ClientConfig, EcsMode};
 use crate::operator_rules::{
     BatchRequest, Capabilities, ExportChunk, ExportRequest, ListDetail, ListPage, Metadata,
@@ -137,17 +138,44 @@ pub enum IpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
     },
+    /// The agent plans waiting for the operator's approval, and the recent
+    /// agent notices.
+    AgentPending,
+    /// Approve the pending agent plan `id`, if its hash is still
+    /// `plan_hash`.
+    AgentApprove {
+        id: String,
+        plan_hash: String,
+        via: crate::mcp::approval_wire::Via,
+    },
+    /// Reject the pending agent plan `id`.
+    AgentReject {
+        id: String,
+        via: crate::mcp::approval_wire::Via,
+    },
+    /// The agent entries of the journal older than `before`, newest first.
+    AgentJournal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<crate::config::journal::JournalCursor>,
+    },
     /// Request daemon status (uptime, listen address, domain count, cache stats).
     Status,
     /// Test if a domain would be blocked by the running daemon's filter.
-    Query { domain: String },
+    Query {
+        domain: String,
+        /// Answer for this client address instead of the default profile.
+        /// An older daemon drops the field and answers for the default
+        /// profile, so a reply without `resolution` is not this client's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_ip: Option<String>,
+    },
     /// Flush DNS cache — all entries or a single domain.
     CacheFlush {
         domain: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
     },
-    /// Trigger config + list reload (equivalent to SIGHUP).
+    /// Reload the config and lists; answers once the reload ends or the wait runs out.
     Reload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
@@ -529,6 +557,10 @@ pub struct DevicePatch {
     /// clear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<Option<String>>,
+    /// The filtering opt-out. `None` = leave alone, `Some(v)` = set it to
+    /// `v`. A plain bool with no clear state, as `network_name_wildcard`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfiltered: Option<bool>,
     /// **RETIRED — captured only so it can be REPORTED, never applied.**
     ///
     /// `tags` was removed from the product. This field exists because
@@ -779,10 +811,9 @@ pub struct AdminRulesPatch {
 /// and refuse it by name instead of letting serde discard it in silence.
 ///
 /// The one semantic still load-bearing is that an **all-empty** patch is
-/// not a tag write. Every edit modal resends its whole buffer, so a save
-/// that touched only a display name arrives carrying an empty delta;
-/// refusing that would make unrelated fields unwritable through a rule
-/// about tags.
+/// not a tag write. An edit modal that resends its whole buffer sends a
+/// save that touched only a display name with an empty delta; refusing
+/// that would make unrelated fields unwritable through a rule about tags.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TagsPatch {
     #[serde(default)]
@@ -857,6 +888,10 @@ impl IpcCommand {
             | Self::OperatorRulesApply { .. }
             | Self::OperatorRulesReplay { .. }
             | Self::OperatorRulesOperation { .. }
+            | Self::AgentPending
+            | Self::AgentApprove { .. }
+            | Self::AgentReject { .. }
+            | Self::AgentJournal { .. }
             | Self::Shutdown { .. }
             | Self::DaemonLogs { .. }
             | Self::QueryLogs { .. }
@@ -904,6 +939,10 @@ impl IpcCommand {
             Self::OperatorRulesApply { .. } => "operator_rules.apply",
             Self::OperatorRulesReplay { .. } => "operator_rules.replay",
             Self::OperatorRulesOperation { .. } => "operator_rules.operation",
+            Self::AgentPending => "agent.pending",
+            Self::AgentApprove { .. } => "agent.approve",
+            Self::AgentReject { .. } => "agent.reject",
+            Self::AgentJournal { .. } => "agent.journal",
             Self::Status => "status",
             Self::Query { .. } => "query",
             Self::CacheFlush { .. } => "cache.flush",
@@ -966,7 +1005,7 @@ impl IpcCommand {
     }
 
     /// Return the token attached to this command, if any. ReadOnly commands
-    /// have no token slot and return `None`.
+    /// and the agent approval verbs have no token slot and return `None`.
     pub fn token(&self) -> Option<&str> {
         match self {
             Self::CustomListsRead { token, .. }
@@ -999,7 +1038,11 @@ impl IpcCommand {
             | Self::DomainCount
             | Self::GetAllDevices
             | Self::BlocklistStats { .. }
-            | Self::LocalRecordsHits => None,
+            | Self::LocalRecordsHits
+            | Self::AgentPending
+            | Self::AgentApprove { .. }
+            | Self::AgentReject { .. }
+            | Self::AgentJournal { .. } => None,
             #[cfg(feature = "cluster")]
             Self::ClusterStatus | Self::NodesStatus => None,
             #[cfg(feature = "cluster")]
@@ -1011,7 +1054,8 @@ impl IpcCommand {
     }
 
     /// Return a copy of this command with the token field populated (for
-    /// variants that have one). ReadOnly commands are returned unchanged.
+    /// variants that have one). ReadOnly commands and the agent approval
+    /// verbs are returned unchanged.
     ///
     /// Used by the CLI client to attach the auto-discovered token
     /// transparently before sending.
@@ -1068,7 +1112,7 @@ impl IpcCommand {
             // unit test, because tests build `IpcCommand` directly. A `..`
             // here silently resets any field it swallows to the value written
             // on the construct side, which is the `build_blocklist_value` /
-            // `upsert_id_keyed` class CLAUDE.md documents. With the wildcard
+            // `upsert_id_keyed` class the project rules documents. With the wildcard
             // gone, the next field added to the variant fails the build here
             // instead of vanishing on the wire.
             Self::QueryLogs {
@@ -1170,7 +1214,11 @@ impl IpcCommand {
             | Self::DomainCount
             | Self::GetAllDevices
             | Self::BlocklistStats { .. }
-            | Self::LocalRecordsHits) => other,
+            | Self::LocalRecordsHits
+            | Self::AgentPending
+            | Self::AgentApprove { .. }
+            | Self::AgentReject { .. }
+            | Self::AgentJournal { .. }) => other,
         }
     }
 
@@ -1354,6 +1402,10 @@ pub enum IpcResponse {
         /// reading an older daemon's response sees the same.
         #[serde(default)]
         query_log_drops: Option<crate::tracking::query_log::QueryLogDropSnapshot>,
+        /// Queries in flight and what the DNS server shed. `None` when
+        /// decoded from an older daemon that doesn't send it.
+        #[serde(default)]
+        dns_load: Option<crate::dns::udp::QueryLoadSnapshot>,
         /// Daemon binary version (`CARGO_PKG_VERSION` at build time).
         /// Empty string when decoded from an older daemon that doesn't
         /// send it.
@@ -1488,6 +1540,14 @@ pub enum IpcResponse {
         /// rendering (the two scalars stay on the wire for that purpose).
         #[serde(default)]
         upstream_servers: Vec<UpstreamServerInfo>,
+        /// The agent-access block of `warden status`. `None` from a daemon
+        /// that predates it, and from one that keeps no agent state.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_access: Option<AgentAccessStatus>,
+        /// The health model. `None` means a daemon that predates it, which
+        /// says nothing about its health.
+        #[serde(default)]
+        health: Option<crate::health::Health>,
     },
     /// Result of a domain query check.
     QueryResult {
@@ -1505,6 +1565,10 @@ pub enum IpcResponse {
         /// allowed path so the wire stays minimal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blocked_by: Option<String>,
+        /// How the requested client resolved; `None` when the request
+        /// named no client, and from a daemon older than `client_ip`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolution: Option<crate::filter::verdict::ClientResolution>,
     },
     /// Generic success response.
     Ok {
@@ -1535,8 +1599,20 @@ pub enum IpcResponse {
     TrackingStats {
         queries_total: u64,
         blocked_total: u64,
+        /// Content blocks among the queries that were not security
+        /// refusals, 0–100: both sides of the share leave
+        /// `refused_security_total` out. `blocked_pct_24h` and
+        /// `blocked_pct_delta_1h` do the same per bucket.
         blocked_pct: f64,
         cache_hit_rate: f64,
+        /// Lookups that failed, a subset of `queries_total`. 0 from an older
+        /// daemon.
+        #[serde(default)]
+        queries_failed: u64,
+        /// Security refusals, a subset of `blocked_total`. 0 from an older
+        /// daemon.
+        #[serde(default)]
+        refused_security_total: u64,
         /// Subset of cache hits served from negative entries (NXDOMAIN/NODATA).
         /// Defaults to 0 when deserializing responses from older daemons.
         #[serde(default)]
@@ -1666,6 +1742,19 @@ pub enum IpcResponse {
         /// resets its page index and says so.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cursor_stale: bool,
+        /// Timestamp of the first row of the oldest file the daemon can
+        /// read, RFC 3339 UTC: rows before it are gone, so a thin answer
+        /// does not prove there was no traffic then. Holes may sit inside
+        /// the files after it: see `rows_cut_before`. `None` when no file
+        /// holds a row, or from a daemon older than this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oldest_kept: Option<String>,
+        /// Timestamp of the first row left in the newest date the size
+        /// limit cut, RFC 3339 UTC: rows of that date before it may be
+        /// gone. `None` when no date reached the limit, or from a daemon
+        /// older than this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows_cut_before: Option<String>,
     },
     /// Reply to [`IpcCommand::DaemonLogs`]. Newest entry first.
     DaemonLogs {
@@ -1718,6 +1807,11 @@ pub enum IpcResponse {
     NodeControl {
         reply: Box<crate::cluster::node_control::NodeControlReply>,
     },
+    /// The answer to `AgentPending`, `AgentApprove`, `AgentReject` or
+    /// `AgentJournal`.
+    Agent {
+        reply: crate::mcp::approval_wire::AgentReply,
+    },
     /// Error response.
     Error {
         message: String,
@@ -1725,10 +1819,11 @@ pub enum IpcResponse {
 }
 
 /// This node's cluster view, as returned over IPC. On a secondary the
-/// `roster` is empty and the `last_*` / `converged` fields carry the
-/// poll telemetry; on a primary the secondary-only fields are inert and
-/// `roster` holds the self-row + every connected peer. `cluster`-feature
-/// only.
+/// `roster` and `members` are empty and the `last_*` / `converged` fields
+/// carry the poll telemetry; on a primary the secondary-only fields are inert.
+/// A legacy primary fills `roster` with the self-row + every connected peer;
+/// a membership primary sets `membership` and fills `members` instead.
+/// `cluster`-feature only.
 #[cfg(feature = "cluster")]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClusterStatusDto {
@@ -1753,8 +1848,39 @@ pub struct ClusterStatusDto {
     pub last_error: Option<String>,
     /// Secondary: `true` once synced at least once AND the last poll was ok.
     pub converged: bool,
-    /// Primary: self-row first, then connected peers. Empty on a secondary.
+    /// Legacy primary: self-row first, then connected peers. Empty on a
+    /// secondary and on a membership primary.
     pub roster: Vec<RosterEntryDto>,
+    /// `true` on a primary with a membership roster: read `members`.
+    #[serde(default)]
+    pub membership: bool,
+    /// Membership primary: every enrolled member, revoked ones included, in
+    /// store order. No self-row.
+    #[serde(default)]
+    pub members: Vec<MemberStatusDto>,
+    /// Primary: the epoch of the policy it advertises; `0` on a secondary.
+    #[serde(default)]
+    pub policy_epoch: u64,
+    /// Membership primary: seconds since the roster was last read from the store.
+    #[serde(default)]
+    pub roster_age_secs: Option<u64>,
+}
+
+/// One membership roster row, as the primary holds it in memory. Carries no
+/// node id, fingerprint or credential data. `cluster`-feature only.
+#[cfg(feature = "cluster")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MemberStatusDto {
+    pub name: String,
+    /// Membership state: `pending` is enrolled, not yet active.
+    pub state: crate::cluster::membership::MemberState,
+    /// `current`, `pending`, `stale` or `revoked`; `None` with no
+    /// acknowledgement in memory.
+    pub sync: Option<String>,
+    /// Seconds since the last acknowledgement.
+    pub last_confirmation_secs: Option<u64>,
+    /// Source IP of the last acknowledgement.
+    pub endpoint: Option<String>,
 }
 
 /// One roster row — a node's identity + workload + contribution weight,
@@ -1844,7 +1970,9 @@ pub struct DomainCount {
     /// 24h-rolling block (or query) count for this domain. Drives the
     /// Dashboard row-4 cards retitled to `(24h)`. Defaults to 0 on
     /// older daemons so the TUI sees an empty list and renders the
-    /// `collecting…` placeholder instead of misleading zeros.
+    /// `collecting…` placeholder instead of misleading zeros. The
+    /// per-domain rings are not in the stats snapshot, so the count starts
+    /// over when the daemon restarts.
     #[serde(default)]
     pub count_24h: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1872,6 +2000,13 @@ pub struct TimeBucketDto {
     pub queries: u64,
     pub blocked: u64,
     pub cache_hits: u64,
+    /// Lookups that failed, a subset of `queries`. 0 from an older daemon.
+    #[serde(default)]
+    pub failed: u64,
+    /// Security refusals, a subset of `queries` and of `blocked`. 0 from an
+    /// older daemon.
+    #[serde(default)]
+    pub refused: u64,
 }
 
 /// Per-device stats entry.
@@ -1998,6 +2133,47 @@ pub struct MappedDeviceDto {
     /// `false` for back-compat with older daemons.
     #[serde(default)]
     pub unfiltered: bool,
+    /// Set when `enforce_device_mac` drops the device at its pinned address.
+    /// `profile` stays as it is, because the TUI edit form is seeded from it.
+    /// An older daemon sends no field, which reads as no marker.
+    #[serde(default)]
+    pub mac_drop: Option<MacDropDto>,
+}
+
+/// Why the device's own settings do not apply at its pinned address, and
+/// what queries from that address get instead.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MacDropDto {
+    pub reason: MacDropReason,
+    /// The pinned address. `MappedDeviceDto::ip` is the device's lowest
+    /// address, which can be another one.
+    pub ip: String,
+    /// The profile that queries from `ip` get.
+    pub profile: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MacDropReason {
+    NoMac,
+    OtherMac,
+    /// A reason from a newer daemon. The rest of the device list still reads.
+    #[serde(other)]
+    Unknown,
+}
+
+impl MacDropDto {
+    /// The sentence both device listings show.
+    pub fn line(&self) -> String {
+        let why = match self.reason {
+            MacDropReason::NoMac => DEVICE_WITHOUT_MAC_IS_DROPPED,
+            MacDropReason::OtherMac => {
+                "another MAC is at the pinned address; fix `ip` or the device's MACs"
+            }
+            MacDropReason::Unknown => "this client does not know the reason",
+        };
+        format!("queries from {} get {}: {why}", self.ip, self.profile)
+    }
 }
 
 /// An observed device that is NOT in `[[devices]]`. Has live counters
@@ -2177,6 +2353,69 @@ pub struct QueryLogDto {
     /// back unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cname_chain_via: Option<String>,
+}
+
+/// Agent access as `warden status` shows it: the `[api]` settings that shape
+/// `/mcp`, the certificate an agent pins, and the public facts of each
+/// credential. It never holds a secret or a hash.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentAccessStatus {
+    /// `[api] mcp_enabled`.
+    pub enabled: bool,
+    /// `[api] listen`.
+    pub listen: String,
+    /// The `/mcp` URL a client dials; `HOST` stands for a wildcard listen.
+    pub url: String,
+    /// `plain` (HTTP on loopback), `generated` (the pair `warden agent cert`
+    /// writes) or `operator` (a pair the operator configured). A string, so
+    /// an older client still reads a mode added later.
+    pub tls: String,
+    /// SHA-256 hex of the certificate: the `WARDEN_TLS_SHA256` value.
+    pub fingerprint: Option<String>,
+    pub cert_not_after_unix: Option<i64>,
+    /// Why the certificate could not be read.
+    pub cert_error: Option<String>,
+    /// Whether the listener serves `/mcp` now; `None` when no daemon answered.
+    pub serving: Option<bool>,
+    /// A cluster secondary admits agent reads only.
+    pub read_only: bool,
+    /// `[api] allow_from`; empty admits loopback only.
+    pub allow_from: Vec<String>,
+    pub credentials: Vec<AgentCredentialStatus>,
+    /// The `[[api.credentials]]` entries left out because they do not load:
+    /// a key missing or invalid, or a name or id used twice. Their secrets
+    /// are refused. Names only, never what is wrong; an entry without a
+    /// valid name shows as `api.credentials[N]`.
+    pub disabled: Vec<String>,
+    /// When the state file that gave the last use was saved, RFC 3339. `None`
+    /// from a live daemon, whose last use is current, and when no daemon
+    /// answered and no state file was saved.
+    pub usage_as_of: Option<String>,
+}
+
+/// One valid `[[api.credentials]]` entry as `warden status` shows it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentCredentialStatus {
+    pub name: String,
+    /// The public id, the part of the token between the prefix and the secret.
+    pub id: String,
+    /// The config word of the level: read-only, ask-for-approval or
+    /// automatic.
+    pub level: String,
+    /// The `logs:read` scope: query-log rows.
+    pub logs: bool,
+    /// First UTC day the secret is refused, `YYYY-MM-DD`.
+    pub expires: Option<String>,
+    pub expired: bool,
+    /// Days left, when 14 or fewer.
+    pub expires_in_days: Option<u32>,
+    /// RFC 3339.
+    pub last_used: Option<String>,
+    /// Source address of the last authenticated request.
+    pub peer: Option<String>,
+    /// The agent's `clientInfo`, cut to 64 characters and terminal-safe.
+    pub client_name: Option<String>,
+    pub client_version: Option<String>,
 }
 
 /// One captured `tracing` event, as it crosses the wire.

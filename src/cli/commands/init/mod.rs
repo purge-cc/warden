@@ -1656,6 +1656,8 @@ fn render_default_config(
         "\n# [api]\n\
          # enabled = false\n\
          # listen = \"127.0.0.1:8053\"\n\
+         # mcp_enabled = false  # agent access on /mcp; `warden agent enable` sets it up\n\
+         # allow_from = []  # CIDRs that may reach /mcp; empty = loopback only, a list admits loopback only if it names it\n\
          # tls_cert = \"\"\n\
          # tls_key = \"\"\n\
          # token_hash = \"\"  # set by: warden token generate\n\
@@ -3432,6 +3434,32 @@ mod tests {
             cfg.backup.resolve_dir(Path::new(DEFAULT_CONFIG_PATH)),
             Path::new("/var/lib/purge-warden/backups")
         );
+    }
+
+    /// The `[api]` example names the agent keys and says what the verb does,
+    /// but writes none: a fresh config keeps agent access off and its source
+    /// gate at loopback only.
+    #[test]
+    fn the_default_config_shows_the_agent_keys_commented_out() {
+        let body = fresh_default_config();
+        let example = body
+            .split("\n# [api]\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .expect("the scaffold carries the [api] example");
+        for key in ["mcp_enabled", "allow_from"] {
+            let line = example
+                .lines()
+                .find(|line| line.starts_with(&format!("# {key} = ")))
+                .unwrap_or_else(|| panic!("the [api] example has no commented {key}"));
+            assert!(line.contains(" #"), "{key} has no note: {line}");
+        }
+        assert!(example.contains("warden agent enable"), "{example}");
+        assert!(example.contains("loopback only"), "{example}");
+
+        let cfg: ConfigV5 = toml::from_str(&body).unwrap();
+        assert!(!cfg.api.mcp_enabled);
+        assert!(cfg.api.allow_from.is_empty());
     }
 
     #[test]

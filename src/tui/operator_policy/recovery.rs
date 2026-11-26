@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,8 @@ const STORE: &str = ".warden-tui-uor";
 const ENTRY: &str = "recovery.json";
 const FORMAT: u32 = 1;
 const MAX_BYTES: u64 = 128 * 1024;
+/// How long startup waits for the config lock: a held lock must not freeze the TUI.
+const STARTUP_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -93,15 +96,70 @@ impl Journal {
     }
 }
 
+/// Startup only reads: an absent store is empty and nothing is created.
 pub(super) async fn load(config_path: PathBuf) -> Result<Option<JournalState>, AdapterError> {
-    run_store(config_path, |store| {
-        let Some(bytes) = store.read(ENTRY, MAX_BYTES).map_err(io_error)? else {
+    tokio::task::spawn_blocking(move || {
+        if !store_present(&config_path)? {
+            return Ok(None);
+        }
+        let guard = crate::config::write_lock::acquire_for_migration_within(
+            &config_path,
+            STARTUP_LOCK_WAIT,
+        )
+        .map_err(|error| storage_error(format!("open policy recovery root: {error:#}")))?;
+        let Some(store) = PrivateStore::open_existing(&guard, STORE)
+            .map_err(|error| storage_error(format!("open policy recovery store: {error:#}")))?
+        else {
             return Ok(None);
         };
-        let journal = decode(&bytes)?;
-        Ok((journal.state != JournalState::Empty).then_some(journal.state))
+        Ok(read_locked(&store)?.filter(|state| *state != JournalState::Empty))
     })
     .await
+    .map_err(|error| storage_error(format!("policy recovery task failed: {error}")))?
+}
+
+/// Whether the store base and this master's namespace directory exist, walked
+/// one component at a time without following a link. Anything present that is
+/// not a real directory counts as present, so `open_existing` refuses it.
+/// Only a missing path means no store.
+fn store_present(config_path: &Path) -> Result<bool, AdapterError> {
+    use crate::config::{state_dir, write_lock};
+
+    let unavailable = |error: &dyn std::fmt::Display| {
+        storage_error(format!("inspect policy recovery store: {error}"))
+    };
+    let missing = |error: &anyhow::Error| {
+        error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|cause| cause.kind() == std::io::ErrorKind::NotFound)
+    };
+    let identity = match write_lock::ConfigTreeIdentity::resolve(config_path) {
+        Ok(identity) => identity,
+        Err(error) if missing(&error) => return Ok(false),
+        Err(error) => return Err(unavailable(&format!("{error:#}"))),
+    };
+    let mut path = state_dir::for_config_parent(&identity.root);
+    if path != identity.root {
+        // Root-made links above the system state directory are resolved first,
+        // as the store's own open does.
+        path = match write_lock::resolve_path(&path) {
+            Ok(path) => path,
+            Err(error) if missing(&error) => return Ok(false),
+            Err(error) => return Err(unavailable(&format!("{error:#}"))),
+        };
+    }
+    let namespace = crate::private_store::plain_namespace(&identity.canonical_master);
+    for part in [STORE, namespace.as_str()] {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(unavailable(&error)),
+        }
+    }
+    Ok(true)
 }
 
 pub(super) async fn begin_property(

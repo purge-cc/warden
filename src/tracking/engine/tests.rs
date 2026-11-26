@@ -8,6 +8,26 @@ fn test_config() -> TrackingConfig {
     }
 }
 
+#[test]
+fn net_blocked_pct_takes_refusals_off_both_sides() {
+    assert_eq!(net_blocked_pct(100, 92, 90), 20.0);
+    assert_eq!(net_blocked_pct(100, 25, 0), 25.0);
+    assert_eq!(net_blocked_pct(0, 0, 0), 0.0);
+    assert_eq!(net_blocked_pct(90, 90, 90), 0.0);
+    // The counters are read one by one, so a refusal can show before its query.
+    assert_eq!(net_blocked_pct(90, 90, 91), 0.0);
+}
+
+#[test]
+fn cache_hit_pct_leaves_blocked_queries_out() {
+    assert_eq!(cache_hit_pct(100, 60, 30), 75.0);
+    assert_eq!(cache_hit_pct(100, 0, 25), 25.0);
+    assert_eq!(cache_hit_pct(0, 0, 0), 0.0);
+    assert_eq!(cache_hit_pct(50, 50, 0), 0.0);
+    // The counters are read one by one, so a block can show before its query.
+    assert_eq!(cache_hit_pct(50, 51, 1), 0.0);
+}
+
 /// `maybe_roll_day` rolls exactly once at a day boundary and is a
 /// no-op within the same day, so the baseline is stable across the
 /// many reads/sweeps that happen during a day.
@@ -600,26 +620,110 @@ fn prune_removes_low_frequency() {
     assert!(engine.domain_queries.get("rare.com").is_none());
 }
 
-#[test]
-fn update_device_info() {
-    let engine = StatsEngine::new(&test_config());
-    let ip: IpAddr = Ipv4Addr::new(192, 168, 1, 1).into();
-
+fn query_from(engine: &StatsEngine, ip: IpAddr, name: Option<&str>, profile: Option<&str>) {
     engine.record_query(
         ip,
-        "test.com",
-        Some("old-name"),
-        Some("old-profile"),
+        "test.example",
+        name,
+        profile,
         RecordType::A,
         false,
         false,
         None,
     );
-    engine.update_device_info(ip, "new-name", "new-profile");
+}
 
+fn labels(engine: &StatsEngine, ip: IpAddr) -> (String, String) {
     let entry = engine.devices.get(&ip).unwrap();
-    assert_eq!(entry.name.as_str(), "new-name");
-    assert_eq!(entry.profile.as_str(), "new-profile");
+    (entry.name.to_string(), entry.profile.to_string())
+}
+
+fn expected(name: &str, profile: &str) -> (String, String) {
+    (name.to_owned(), profile.to_owned())
+}
+
+#[test]
+fn a_renamed_device_shows_the_new_name_on_its_next_query() {
+    let engine = StatsEngine::new(&test_config());
+    let ip: IpAddr = Ipv4Addr::new(192, 168, 1, 1).into();
+
+    query_from(&engine, ip, Some("old-name"), Some("kids"));
+    query_from(&engine, ip, Some("new-name"), Some("kids"));
+
+    assert_eq!(labels(&engine, ip), expected("new-name", "kids"));
+}
+
+#[test]
+fn a_reprofiled_device_shows_the_new_profile() {
+    let engine = StatsEngine::new(&test_config());
+    let ip: IpAddr = Ipv4Addr::new(192, 168, 1, 1).into();
+
+    query_from(&engine, ip, Some("laptop"), Some("kids"));
+    query_from(&engine, ip, Some("laptop"), Some("adults"));
+
+    assert_eq!(labels(&engine, ip), expected("laptop", "adults"));
+}
+
+#[test]
+fn a_restored_snapshot_entry_takes_the_current_name() {
+    let engine = StatsEngine::new(&test_config());
+    let ip: IpAddr = Ipv4Addr::new(192, 168, 1, 1).into();
+    query_from(&engine, ip, Some("old-name"), Some("kids"));
+
+    let restored = StatsEngine::new(&test_config());
+    crate::tracking::snapshot::StatsSnapshot::capture(&engine).merge_into(&restored);
+    assert_eq!(labels(&restored, ip), expected("old-name", "kids"));
+
+    query_from(&restored, ip, Some("new-name"), Some("adults"));
+    assert_eq!(labels(&restored, ip), expected("new-name", "adults"));
+}
+
+#[test]
+fn a_query_without_a_profile_leaves_the_stored_name_and_profile() {
+    let engine = StatsEngine::new(&test_config());
+    let ip: IpAddr = Ipv4Addr::new(192, 168, 1, 1).into();
+    query_from(&engine, ip, Some("laptop"), Some("kids"));
+
+    query_from(&engine, ip, Some("other-name"), None);
+    assert_eq!(labels(&engine, ip), expected("laptop", "kids"));
+
+    query_from(&engine, ip, None, None);
+    assert_eq!(labels(&engine, ip), expected("laptop", "kids"));
+}
+
+#[test]
+fn a_resolved_query_without_a_name_goes_back_to_unknown() {
+    let engine = StatsEngine::new(&test_config());
+    let ip: IpAddr = Ipv4Addr::new(192, 168, 1, 1).into();
+    query_from(&engine, ip, Some("laptop"), Some("kids"));
+
+    query_from(&engine, ip, None, Some("kids"));
+
+    assert_eq!(labels(&engine, ip), expected("unknown", "kids"));
+}
+
+#[test]
+fn a_busy_shard_skips_the_write_and_the_next_query_makes_it() {
+    let engine = Arc::new(StatsEngine::new(&test_config()));
+    let ip: IpAddr = Ipv4Addr::new(192, 168, 1, 1).into();
+    query_from(&engine, ip, Some("old-name"), Some("kids"));
+
+    let guard = engine.devices.get(&ip).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = Arc::clone(&engine);
+    std::thread::spawn(move || {
+        query_from(&worker, ip, Some("new-name"), Some("kids"));
+        done_tx.send(()).unwrap();
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("record_query must not wait for a busy shard");
+    assert_eq!(guard.name.as_str(), "old-name");
+    assert_eq!(guard.queries.load(Ordering::Relaxed), 2);
+    drop(guard);
+
+    query_from(&engine, ip, Some("new-name"), Some("kids"));
+    assert_eq!(labels(&engine, ip), expected("new-name", "kids"));
 }
 
 #[test]
@@ -644,7 +748,7 @@ fn last_seen_timestamp_set() {
     assert!(ts > 1_704_067_200);
 }
 
-// --- list_observed_ips (Sprint 22) ---
+// --- list_observed_ips (an earlier release) ---
 
 #[test]
 fn list_observed_ips_empty_before_any_query() {
@@ -839,7 +943,7 @@ async fn log_query_event_with_log_writes_to_disk() {
     assert!(content.contains("laptop"));
 }
 
-/// §4.5 Sprint 2/2: when the DNS handler hits the cache-hit re-check
+/// §4.5 an earlier release: when the DNS handler hits the cache-hit re-check
 /// branch and `walk_response` returns `Verdict::Block`, it threads
 /// the offending hop into `log_query_event(...)` as the new
 /// `cname_chain_via` arg. The Query Log JSONL row carries the same
@@ -934,7 +1038,7 @@ async fn log_query_event_with_rewrote_from_writes_field_to_disk() {
     assert!(!content.contains("cname_chain_via"));
 }
 
-/// §4.5 Sprint 2/2: a non-CNAME outcome calls `log_query_event`
+/// §4.5 an earlier release: a non-CNAME outcome calls `log_query_event`
 /// with `cname_chain_via = None`. The serialised row must NOT
 /// surface a spurious `cname_chain_via: null` line — same byte
 /// shape as pre-S4.5-P2 entries.
@@ -981,7 +1085,7 @@ async fn log_query_event_without_cname_chain_via_omits_field() {
     );
 }
 
-/// Sprint 38 QLP1: `attach_query_log` fills both slots, `detach_query_log`
+/// an earlier release: `attach_query_log` fills both slots, `detach_query_log`
 /// clears them and hands back the writer handle so the caller can
 /// `.shutdown().await` it. Path slot tracks the writer slot exactly.
 #[tokio::test]
@@ -1020,7 +1124,7 @@ async fn engine_attach_then_detach_leaves_slot_none() {
         .await;
 }
 
-/// Sprint 38 QLP1: a detached engine (post-`detach_query_log` or never
+/// an earlier release: a detached engine (post-`detach_query_log` or never
 /// attached) silently drops events — no panic, no send attempt, no
 /// file I/O.
 #[test]
@@ -1058,7 +1162,7 @@ fn log_query_event_is_noop_when_detached() {
     assert_eq!(engine.global.total_queries.load(Ordering::Relaxed), 0);
 }
 
-/// Sprint 38 QLP1: detaching then re-attaching a fresh writer against
+/// an earlier release: detaching then re-attaching a fresh writer against
 /// the same path preserves the on-disk file — entries from both
 /// attachments land in the same log in order. Simulates the
 /// `query_log_enabled=true → false → true` toggle sequence that a
@@ -1171,7 +1275,7 @@ async fn engine_hot_reattach_preserves_file() {
     assert!(first_a < second_a, "first attachment writes precede second");
 }
 
-// ── Sprint 38 QLP3: log_mode filtering ──────────────────────
+// ── an earlier release: log_mode filtering ──────────────────────
 
 /// Build an engine configured with a given `log_mode`, then collect
 /// the entries that made it into the attached writer's file. Shared
@@ -1271,7 +1375,7 @@ async fn log_query_event_always_logs_blocked_when_blocked_only() {
     assert_eq!(entries.len(), 3, "blocked entries always pass BlockedOnly");
 }
 
-/// engine-01 (rev-2606): the security refusals introduced by 9f60205
+/// engine-01 (an internal review): the security refusals introduced by 9f60205
 /// (`REFUSED`, `RRL_DROP`) carry blocked:true and MUST reach the
 /// blocked-only log — the operator who picks blocked-only does so
 /// precisely to surface attack volume. `RRL_SLIP` (blocked:false) is
@@ -1381,7 +1485,7 @@ async fn log_query_event_samples_allowed_at_configured_rate() {
     );
 }
 
-// ── Sprint 38 QLP3: TrackingConfig defaults ─────────────────
+// ── an earlier release: TrackingConfig defaults ─────────────────
 
 #[test]
 fn tracking_config_default_retention_days_is_seven() {
@@ -1393,7 +1497,7 @@ fn tracking_config_default_log_mode_is_all() {
     assert!(matches!(TrackingConfig::default().log_mode, LogMode::All));
 }
 
-/// Closes the Sprint 37 QL3 known gap: a partial `[tracking]`
+/// Closes the an earlier release known gap: a partial `[tracking]`
 /// section that omits `query_log_enabled` must pick up the new
 /// `true` default via the named default fn (QLP3).
 #[test]
@@ -1806,7 +1910,7 @@ fn prune_hourly_map_keeps_active_drops_idle() {
     );
 }
 
-/// engine-04 (rev-2606): a lifetime frequency map saturated with
+/// engine-04 (an internal review): a lifetime frequency map saturated with
 /// count>=2 entries must not stay pinned at cap — the `count > 1`
 /// retain alone frees nothing (counts are monotonic). The decay pass
 /// halves and reaps idle entries so newcomers can be tracked again,

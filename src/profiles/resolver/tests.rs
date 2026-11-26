@@ -723,12 +723,185 @@ fn network_name_is_configured_separates_offline_from_unknown() {
     assert!(!resolver.network_name_is_configured("sub.phone"));
 }
 
+fn resolver_with_mac_device_at(ip: IpAddr, mac: &str) -> ProfileResolver {
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    cfg.devices
+        .push(mac_device("phone", Some(mac), &[], "strict"));
+    let resolver = build_resolver(&cfg);
+    resolver.test_only_set_arp_snapshot(&[(ip, mac)]);
+    resolver
+}
+
+fn out_of_descriptors() -> std::io::Error {
+    std::io::Error::from_raw_os_error(24)
+}
+
+#[test]
+fn arp_read_error_keeps_the_previous_snapshot() {
+    let ip: IpAddr = "192.168.1.70".parse().unwrap();
+    let resolver = resolver_with_mac_device_at(ip, "AA:BB:CC:DD:EE:0A");
+
+    resolver.publish_arp_read(|| Err(out_of_descriptors()));
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
+    assert_eq!(r.device_id.as_ref().map(|i| i.as_str()), Some("phone"));
+}
+
+#[test]
+fn schedule_rebuild_keeps_the_previous_snapshot_on_an_arp_read_error() {
+    let ip: IpAddr = "192.168.1.70".parse().unwrap();
+    let resolver = resolver_with_mac_device_at(ip, "AA:BB:CC:DD:EE:0A");
+
+    resolver.rebuild_from_current_sources(|| Err(out_of_descriptors()));
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
+    assert_eq!(r.device_id.as_ref().map(|i| i.as_str()), Some("phone"));
+    assert_eq!(
+        resolver.device_name(&ip).as_deref(),
+        Some("phone"),
+        "the rebuilt map registers the addresses of the kept snapshot",
+    );
+}
+
+#[test]
+fn a_good_arp_read_after_an_error_replaces_the_snapshot() {
+    let ip: IpAddr = "192.168.1.70".parse().unwrap();
+    let resolver = resolver_with_mac_device_at(ip, "AA:BB:CC:DD:EE:0A");
+
+    resolver.publish_arp_read(|| Err(out_of_descriptors()));
+    resolver.publish_arp_read(|| Ok(test_arp_map(&[])));
+
+    assert_eq!(resolver.resolve(&ip).level, Some(ResolveLevel::Subnet));
+}
+
+#[test]
+fn an_older_arp_read_that_finishes_last_keeps_the_newer_snapshot() {
+    let ip: IpAddr = "192.168.1.70".parse().unwrap();
+    let mac = "AA:BB:CC:DD:EE:0A";
+    let resolver = Arc::new(resolver_with_mac_device_at(ip, mac));
+    resolver.test_only_set_arp_snapshot(&[]);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let wait = std::time::Duration::from_secs(10);
+
+    let older = std::thread::spawn({
+        let resolver = Arc::clone(&resolver);
+        move || {
+            resolver.publish_arp_read(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(wait).expect("released");
+                Ok(test_arp_map(&[]))
+            })
+        }
+    });
+    started_rx.recv_timeout(wait).expect("older read started");
+    resolver.publish_arp_read(|| Ok(test_arp_map(&[(ip, mac)])));
+    release_tx.send(()).unwrap();
+    let got = older.join().unwrap();
+
+    assert_eq!(
+        resolver.resolve(&ip).level,
+        Some(ResolveLevel::DeviceDirect)
+    );
+    assert!(
+        got.by_ip.contains_key(&ip),
+        "the older read gets the newer snapshot"
+    );
+}
+
+#[test]
+fn arp_read_errors_warn_once_across_every_reader() {
+    let ip: IpAddr = "192.168.1.70".parse().unwrap();
+    let resolver = resolver_with_mac_device_at(ip, "AA:BB:CC:DD:EE:0A");
+
+    crate::common::log_capture::arm_log_capture();
+    resolver.publish_arp_read(|| Err(out_of_descriptors()));
+    resolver.rebuild_from_current_sources(|| Err(out_of_descriptors()));
+    resolver.publish_arp_read(|| Err(out_of_descriptors()));
+    let warnings = crate::common::log_capture::take_log_capture()
+        .into_iter()
+        .filter(|(level, _)| *level == tracing::Level::WARN)
+        .count();
+
+    assert_eq!(warnings, 1);
+}
+
+type FakeArpTable = Arc<std::sync::Mutex<HashMap<IpAddr, CompactString>>>;
+
+fn spawn_refresh_from(
+    resolver: &Arc<ProfileResolver>,
+    table: &FakeArpTable,
+) -> tokio::task::JoinHandle<()> {
+    let table = Arc::clone(table);
+    spawn_arp_refresh_with(Arc::clone(resolver), ARP_REFRESH_INTERVAL, move || {
+        Ok(table.lock().unwrap().clone())
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn arp_refresh_task_finds_a_mac_device_on_a_new_lease() {
+    let ip: IpAddr = "192.168.1.70".parse().unwrap();
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    cfg.devices.push(mac_device(
+        "phone",
+        Some("AA:BB:CC:DD:EE:0A"),
+        &[],
+        "strict",
+    ));
+    let resolver = Arc::new(build_resolver(&cfg));
+    resolver.test_only_set_arp_snapshot(&[]);
+    let table = FakeArpTable::default();
+    let task = spawn_refresh_from(&resolver, &table);
+
+    tokio::time::sleep(ARP_REFRESH_INTERVAL / 2).await;
+    assert_eq!(resolver.resolve(&ip).level, Some(ResolveLevel::Subnet));
+
+    *table.lock().unwrap() = test_arp_map(&[(ip, "AA:BB:CC:DD:EE:0A")]);
+    tokio::time::sleep(ARP_REFRESH_INTERVAL).await;
+    task.abort();
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
+    assert_eq!(r.profile.unwrap().name.as_str(), "strict");
+}
+
+#[tokio::test(start_paused = true)]
+async fn arp_refresh_stops_serving_the_previous_holder_at_a_reused_address() {
+    let ip: IpAddr = "192.168.1.42".parse().unwrap();
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    cfg.devices[0].mac = Some("AA:BB:CC:DD:EE:01".into());
+    let resolver = Arc::new(build_resolver(&cfg));
+    resolver.test_only_set_arp_snapshot(&[(ip, "AA:BB:CC:DD:EE:01")]);
+    let table: FakeArpTable = Arc::new(std::sync::Mutex::new(test_arp_map(&[(
+        ip,
+        "AA:BB:CC:DD:EE:01",
+    )])));
+    let task = spawn_refresh_from(&resolver, &table);
+
+    tokio::time::sleep(ARP_REFRESH_INTERVAL / 2).await;
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.device_id.as_ref().map(|i| i.as_str()), Some("laptop"));
+
+    *table.lock().unwrap() = test_arp_map(&[(ip, "AA:BB:CC:DD:EE:99")]);
+    tokio::time::sleep(ARP_REFRESH_INTERVAL).await;
+    task.abort();
+
+    let r = resolver.resolve(&ip);
+    assert_eq!(r.device_id, None);
+    assert_eq!(r.level, Some(ResolveLevel::Subnet));
+}
+
 #[test]
 fn pin_less_device_falls_through_under_enforce_mac() {
     // §4.39 / s-review-2605-profiles-h1: a device pinned by IP with
     // NO MAC pin must NOT be granted its direct profile on IP alone
     // when `enforce_device_mac` is on — IP-only identification is
-    // bypassable (CLAUDE.md key rule #9). It falls through to
+    // bypassable (the project rules key rule #9). It falls through to
     // subnet / default, matching the documented `[server]` contract.
     let mut cfg = base_config();
     cfg.server.enforce_device_mac = true;
@@ -751,6 +924,179 @@ fn pin_less_device_falls_through_under_enforce_mac() {
         "pin-less device under enforce_device_mac must fall through to subnet",
     );
     assert_eq!(r.profile.unwrap().name.as_str(), "kids");
+}
+
+fn laptop_ip() -> IpAddr {
+    "192.168.1.42".parse().unwrap()
+}
+
+/// `base_config` under enforcement, with the laptop's `mac` as given.
+fn enforced_laptop(mac: Option<&str>) -> ProfileResolver {
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    cfg.devices[0].mac = mac.map(Into::into);
+    build_resolver(&cfg)
+}
+
+fn laptop_row(resolver: &ProfileResolver) -> MappedDeviceDto {
+    resolver
+        .list_mapped_devices()
+        .into_iter()
+        .find(|snapshot| snapshot.dto.id.as_deref() == Some("laptop"))
+        .expect("the laptop is listed")
+        .dto
+}
+
+/// The laptop's marker, which has to name what `resolve` hands its address.
+fn laptop_marker(resolver: &ProfileResolver) -> MacDropDto {
+    let marker = laptop_row(resolver)
+        .mac_drop
+        .expect("the laptop is marked as dropped");
+    let resolved = resolver.resolve(&marker.ip.parse().unwrap());
+    assert_eq!(resolved.profile.unwrap().name.as_str(), marker.profile);
+    marker
+}
+
+fn drop_marker(reason: MacDropReason, profile: &str) -> MacDropDto {
+    MacDropDto {
+        reason,
+        ip: "192.168.1.42".into(),
+        profile: profile.into(),
+    }
+}
+
+#[test]
+fn ip_only_device_is_listed_as_dropped_under_enforce_mac() {
+    let resolver = enforced_laptop(None);
+    resolver.test_only_set_arp_snapshot(&[]);
+
+    assert_eq!(
+        laptop_marker(&resolver),
+        drop_marker(MacDropReason::NoMac, "kids")
+    );
+    assert_eq!(laptop_row(&resolver).profile, "default");
+}
+
+#[test]
+fn mismatched_mac_at_the_pin_is_listed_as_dropped() {
+    let resolver = enforced_laptop(Some("AA:BB:CC:DD:EE:01"));
+    resolver.test_only_set_arp_snapshot(&[(laptop_ip(), "AA:BB:CC:DD:EE:99")]);
+
+    assert_eq!(
+        laptop_marker(&resolver),
+        drop_marker(MacDropReason::OtherMac, "kids")
+    );
+    assert_eq!(laptop_row(&resolver).profile, "default");
+}
+
+#[test]
+fn another_devices_mac_at_the_pin_is_listed_with_its_profile() {
+    for pin in [None, Some("AA:BB:CC:DD:EE:01")] {
+        let mut cfg = config_with_mac_device_b();
+        cfg.devices[0].mac = pin.map(Into::into);
+        let resolver = build_resolver(&cfg);
+        resolver.test_only_set_arp_snapshot(&[(laptop_ip(), "AA:BB:CC:DD:EE:02")]);
+
+        assert_eq!(
+            laptop_marker(&resolver),
+            drop_marker(MacDropReason::OtherMac, "strict"),
+            "pin {pin:?}"
+        );
+    }
+}
+
+#[test]
+fn alias_only_device_without_arp_is_listed_as_dropped() {
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    cfg.devices[0].mac_aliases = vec!["AA:BB:CC:DD:EE:02".into()];
+    let resolver = build_resolver(&cfg);
+    resolver.test_only_set_arp_snapshot(&[]);
+
+    assert_eq!(
+        laptop_marker(&resolver),
+        drop_marker(MacDropReason::NoMac, "kids")
+    );
+}
+
+#[test]
+fn pin_written_in_mapped_form_is_listed_as_dropped() {
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    cfg.devices[0].ip = Some("::ffff:192.168.1.42".parse().unwrap());
+    let resolver = build_resolver(&cfg);
+    resolver.test_only_set_arp_snapshot(&[]);
+
+    assert_eq!(
+        laptop_marker(&resolver),
+        drop_marker(MacDropReason::NoMac, "kids")
+    );
+}
+
+#[test]
+fn matching_or_missing_arp_is_not_listed_as_dropped() {
+    let resolver = build_resolver(&config_with_aliased_laptop());
+
+    resolver.test_only_set_arp_snapshot(&[(laptop_ip(), "AA:BB:CC:DD:EE:01")]);
+    assert_eq!(laptop_row(&resolver).mac_drop, None, "the pinned MAC");
+    resolver.test_only_set_arp_snapshot(&[(laptop_ip(), "AA:BB:CC:DD:EE:02")]);
+    assert_eq!(laptop_row(&resolver).mac_drop, None, "an alias");
+    resolver.test_only_set_arp_snapshot(&[]);
+    assert_eq!(laptop_row(&resolver).mac_drop, None, "no ARP entry");
+
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    cfg.devices[0].mac_aliases = vec!["AA:BB:CC:DD:EE:02".into()];
+    let alias_only = build_resolver(&cfg);
+    alias_only.test_only_set_arp_snapshot(&[(laptop_ip(), "AA:BB:CC:DD:EE:02")]);
+    assert_eq!(laptop_row(&alias_only).mac_drop, None, "alias, no `mac`");
+}
+
+#[test]
+fn enforcement_off_lists_no_marker() {
+    let mut cfg = base_config();
+    cfg.devices[0].mac = Some("AA:BB:CC:DD:EE:01".into());
+    let resolver = build_resolver(&cfg);
+    resolver.test_only_set_arp_snapshot(&[(laptop_ip(), "AA:BB:CC:DD:EE:99")]);
+    assert_eq!(laptop_row(&resolver).mac_drop, None);
+
+    let ip_only = build_resolver(&base_config());
+    ip_only.test_only_set_arp_snapshot(&[]);
+    assert_eq!(laptop_row(&ip_only).mac_drop, None);
+}
+
+#[test]
+fn resolve_logs_each_drop_in_its_own_text_and_the_listing_logs_none() {
+    let mut owned = config_with_mac_device_b();
+    owned.devices[0].mac = Some("AA:BB:CC:DD:EE:01".into());
+    let cases = [
+        (
+            enforced_laptop(None),
+            "AA:BB:CC:DD:EE:99",
+            "device pinned by IP only (no MAC)",
+        ),
+        (
+            enforced_laptop(Some("AA:BB:CC:DD:EE:01")),
+            "AA:BB:CC:DD:EE:99",
+            "MAC mismatch",
+        ),
+        (
+            build_resolver(&owned),
+            "AA:BB:CC:DD:EE:02",
+            "observed MAC belongs to another device",
+        ),
+    ];
+
+    for (resolver, mac, text) in cases {
+        resolver.test_only_set_arp_snapshot(&[(laptop_ip(), mac)]);
+        let warns = warns_when_resolving(&resolver, laptop_ip());
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert_eq!(count_containing(&warns, text), 1, "{warns:?}");
+
+        crate::common::log_capture::arm_log_capture();
+        assert!(laptop_row(&resolver).mac_drop.is_some());
+        assert!(crate::common::log_capture::take_log_capture().is_empty());
+    }
 }
 
 #[test]
@@ -913,16 +1259,23 @@ fn scaffold_with_kids_device(device: Device) -> ConfigV1 {
     cfg
 }
 
-/// Resolve `ip` once under a log capture, armed after the build so the
-/// build's own lines stay out, and return the WARN messages.
-fn warns_when_resolving(resolver: &ProfileResolver, ip: IpAddr) -> Vec<String> {
+/// Run `f` under a log capture, armed after the build so the build's own
+/// lines stay out, and return the WARN messages.
+fn warns_during(f: impl FnOnce()) -> Vec<String> {
     crate::common::log_capture::arm_log_capture();
-    resolver.resolve(&ip);
+    f();
     crate::common::log_capture::take_log_capture()
         .into_iter()
         .filter(|(level, _)| *level == tracing::Level::WARN)
         .map(|(_, message)| message)
         .collect()
+}
+
+/// Resolve `ip` once under a log capture and return the WARN messages.
+fn warns_when_resolving(resolver: &ProfileResolver, ip: IpAddr) -> Vec<String> {
+    warns_during(|| {
+        resolver.resolve(&ip);
+    })
 }
 
 fn count_containing(messages: &[String], needle: &str) -> usize {
@@ -1033,6 +1386,80 @@ fn mac_mismatch_warning_tells_a_found_device_from_a_fall_through() {
         0,
         "{alias:?}"
     );
+}
+
+#[test]
+fn a_quiet_resolve_writes_no_mac_warning_and_keeps_the_throttle() {
+    // The laptop and the tablet are both pinned by IP only.
+    let mut cfg = base_config();
+    cfg.server.enforce_device_mac = true;
+    let resolver = build_resolver(&cfg);
+    resolver.test_only_set_arp_snapshot(&[]);
+    let laptop = laptop_ip();
+    let tablet: IpAddr = "192.168.1.50".parse().unwrap();
+
+    let quiet = warns_during(|| {
+        for _ in 0..50 {
+            resolver.resolve_quiet(&laptop);
+            resolver.resolve_quiet(&tablet);
+        }
+    });
+    assert!(quiet.is_empty(), "{quiet:?}");
+
+    // The ring was not used: the first query from each address still logs.
+    for ip in [laptop, tablet] {
+        let warns = warns_when_resolving(&resolver, ip);
+        assert_eq!(
+            count_containing(&warns, "pinned by IP only"),
+            1,
+            "{warns:?}"
+        );
+    }
+}
+
+#[test]
+fn a_quiet_resolve_matches_resolve() {
+    let mut owned = config_with_mac_device_b();
+    owned.devices[0].mac = Some("AA:BB:CC:DD:EE:01".into());
+    let cases = [
+        (enforced_laptop(None), ResolveLevel::Subnet),
+        (
+            enforced_laptop(Some("AA:BB:CC:DD:EE:01")),
+            ResolveLevel::Subnet,
+        ),
+        (build_resolver(&owned), ResolveLevel::DeviceDirect),
+    ];
+    let shape = |r: &Resolution| {
+        format!(
+            "{:?}",
+            (
+                r.profile.as_ref().map(|p| p.name.clone()),
+                r.level,
+                &r.device_id,
+                &r.device_name,
+                &r.matched_group,
+                &r.matched_subnet,
+                &r.matched_schedule,
+                r.policy_generation,
+            )
+        )
+    };
+
+    for (resolver, level) in cases {
+        let mac = if level == ResolveLevel::DeviceDirect {
+            "AA:BB:CC:DD:EE:02"
+        } else {
+            "AA:BB:CC:DD:EE:99"
+        };
+        resolver.test_only_set_arp_snapshot(&[(laptop_ip(), mac)]);
+        let mut quiet = None;
+        let warns = warns_during(|| quiet = Some(resolver.resolve_quiet(&laptop_ip())));
+        assert!(warns.is_empty(), "{warns:?}");
+        let quiet = quiet.unwrap();
+        let loud = resolver.resolve(&laptop_ip());
+        assert_eq!(quiet.level, Some(level));
+        assert_eq!(shape(&quiet), shape(&loud));
+    }
 }
 
 #[test]
@@ -2131,4 +2558,52 @@ fn an_unfiltered_device_stays_unfiltered_at_global_default_level() {
     let anon = resolver.resolve(&"10.9.9.9".parse::<IpAddr>().unwrap());
     assert_eq!(anon.level, Some(ResolveLevel::GlobalDefault));
     assert!(!anon.profile.as_ref().unwrap().unfiltered);
+}
+
+/// The levels of the "profile map built" events in `events`.
+fn map_built_levels(events: Vec<(tracing::Level, String)>) -> Vec<tracing::Level> {
+    events
+        .into_iter()
+        .filter(|(_, message)| message == "profile map built")
+        .map(|(level, _)| level)
+        .collect()
+}
+
+/// A schedule rebuilds the map every minute; that rebuild must not write an
+/// INFO line each time, while a start or a reload still does.
+#[test]
+fn profile_map_built_is_info_on_start_and_reload_and_debug_on_a_schedule_tick() {
+    use crate::common::log_capture::{arm_log_capture, take_log_capture};
+    let mut cfg = base_config();
+    cfg.profiles.insert(
+        "kids-night".into(),
+        Profile {
+            display_name: "Kids night".into(),
+            ..Default::default()
+        },
+    );
+    cfg.schedules.push(Schedule {
+        id: mk_id("quiet"),
+        display_name: "Quiet".into(),
+        target_type: ScheduleTargetType::Device,
+        target_id: mk_id("tablet"),
+        profile: mk_id("kids-night"),
+        days: vec!["all".into()],
+        hours: "00:00-00:00".into(), // always active
+        expires_at: None,
+    });
+    arm_log_capture();
+    let resolver = build_resolver(&cfg);
+    assert_eq!(map_built_levels(take_log_capture()), [tracing::Level::INFO]);
+
+    arm_log_capture();
+    resolver.swap_without_list_bits(&cfg, &crate::config::custom_list::CustomListStore::new());
+    assert_eq!(map_built_levels(take_log_capture()), [tracing::Level::INFO]);
+
+    arm_log_capture();
+    resolver.refresh_schedules();
+    assert_eq!(
+        map_built_levels(take_log_capture()),
+        [tracing::Level::DEBUG]
+    );
 }

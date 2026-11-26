@@ -16,7 +16,7 @@
 //! refresh), even when no rewrite rule had fired — a fresh `String` allocation
 //! plus a full `from_ascii` parse per query on a path that already paid for an
 //! upstream RTT. §4.30 disc-1 branched the construction on the `rewrote_from`
-//! sentinel. handler-07 (rev-2606) then deduped the two byte-identical branch
+//! sentinel. handler-07 (an internal review) then deduped the two byte-identical branch
 //! copies into a single helper, because copy-paste is exactly how the §4.12
 //! upstream-qname leak drifted in. One definition, two callers ⇒ the two paths
 //! cannot drift apart again.

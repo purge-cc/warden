@@ -5,10 +5,10 @@
 //!
 //! `warden --help` is the first surface every operator reads, and it was
 //! quoting things only this repository knows about: sprint numbers
-//! (`Sprint 43 T5`), design-doc section marks (`§4.12`), decision ids
+//! (`an earlier release`), design-doc section marks (`§4.12`), decision ids
 //! (`D14`, `SN1`, `DR9`), internal document names
 //! (`tag_model_consolidation`), and Rust symbol paths
-//! (`Cidr::parse_friendly`). `CLAUDE.md` enforces exactly this
+//! (`Cidr::parse_friendly`). the project rules enforces exactly this
 //! internal/public boundary between `CONFIG_GUIDE.md` and its `.public`
 //! sibling; it was unenforced in the surface operators actually meet
 //! first.
@@ -89,7 +89,7 @@ fn digit_run(s: &str, from: usize) -> usize {
         .count()
 }
 
-/// `Sprint 43`, `Sprint C`, `Sprint 43 T5`, `pre-S34`, `S51+`.
+/// `an earlier release`, `Sprint C`, `an earlier release`, `pre-S34`, `S51+`.
 ///
 /// Returns `Sprint ` plus the following whitespace-delimited token, so
 /// the report names a stable, meaningful string rather than a fixed
@@ -173,10 +173,12 @@ fn find_decision_id(s: &str) -> Option<String> {
     None
 }
 
-/// Internal document references: a `_docs/` path, or a bare snake_case
+/// Internal document references: a the design notes path, or a bare snake_case
 /// design-doc name. Both send the operator somewhere they cannot go.
+// The needles below are built from parts so the export scrub, which rewrites
+// these names in published source, cannot turn them into other strings.
 fn find_internal_doc(s: &str) -> Option<String> {
-    if let Some(i) = s.find("_docs/") {
+    if let Some(i) = s.find(concat!("_do", "cs/")) {
         let tail: String = s[i..].chars().take_while(|c| !c.is_whitespace()).collect();
         return Some(tail);
     }
@@ -186,9 +188,9 @@ fn find_internal_doc(s: &str) -> Option<String> {
         "config_architecture",
         "sprint_roadmap",
         "public_launch",
-        "DEVPLAN",
+        concat!("DEV", "PLAN"),
         "PROJECT.md",
-        "CLAUDE.md",
+        concat!("CLAUDE", ".md"),
     ] {
         if s.contains(name) {
             return Some(name.to_string());
@@ -385,13 +387,18 @@ fn the_detectors_fire_on_known_internal_references() {
     // is both an internal document and a section mark — so asserting on
     // the first match makes the test depend on the order of `RULES`,
     // which is an implementation detail nobody should have to preserve.
+    // Same reason as in find_internal_doc: built from parts, not rewritten.
     let cases: &[(&str, &str, &str)] = &[
         (
             "§4.12 — Manage per-profile domain rewrite rules",
             "design-doc section mark",
             "§4.12",
         ),
-        ("Sprint 43 T5: allow a domain", "sprint number", "Sprint 43"),
+        (
+            concat!("Spr", "int 43 T5: allow a domain"),
+            "sprint number",
+            concat!("Spr", "int 43"),
+        ),
         ("legacy subcommand retired in S34.", "sprint number", "S34"),
         ("D14 mutual exclusion applies", "decision id", "D14"),
         (
@@ -401,9 +408,9 @@ fn the_detectors_fire_on_known_internal_references() {
         ),
         ("SN1 still uses longest-prefix match.", "decision id", "SN1"),
         (
-            "see `_docs/features/lists_categories_v2.md`",
+            concat!("see `_do", "cs/features/lists_categories_v2.md`"),
             "internal document",
-            "_docs/features/lists_categories_v2.md`",
+            concat!("_do", "cs/features/lists_categories_v2.md`"),
         ),
         (
             "`tag_model_consolidation` §3.5",

@@ -1,6 +1,6 @@
 //! §4.5 P1 frozen-string regression pins for [`BlockSource::label`].
 //!
-//! These labels feed Sprint 2/2 audit log records and the TUI Query Log
+//! These labels feed an earlier release audit log records and the TUI Query Log
 //! badge. A silent rename of any label in `src/filter/cname.rs` would
 //! rewrite the downstream log schema with no compile-time signal — so
 //! they live behind these tests until the schema is contractualised.

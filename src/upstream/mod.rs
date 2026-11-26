@@ -163,7 +163,7 @@ impl std::fmt::Debug for UpstreamGenerationStamp {
 /// source-port randomisation they are the entropy that resists off-path answer
 /// forgery / cache poisoning on the plain-UDP path (`PlainRawClient`). A
 /// sequential counter is fully predictable, so we draw from `OsRng` — the
-/// project's mandated CSPRNG (CLAUDE.md "Common Pitfalls"; same source as
+/// project's mandated CSPRNG (the project rules "Common Pitfalls"; same source as
 /// `auth::token`). Over reliable transports (DoT/DoH) the ID is cosmetic, and
 /// DoQ overrides it to 0 (RFC 9250 §4.2.1); the cost is one draw per upstream
 /// query, all off the cached hot path.

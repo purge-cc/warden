@@ -1,6 +1,6 @@
 //! Per-IP fixed-window request limiter for authenticated `/api/*` routes.
 //!
-//! Wires `[api] rate_limit_per_minute` (a dead knob until rev-2606
+//! Wires `[api] rate_limit_per_minute` (a dead knob until an internal review
 //! `api-auth-07-03`). Separate concern from
 //! `auth::middleware::AuthRateLimiter` (§4.48 failure lockout): that one
 //! counts FAILED auth attempts; this one counts SUCCESSFUL authenticated

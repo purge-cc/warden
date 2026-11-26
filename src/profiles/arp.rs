@@ -4,7 +4,9 @@
 //! to their current IP, handling DHCP reassignment transparently.
 
 use std::collections::HashMap;
+use std::io;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use compact_str::CompactString;
 
@@ -19,35 +21,62 @@ const ARP_PATH: &str = "/proc/net/arp";
 /// a MAC-keyed map silently drops all-but-one IP for a MAC that
 /// holds several (DHCP-renew overlap, IP alias, dual-NIC bridge), and
 /// `HashMap` iteration makes *which* row survives nondeterministic per
-/// refresh. Returns an empty map on read failure
-/// (non-Linux, permission denied, etc.) — the caller falls back to
-/// configured IPs.
-pub fn read_arp_by_ip() -> HashMap<IpAddr, CompactString> {
+/// refresh. A failed read (non-Linux, permission denied, out of
+/// descriptors, etc.) is an error and not an empty table: storing an
+/// empty table would take the MAC of every device out of the snapshot.
+pub fn read_arp_by_ip() -> io::Result<HashMap<IpAddr, CompactString>> {
     read_arp_from(ARP_PATH)
 }
 
 /// Testable inner function that reads from an arbitrary path.
-fn read_arp_from(path: &str) -> HashMap<IpAddr, CompactString> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) => {
-            // Surfaced at warn because an unreadable /proc/net/arp
-            // silently empties the MAC snapshot — the TUI then shows
-            // `(no arp)` on every unmapped row and the operator has
-            // no obvious hint that systemd sandboxing (ProcSubset=pid,
-            // missing procfs, etc.) is the cause. Loud once per poll
-            // is noisy but diagnostic; if this ever spams production
-            // logs the right fix is migrating to netlink, not silencing.
-            tracing::warn!(
-                target: "audit",
-                path,
-                error = %e,
-                "arp table read failed — IP→MAC snapshot will be empty"
-            );
-            return HashMap::new();
+fn read_arp_from(path: &str) -> io::Result<HashMap<IpAddr, CompactString>> {
+    Ok(parse_arp_table(&std::fs::read_to_string(path)?))
+}
+
+/// Log state of the reads of one resolver: one warning when they start to
+/// fail and one when they work again. Reads run on a timer, so a warning per
+/// failed read would log thousands of lines a day on a host that cannot read
+/// the table.
+#[derive(Default)]
+pub struct ArpReadStreak {
+    failing: AtomicBool,
+}
+
+impl ArpReadStreak {
+    /// The table of a good read, `None` after a failed one.
+    pub fn check(
+        &self,
+        read: io::Result<HashMap<IpAddr, CompactString>>,
+    ) -> Option<HashMap<IpAddr, CompactString>> {
+        match read {
+            Ok(table) => {
+                if self.failing.swap(false, Ordering::Relaxed) {
+                    tracing::warn!(
+                        target: "audit",
+                        path = ARP_PATH,
+                        "arp table readable again — IP→MAC snapshot updated"
+                    );
+                }
+                Some(table)
+            }
+            Err(e) => {
+                // Surfaced at warn because an unreadable /proc/net/arp
+                // freezes the MAC snapshot, or leaves it empty at boot —
+                // the TUI then shows `(no arp)` on the unmapped rows and
+                // the operator has no obvious hint that systemd sandboxing
+                // (ProcSubset=pid, missing procfs, etc.) is the cause.
+                if !self.failing.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        target: "audit",
+                        path = ARP_PATH,
+                        error = %e,
+                        "arp table read failed — keeping the previous IP→MAC snapshot"
+                    );
+                }
+                None
+            }
         }
-    };
-    parse_arp_table(&content)
+    }
 }
 
 /// Parse /proc/net/arp content into an IP → MAC map.
@@ -165,8 +194,60 @@ IP address       HW type     Flags       HW address            Mask     Device
     }
 
     #[test]
-    fn read_nonexistent_returns_empty() {
-        let map = read_arp_from("/tmp/nonexistent-arp-file-test");
-        assert!(map.is_empty());
+    fn read_nonexistent_is_an_error() {
+        assert!(read_arp_from("/tmp/nonexistent-arp-file-test").is_err());
+    }
+
+    fn warnings_during(run: impl FnOnce()) -> usize {
+        crate::common::log_capture::arm_log_capture();
+        run();
+        crate::common::log_capture::take_log_capture()
+            .iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN)
+            .count()
+    }
+
+    #[test]
+    fn read_failure_warns_once_per_streak() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("arp");
+        std::fs::write(&good, SAMPLE_ARP).unwrap();
+        let good = good.to_str().unwrap();
+        let missing = "/tmp/nonexistent-arp-file-test";
+        let streak = ArpReadStreak::default();
+
+        let first_streak = warnings_during(|| {
+            assert!(streak.check(read_arp_from(missing)).is_none());
+            assert!(streak.check(read_arp_from(missing)).is_none());
+            assert!(streak.check(read_arp_from(missing)).is_none());
+        });
+        assert_eq!(first_streak, 1, "one warning for the whole streak");
+
+        let recovery = warnings_during(|| {
+            assert_eq!(streak.check(read_arp_from(good)).unwrap().len(), 3);
+            assert_eq!(streak.check(read_arp_from(good)).unwrap().len(), 3);
+        });
+        assert_eq!(recovery, 1, "one line when reads work again");
+
+        let second_streak = warnings_during(|| {
+            assert!(streak.check(read_arp_from(missing)).is_none());
+            assert!(streak.check(read_arp_from(missing)).is_none());
+        });
+        assert_eq!(second_streak, 1, "a new streak warns again");
+    }
+
+    #[test]
+    fn good_reads_log_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("arp");
+        std::fs::write(&good, SAMPLE_ARP).unwrap();
+        let good = good.to_str().unwrap();
+        let streak = ArpReadStreak::default();
+
+        let warnings = warnings_during(|| {
+            assert!(streak.check(read_arp_from(good)).is_some());
+            assert!(streak.check(read_arp_from(good)).is_some());
+        });
+        assert_eq!(warnings, 0);
     }
 }

@@ -44,8 +44,11 @@
 //! the incoming `Value` is a complete description of the intended final
 //! state, not a patch, and the reconcile has to honour deletions:
 //!
-//! - key in both → recurse if both are tables, otherwise overwrite the
-//!   value and keep the key's own decor (its comment and spacing)
+//! - key in both, equal values → leave it alone, so its bytes stay: a
+//!   multi-line array, the comments inside it, an inline table
+//! - key in both, different values → recurse if both are tables, merge
+//!   the rows if both are arrays of tables, otherwise overwrite the value
+//!   and keep the key's own decor (its comment and spacing)
 //! - key only in the incoming value → insert it
 //! - key only in the document → **remove it**
 //!
@@ -53,9 +56,22 @@
 //! dropping it from the `Value`; a merge that only added and updated
 //! would resurrect every removed row and silently turn `warden device
 //! remove` into a no-op.
+//!
+//! # Comments above a row
+//!
+//! `toml_edit` stores everything since the last key line in the next
+//! header's prefix, so a row's prefix can hold text that is not the row's:
+//! a banner, or a comment left under the row above. Only the block touching
+//! the header belongs to the row. When rows match by `id`, a removed row
+//! hands the text above its last blank line to the next kept row. With no
+//! kept row after it, that text goes with the row. A comment touching the
+//! first row's header also goes with that row: the writer cannot tell it
+//! from a file comment.
+
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, RawString, Table};
 
 /// Serialise `value` as the new content of a file whose current text is
 /// `original`, preserving `original`'s comments and key order wherever
@@ -74,7 +90,13 @@ pub fn render_preserving(original: &str, value: &toml::Value) -> anyhow::Result<
     };
     let mut incoming = to_document(value)?;
     normalise_shape(incoming.as_item_mut());
-    merge_table(doc.as_table_mut(), incoming.as_table());
+    let old = original.parse::<toml::Value>().ok();
+    merge_table(
+        doc.as_table_mut(),
+        incoming.as_table(),
+        old.as_ref(),
+        Some(value),
+    );
     Ok(doc.to_string())
 }
 
@@ -157,8 +179,15 @@ fn to_document(value: &toml::Value) -> anyhow::Result<DocumentMut> {
 /// Reconcile `incoming` into `target`, preserving `target`'s decor.
 ///
 /// Recursive on tables so a comment deep inside `[profiles.kids]`
-/// survives a change to a sibling key.
-fn merge_table(target: &mut Table, incoming: &Table) {
+/// survives a change to a sibling key. `old` and `new` are the plain values
+/// of `target` and `incoming`: they compare with no decor, layout or
+/// inline-or-standard shape, so equal means the same TOML value.
+fn merge_table(
+    target: &mut Table,
+    incoming: &Table,
+    old: Option<&toml::Value>,
+    new: Option<&toml::Value>,
+) {
     // Remove first: keys the caller dropped from the value are keys the
     // operator asked to delete. Collected before mutating, because
     // removing while iterating borrows `target` twice.
@@ -172,29 +201,23 @@ fn merge_table(target: &mut Table, incoming: &Table) {
     }
 
     for (key, new_item) in incoming.iter() {
+        let old_value = old.and_then(|value| value.get(key));
+        let new_value = new.and_then(|value| value.get(key));
+        if old_value.is_some() && old_value == new_value {
+            continue;
+        }
         match target.get_mut(key) {
             // Both sides are tables: recurse, so only the keys that
             // actually changed lose their formatting.
             Some(Item::Table(existing)) => match new_item {
-                Item::Table(new_table) => merge_table(existing, new_table),
+                Item::Table(new_table) => merge_table(existing, new_table, old_value, new_value),
                 other => overwrite(target, key, other),
             },
-            // Both sides are arrays of tables: merge element-wise by
-            // position, so editing device 7 does not reformat devices
-            // 1-6. Callers mutate these in place (`upsert_id_keyed`
-            // replaces a row, `remove_id_keyed` drops one), so position
-            // is a meaningful correspondence.
+            // Both sides are arrays of tables: merge row by row, so
+            // editing device 7 does not reformat devices 1-6.
             Some(Item::ArrayOfTables(existing)) => match new_item {
                 Item::ArrayOfTables(incoming_aot) => {
-                    while existing.len() > incoming_aot.len() {
-                        existing.remove(existing.len() - 1);
-                    }
-                    for (i, new_row) in incoming_aot.iter().enumerate() {
-                        match existing.get_mut(i) {
-                            Some(row) => merge_table(row, new_row),
-                            None => existing.push(new_row.clone()),
-                        }
-                    }
+                    merge_rows(existing, incoming_aot, old_value, new_value)
                 }
                 other => overwrite(target, key, other),
             },
@@ -206,6 +229,138 @@ fn merge_table(target: &mut Table, incoming: &Table) {
             None => {
                 target.insert(key, new_item.clone());
             }
+        }
+    }
+}
+
+/// Reconcile the rows of an array of tables.
+///
+/// Rows match by `id` when every row on both sides has a unique string one,
+/// so a removed or moved row leaves each other row its own comments. Any
+/// other array merges by position, the only correspondence it has.
+fn merge_rows(
+    existing: &mut ArrayOfTables,
+    incoming: &ArrayOfTables,
+    old: Option<&toml::Value>,
+    new: Option<&toml::Value>,
+) {
+    if !(ids_are_unique(existing) && ids_are_unique(incoming)) {
+        while existing.len() > incoming.len() {
+            existing.remove(existing.len() - 1);
+        }
+        for (i, new_row) in incoming.iter().enumerate() {
+            match existing.get_mut(i) {
+                Some(row) => merge_table(
+                    row,
+                    new_row,
+                    old.and_then(|value| value.get(i)),
+                    new.and_then(|value| value.get(i)),
+                ),
+                None => existing.push(new_row.clone()),
+            }
+        }
+        return;
+    }
+
+    hand_down_text_of_removed_rows(existing, incoming);
+    let mut rows: HashMap<String, (usize, Table)> = std::mem::take(existing)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, row)| Some((row_id(&row)?.to_string(), (i, row))))
+        .collect();
+    for (i, new_row) in incoming.iter().enumerate() {
+        match row_id(new_row).and_then(|id| rows.remove(id)) {
+            Some((from, mut row)) => {
+                merge_table(
+                    &mut row,
+                    new_row,
+                    old.and_then(|value| value.get(from)),
+                    new.and_then(|value| value.get(i)),
+                );
+                existing.push(row);
+            }
+            None => existing.push(new_row.clone()),
+        }
+    }
+
+    // `toml_edit` prints tables by parsed position and only breaks a tie by
+    // array order. A moved row, or a new one ahead of a parsed row, would
+    // land in file order and change the array, so such rows share one
+    // position with their sub-tables and print in array order.
+    let rows_print_in_order = existing
+        .iter()
+        .map(|row| row.position().unwrap_or(usize::MAX))
+        .is_sorted();
+    if !rows_print_in_order {
+        if let Some(first) = existing.iter().filter_map(Table::position).min() {
+            for row in existing.iter_mut() {
+                set_position_with_sub_tables(row, first);
+            }
+        }
+    }
+}
+
+/// Move the text above each removed row's last blank line to the next kept
+/// row, in file order. A blank line keeps it from reading as that row's
+/// comment.
+fn hand_down_text_of_removed_rows(existing: &mut ArrayOfTables, incoming: &ArrayOfTables) {
+    let kept: HashSet<&str> = incoming.iter().filter_map(row_id).collect();
+    let mut text = String::new();
+    for row in existing.iter_mut() {
+        let prefix = row
+            .decor()
+            .prefix()
+            .and_then(RawString::as_str)
+            .unwrap_or_default();
+        if row_id(row).is_none_or(|id| !kept.contains(id)) {
+            text.push_str(above_last_blank_line(prefix));
+            continue;
+        }
+        if !text.trim().is_empty() {
+            let gap = if prefix.starts_with(['\n', '\r']) {
+                ""
+            } else {
+                "\n"
+            };
+            let joined = format!("{text}{gap}{prefix}");
+            row.decor_mut().set_prefix(joined);
+        }
+        text.clear();
+    }
+}
+
+fn above_last_blank_line(prefix: &str) -> &str {
+    let (mut end, mut start) = (0, 0);
+    for line in prefix.split_inclusive('\n') {
+        if line.ends_with('\n') && line.trim().is_empty() {
+            end = start;
+        }
+        start += line.len();
+    }
+    &prefix[..end]
+}
+
+fn row_id(row: &Table) -> Option<&str> {
+    row.get("id").and_then(Item::as_str)
+}
+
+fn ids_are_unique(rows: &ArrayOfTables) -> bool {
+    let mut seen = HashSet::new();
+    rows.iter()
+        .all(|row| row_id(row).is_some_and(|id| seen.insert(id)))
+}
+
+fn set_position_with_sub_tables(table: &mut Table, position: usize) {
+    table.set_position(position);
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Table(sub) => set_position_with_sub_tables(sub, position),
+            Item::ArrayOfTables(rows) => {
+                for row in rows.iter_mut() {
+                    set_position_with_sub_tables(row, position);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -224,6 +379,11 @@ fn merge_table(target: &mut Table, incoming: &Table) {
 /// value it precedes. Restoring only the value's decor keeps `# trailing
 /// note` and silently drops the line above it — which is how an edit to one
 /// `[profiles.*]` table stripped a sibling's comment.
+///
+/// A value that becomes a table or rows has no key line left: `toml_edit`
+/// prints a key's leaf decor inside the `[...]`, where a line break or a
+/// comment does not parse. Both comments move to the header instead, the
+/// first row's for an array of tables.
 fn overwrite(target: &mut Table, key: &str, new_item: &Item) {
     let old_value_decor = target
         .get(key)
@@ -233,17 +393,30 @@ fn overwrite(target: &mut Table, key: &str, new_item: &Item) {
 
     target.insert(key, new_item.clone());
 
-    if let Some(decor) = old_value_decor {
-        match target.get_mut(key) {
-            Some(Item::Value(value)) => *value.decor_mut() = decor,
-            // Normalising an inline table moves its trailing comment from
-            // the value line to the resulting table header.
-            Some(Item::Table(table)) => *table.decor_mut() = decor,
-            _ => {}
+    let header = match target.get_mut(key) {
+        Some(Item::Value(value)) => {
+            if let Some(decor) = old_value_decor {
+                *value.decor_mut() = decor;
+            }
+            if let (Some(decor), Some(mut k)) = (old_key_decor, target.key_mut(key)) {
+                *k.leaf_decor_mut() = decor;
+            }
+            return;
         }
-    }
-    if let (Some(decor), Some(mut k)) = (old_key_decor, target.key_mut(key)) {
-        *k.leaf_decor_mut() = decor;
+        Some(Item::Table(table)) => Some(table),
+        Some(Item::ArrayOfTables(rows)) => rows.get_mut(0),
+        _ => None,
+    };
+    if let (Some(header), Some(key_decor), Some(value_decor)) =
+        (header, old_key_decor, old_value_decor)
+    {
+        // An empty prefix leaves the default blank line above the header.
+        if let Some(prefix) = key_decor.prefix().filter(|p| p.as_str() != Some("")) {
+            header.decor_mut().set_prefix(prefix.clone());
+        }
+        if let Some(suffix) = value_decor.suffix() {
+            header.decor_mut().set_suffix(suffix.clone());
+        }
     }
 }
 
@@ -467,10 +640,10 @@ display_name = "Kids"
 lists = { privacy = "deny" } # list override comment
 "#;
         let mut value = parse(source);
-        value["profiles"]["kids"].as_table_mut().unwrap().insert(
-            "custom_lists".into(),
-            toml::Value::Array(vec![toml::Value::String("family-rules".into())]),
-        );
+        value["profiles"]["kids"]["lists"]
+            .as_table_mut()
+            .unwrap()
+            .insert("ads".into(), toml::Value::String("deny".into()));
 
         let rendered = render_preserving(source, &value).unwrap();
         assert!(rendered.contains("profiles.kids.lists"), "{rendered}");
@@ -480,6 +653,425 @@ lists = { privacy = "deny" } # list override comment
         let repeated = render_preserving(&rendered, &value).unwrap();
         assert_eq!(repeated.matches("# list override comment").count(), 1);
         assert_eq!(parse(&repeated), value);
+    }
+
+    /// A key whose value did not change keeps its bytes: `toml_edit` holds
+    /// the layout and the inner comments of an array inside the array, where
+    /// no decor carries them across an overwrite.
+    #[test]
+    fn an_unchanged_multi_line_array_keeps_its_bytes() {
+        const SRC: &str = r#"[server]
+allow_from = [
+    "192.0.2.0/24", # LAN
+    "127.0.0.0/8",
+]
+listen = "127.0.0.1:15353"
+"#;
+        let mut value = parse(SRC);
+        value["server"]["listen"] = toml::Value::String("127.0.0.1:15354".into());
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(out, SRC.replace("15353", "15354"));
+    }
+
+    #[test]
+    fn a_changed_array_takes_the_new_value_and_keeps_its_comments() {
+        const SRC: &str = r#"[server]
+# Who may query.
+allow_from = [
+    "192.0.2.0/24",
+] # trusted networks
+"#;
+        let mut value = parse(SRC);
+        value["server"]["allow_from"]
+            .as_array_mut()
+            .unwrap()
+            .push(toml::Value::String("198.51.100.0/24".into()));
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(parse(&out), value, "{out}");
+        assert!(out.contains("# Who may query.\nallow_from"), "{out}");
+        assert!(out.contains("] # trusted networks"), "{out}");
+    }
+
+    #[test]
+    fn an_unchanged_inline_table_stays_inline() {
+        const SRC: &str = r#"[profiles.kids]
+display_name = "Kids"
+lists = { privacy = "deny" } # note
+"#;
+        let mut value = parse(SRC);
+        value["profiles"]["kids"]["display_name"] = toml::Value::String("Children".into());
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(out, SRC.replace("\"Kids\"", "\"Children\""));
+    }
+
+    /// Agent credentials are read as raw tables, so a rewrite must leave
+    /// their `[[api.credentials]]` rows and notes alone.
+    #[test]
+    fn api_credentials_keep_their_rows_when_an_unrelated_key_changes() {
+        const SRC: &str = r#"[api]
+enabled = true
+
+# The laptop agent.
+[[api.credentials]]
+id = "aaaaaaaaaaaa"
+name = "laptop"
+
+# The backup job.
+[[api.credentials]]
+id = "bbbbbbbbbbbb"
+name = "backup" # nightly
+
+[server]
+listen = "127.0.0.1:15353"
+"#;
+        let mut value = parse(SRC);
+        value["api"]["enabled"] = toml::Value::Boolean(false);
+        value["server"]["listen"] = toml::Value::String("127.0.0.1:15354".into());
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(
+            out,
+            SRC.replace("enabled = true", "enabled = false")
+                .replace("15353", "15354")
+        );
+    }
+
+    const ROWS: &str = r#"# note a
+[[devices]]
+id = "a"
+ip = "192.0.2.1"
+
+# note b
+[[devices]]
+id = "b"
+ip = "192.0.2.2"
+
+# note c
+[[devices]]
+id = "c"
+ip = "192.0.2.3"
+"#;
+
+    #[test]
+    fn removing_a_middle_row_keeps_each_comment_with_its_row() {
+        let mut value = parse(ROWS);
+        value["devices"].as_array_mut().unwrap().remove(1);
+
+        let out = render_preserving(ROWS, &value).unwrap();
+
+        assert_eq!(
+            out,
+            ROWS.replace(
+                "# note b\n[[devices]]\nid = \"b\"\nip = \"192.0.2.2\"\n\n",
+                ""
+            )
+        );
+    }
+
+    #[test]
+    fn reordered_rows_keep_their_comments() {
+        let mut value = parse(ROWS);
+        value["devices"].as_array_mut().unwrap().reverse();
+
+        let out = render_preserving(ROWS, &value).unwrap();
+
+        assert_eq!(parse(&out), value, "the rows did not move:\n{out}");
+        for id in ["a", "b", "c"] {
+            let row = format!("# note {id}\n[[devices]]\nid = \"{id}\"");
+            assert!(out.contains(&row), "{id} lost its comment:\n{out}");
+        }
+    }
+
+    /// Text is printed by parsed position, so a moved row has to take its
+    /// sub-table along and a new row has to land where the array puts it.
+    #[test]
+    fn a_moved_row_keeps_its_sub_table_and_a_new_row_lands_in_array_order() {
+        const SRC: &str = r#"[[devices]]
+id = "a"
+[devices.meta]
+note = "first" # kept with a
+
+[server]
+listen = "127.0.0.1:15353"
+
+[[devices]]
+id = "b"
+[devices.meta]
+note = "second"
+"#;
+        let mut value = parse(SRC);
+        let rows = value["devices"].as_array_mut().unwrap();
+        rows.reverse();
+        rows.insert(0, parse("id = \"new\"\n"));
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(parse(&out), value, "{out}");
+        assert!(out.contains("note = \"first\" # kept with a"), "{out}");
+    }
+
+    /// Rows with no `id`, or a repeated one, have no identity to match on.
+    /// The removed row's comment stays in place and the last one drops.
+    #[test]
+    fn rows_without_unique_ids_merge_by_position() {
+        for key in ["name", "id"] {
+            let row = |note: &str, id: &str, ip: &str| {
+                format!("# note {note}\n[[rows]]\n{key} = \"{id}\"\nip = \"{ip}\"\n")
+            };
+            let (a, b) = (row("a", "x", "192.0.2.1"), row("b", "y", "192.0.2.2"));
+            let src = format!("{a}\n{b}\n{}", row("c", "x", "192.0.2.3"));
+            let mut value = parse(&src);
+            value["rows"].as_array_mut().unwrap().remove(1);
+
+            let out = render_preserving(&src, &value).unwrap();
+
+            assert_eq!(parse(&out), value, "{out}");
+            assert_eq!(out, format!("{a}\n{}", row("b", "x", "192.0.2.3")));
+        }
+    }
+
+    /// The banner sits in the removed row's prefix, beside the row's own
+    /// comment. Only the block touching the header is the row's.
+    #[test]
+    fn removing_a_row_keeps_the_banner_above_its_comment() {
+        const SRC: &str = r#"schema_version = 5
+
+# ---- Devices, keep sorted by room ----
+
+# Hall TV
+[[devices]]
+id = "tv"
+
+[[devices]]
+id = "phone"
+"#;
+        let mut value = parse(SRC);
+        value["devices"].as_array_mut().unwrap().remove(0);
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(
+            out,
+            SRC.replace("# Hall TV\n[[devices]]\nid = \"tv\"\n\n", "")
+        );
+    }
+
+    /// A comment under the last key of a row is stored in the next header's
+    /// prefix, so it would leave with a row it has nothing to do with.
+    #[test]
+    fn removing_a_row_keeps_a_comment_left_under_the_row_above() {
+        const SRC: &str = r#"[[devices]]
+id = "a"
+# ip = "192.0.2.9"  disabled until the lease moves
+
+[[devices]]
+id = "b"
+
+[[devices]]
+id = "c"
+"#;
+        let mut value = parse(SRC);
+        value["devices"].as_array_mut().unwrap().remove(1);
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(out, SRC.replace("[[devices]]\nid = \"b\"\n\n", ""));
+    }
+
+    /// With no kept row below it, nothing is left to hold the text.
+    #[test]
+    fn a_comment_above_a_removed_last_row_goes_with_it() {
+        const SRC: &str = r#"[[devices]]
+id = "a"
+# ip = "192.0.2.9"  disabled until the lease moves
+
+[[devices]]
+id = "b"
+"#;
+        let mut value = parse(SRC);
+        value["devices"].as_array_mut().unwrap().remove(1);
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(out, "[[devices]]\nid = \"a\"\n");
+    }
+
+    /// Text from two removed rows lands together, and a blank line keeps it
+    /// from reading as the next row's comment.
+    #[test]
+    fn a_kept_comment_stays_apart_from_the_next_row() {
+        const SRC: &str = r#"[[devices]]
+id = "a"
+# first
+
+[[devices]]
+id = "b"
+# second
+
+[[devices]]
+id = "c"
+[[devices]]
+id = "d"
+"#;
+        let mut value = parse(SRC);
+        value["devices"].as_array_mut().unwrap().drain(1..3);
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(
+            out,
+            "[[devices]]\nid = \"a\"\n# first\n# second\n\n[[devices]]\nid = \"d\"\n"
+        );
+    }
+
+    /// Comparing against the row at the new index would see `ip` as
+    /// unchanged and leave the old address in the file.
+    #[test]
+    fn a_kept_row_compares_with_its_own_old_value() {
+        const SRC: &str = r#"[[devices]]
+id = "a"
+ip = "192.0.2.1"
+
+[[devices]]
+id = "b"
+ip = "192.0.2.2"
+"#;
+        let mut value = parse(SRC);
+        let rows = value["devices"].as_array_mut().unwrap();
+        rows.remove(0);
+        rows[0]["ip"] = toml::Value::String("192.0.2.1".into());
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(parse(&out), value, "{out}");
+    }
+
+    /// One row with no `id`, on either side, sends the array to the
+    /// position merge: the row stays, and so does its comment.
+    #[test]
+    fn a_row_without_an_id_on_one_side_merges_by_position() {
+        const WITH_IDS: &str = r#"# note a
+[[rows]]
+id = "a"
+ip = "192.0.2.1"
+
+# note b
+[[rows]]
+id = "b"
+ip = "192.0.2.2"
+"#;
+        let without_id = WITH_IDS.replace("id = \"b\"\n", "");
+        for (src, target) in [
+            (WITH_IDS, without_id.as_str()),
+            (without_id.as_str(), WITH_IDS),
+        ] {
+            let value = parse(target);
+
+            let out = render_preserving(src, &value).unwrap();
+
+            assert_eq!(parse(&out), value, "{out}");
+            assert!(out.contains("# note b\n[[rows]]"), "{out}");
+        }
+    }
+
+    /// `value` with the first row of `custom_lists` in place of `[]`.
+    fn with_first_list(src: &str) -> toml::Value {
+        let mut value = parse(src);
+        value["custom_lists"] = parse("[[rows]]\nid = \"local\"\n")["rows"].clone();
+        value
+    }
+
+    /// `toml_edit` prints a key's leaf decor inside the `[[...]]` of a
+    /// header, where a line break or a comment does not parse.
+    #[test]
+    fn a_blank_line_above_a_value_moves_above_its_new_rows() {
+        const SRC: &str = r#"schema_version = 5
+
+custom_lists = []
+
+[server]
+listen = "127.0.0.1:15353"
+"#;
+        let value = with_first_list(SRC);
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(parse(&out), value, "{out}");
+        assert_eq!(
+            out,
+            SRC.replace("custom_lists = []", "[[custom_lists]]\nid = \"local\"")
+        );
+    }
+
+    #[test]
+    fn a_comment_above_a_value_moves_above_its_new_rows() {
+        const SRC: &str = r#"schema_version = 5
+# Lists the operator adds.
+custom_lists = []
+
+[server]
+listen = "127.0.0.1:15353"
+"#;
+        let value = with_first_list(SRC);
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(parse(&out), value, "{out}");
+        assert_eq!(
+            out,
+            SRC.replace("custom_lists = []", "[[custom_lists]]\nid = \"local\"")
+        );
+    }
+
+    #[test]
+    fn a_trailing_note_on_a_value_moves_to_its_new_rows() {
+        const SRC: &str = r#"schema_version = 5
+custom_lists = [] # added by hand
+
+[server]
+listen = "127.0.0.1:15353"
+"#;
+        let value = with_first_list(SRC);
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(parse(&out), value, "{out}");
+        assert_eq!(
+            out,
+            SRC.replace(
+                "custom_lists = [] # added by hand",
+                "\n[[custom_lists]] # added by hand\nid = \"local\""
+            )
+        );
+    }
+
+    #[test]
+    fn a_comment_above_a_changed_inline_table_moves_above_its_header() {
+        const SRC: &str = r#"[profiles.kids]
+display_name = "Kids"
+# Kids see no trackers.
+lists = { privacy = "deny" }
+"#;
+        let mut value = parse(SRC);
+        value["profiles"]["kids"]["lists"]
+            .as_table_mut()
+            .unwrap()
+            .insert("ads".into(), toml::Value::String("deny".into()));
+
+        let out = render_preserving(SRC, &value).unwrap();
+
+        assert_eq!(parse(&out), value, "{out}");
+        assert!(
+            out.contains("# Kids see no trackers.\n[profiles.kids.lists]\n"),
+            "{out}"
+        );
     }
 
     /// A new file has no formatting to keep; the seat must still work.

@@ -24,6 +24,7 @@ fn daemon_state(
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&crate::config::settings::CacheConfig::default()),
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         listen_addr: "127.0.0.1:15353".into(),
         upstream_mode: "plain".into(),
@@ -44,7 +45,7 @@ fn daemon_state(
         notification_tx: None,
         reload_coalescer: None,
         oui_table: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
             ListManagerEndpoint::EmptyStable,
         )),
@@ -55,6 +56,9 @@ fn daemon_state(
         cluster_observe: None,
         #[cfg(feature = "cluster")]
         node_controller: None,
+        mcp: None,
+        dns_allow_from: None,
+        audit: None,
     }
 }
 
@@ -409,4 +413,251 @@ async fn expired_plan_refusal_on_the_real_socket_settles_the_journal() {
     let _ = server_task.await;
     let _ = supervisor_shutdown.send(());
     supervisor_task.await.unwrap();
+}
+
+// Suffix warnings through the real socket.
+
+struct SuffixDaemon {
+    _temp: tempfile::TempDir,
+    socket_path: std::path::PathBuf,
+    adapter: OperatorPolicyAdapter,
+    server_task: tokio::task::JoinHandle<()>,
+    supervisor_shutdown: tokio::sync::oneshot::Sender<()>,
+    supervisor_task: tokio::task::JoinHandle<()>,
+}
+
+impl SuffixDaemon {
+    /// A daemon with the lists `a` and `b`; `a` holds one rule, `b` is empty.
+    async fn start(token: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let packs = temp.path().join("packs");
+        let socket_path = temp.path().join("warden.sock");
+        std::fs::create_dir(&packs).unwrap();
+        std::fs::write(
+            &config_path,
+            concat!(
+                "schema_version = 5\n",
+                "[upstream]\nservers = [\"192.0.2.1:53\"]\n",
+                "[server]\ndefault_profile = \"household\"\n",
+                "[profiles.household]\ndisplay_name = \"Whole household\"\nlists = {}\n",
+                "[[custom_lists]]\nid = \"a\"\ndisplay_name = \"A\"\n",
+                "[[custom_lists]]\nid = \"b\"\ndisplay_name = \"B\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(packs.join("a.txt"), b"||old.invalid^\n").unwrap();
+        std::fs::write(packs.join("b.txt"), b"").unwrap();
+        let service = Arc::new(OperatorRulesService::new(config_path.clone()));
+        let (supervisor, jobs) = OperatorRuleJobSupervisor::new(
+            service,
+            OperatorRuleJobConfig::default(),
+            None,
+            Arc::new(|_| {}),
+        );
+        jobs.recover().await.unwrap();
+        let (supervisor_shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let supervisor_task = tokio::spawn(supervisor.run(shutdown_rx));
+        let state = Arc::new(daemon_state(token, config_path, jobs));
+        let server_task = spawn_ipc_server(socket_path.clone(), state).await.unwrap();
+        register_test_token(&socket_path, token);
+        let adapter = OperatorPolicyAdapter::connect(socket_path.clone())
+            .await
+            .unwrap();
+        Self {
+            _temp: temp,
+            socket_path,
+            adapter,
+            server_task,
+            supervisor_shutdown,
+            supervisor_task,
+        }
+    }
+
+    async fn revision(&self) -> String {
+        read_catalog(self.socket_path.clone())
+            .await
+            .unwrap()
+            .metadata
+            .config_revision
+    }
+
+    /// Plan `operations` on the daemon and return the workflow holding the plan.
+    async fn plan(&self, operations: Vec<Operation>) -> OperatorPolicyWorkflow {
+        let mut workflow = OperatorPolicyWorkflow::new(self.revision().await, operations).unwrap();
+        let planning = workflow.begin_plan().unwrap();
+        let plan = self
+            .adapter
+            .create_plan(planning.request.clone(), planning.page)
+            .await
+            .unwrap();
+        assert!(workflow.finish_plan(planning.ticket, Ok(plan)));
+        workflow
+    }
+
+    async fn stop(self) {
+        self.server_task.abort();
+        let _ = self.server_task.await;
+        let _ = self.supervisor_shutdown.send(());
+        self.supervisor_task.await.unwrap();
+    }
+}
+
+fn planned(workflow: &OperatorPolicyWorkflow) -> &crate::tui::operator_policy::RetainedPlan {
+    match &workflow.state {
+        WorkflowState::Planned { plan, .. } => plan,
+        other => panic!("not planned: {other:?}"),
+    }
+}
+
+fn warnings(plan: &crate::tui::operator_policy::RetainedPlan) -> Vec<&str> {
+    plan.impact_rows
+        .iter()
+        .filter(|row| row.kind == "warning")
+        .map(|row| row.value.as_str())
+        .collect()
+}
+
+fn deny(list: &str, domain: &str) -> Operation {
+    Operation::AddDomainRule {
+        id: list.into(),
+        domain: domain.into(),
+        action: RuleAction::Deny,
+    }
+}
+
+#[tokio::test]
+async fn the_review_screen_shows_the_daemon_suffix_warning_at_80x24() {
+    let daemon = SuffixDaemon::start("test-tui-suffix-screen").await;
+    let workflow = daemon.plan(vec![deny("a", "co.uk")]).await;
+    let warning = warnings(planned(&workflow))[0].to_string();
+    let mut app = crate::tui::App::known_standalone_for_test();
+    app.operator_policy = Some(super::PolicyDialog {
+        id: 1,
+        origin: super::PolicyOrigin::Mount,
+        workflow: Some(workflow),
+        adapter: None,
+        preparing: false,
+        preparation_error: None,
+        prefix_outcome: None,
+        discard_operations: None,
+    });
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| crate::tui::ui::render(frame, &mut app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let text: String = buffer
+        .content()
+        .chunks(buffer.area.width as usize)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>() + "\n")
+        .collect();
+    let labelled = format!("warning: {warning}");
+    for line in crate::tui::text::wrap(&labelled, crate::tui::modal_form::VERBATIM_WRAP) {
+        assert!(text.contains(line.trim_end()), "missing {line:?}:\n{text}");
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_whole_suffix_rule_plans_one_warning_and_still_applies() {
+    let daemon = SuffixDaemon::start("test-tui-suffix-apply").await;
+    let mut workflow = daemon.plan(vec![deny("a", "co.uk")]).await;
+    let plan = planned(&workflow).clone();
+    assert_eq!(plan.summary.warning_count, 1);
+    assert_eq!(
+        warnings(&plan),
+        vec![crate::mcp::psl::suffix_warning("a", "||co.uk^")
+            .unwrap()
+            .as_str()]
+    );
+    let apply = workflow.begin_apply().unwrap();
+    let receipt = daemon.adapter.apply(&apply.plan).await.unwrap();
+    assert_eq!(receipt.persistence, PersistenceState::Committed);
+    let list = read_catalog(daemon.socket_path.clone())
+        .await
+        .unwrap()
+        .lists
+        .into_iter()
+        .find(|list| list.id == "a")
+        .unwrap();
+    let rules = read_rules(
+        daemon.socket_path.clone(),
+        list.id,
+        list.config_revision,
+        list.pack_revision,
+    )
+    .await
+    .unwrap();
+    assert!(rules.rows.iter().any(|row| row.raw == "||co.uk^"));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn replacing_a_row_with_a_suffix_rule_plans_one_warning() {
+    let daemon = SuffixDaemon::start("test-tui-suffix-replace").await;
+    let list = read_catalog(daemon.socket_path.clone())
+        .await
+        .unwrap()
+        .lists
+        .into_iter()
+        .find(|list| list.id == "a")
+        .unwrap();
+    let rules = read_rules(
+        daemon.socket_path.clone(),
+        list.id.clone(),
+        list.config_revision,
+        list.pack_revision,
+    )
+    .await
+    .unwrap();
+    let workflow = daemon
+        .plan(vec![Operation::ReplaceRule {
+            id: "a".into(),
+            row_ref: rules.rows[0].row_ref.clone(),
+            rule: "||com^".into(),
+        }])
+        .await;
+    let plan = planned(&workflow);
+    assert_eq!(plan.summary.warning_count, 1);
+    assert_eq!(
+        warnings(plan),
+        vec![crate::mcp::psl::suffix_warning("a", "||com^")
+            .unwrap()
+            .as_str()]
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_registrable_domain_rule_plans_no_warning() {
+    let daemon = SuffixDaemon::start("test-tui-suffix-none").await;
+    let workflow = daemon.plan(vec![deny("a", "example.co.uk")]).await;
+    let plan = planned(&workflow);
+    assert_eq!(plan.summary.warning_count, 0);
+    assert!(warnings(plan).is_empty());
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_held_batch_on_two_lists_plans_one_warning_per_list() {
+    let daemon = SuffixDaemon::start("test-tui-suffix-batch").await;
+    let workflow = daemon
+        .plan(vec![deny("a", "co.uk"), deny("b", "com")])
+        .await;
+    let plan = planned(&workflow);
+    assert_eq!(plan.summary.warning_count, 2);
+    let got = warnings(plan);
+    assert_eq!(got.len(), 2);
+    assert!(got.contains(
+        &crate::mcp::psl::suffix_warning("a", "||co.uk^")
+            .unwrap()
+            .as_str()
+    ));
+    assert!(got.contains(
+        &crate::mcp::psl::suffix_warning("b", "||com^")
+            .unwrap()
+            .as_str()
+    ));
+    daemon.stop().await;
 }

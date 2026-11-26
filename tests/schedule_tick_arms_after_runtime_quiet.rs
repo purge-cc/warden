@@ -1,4 +1,4 @@
-//! rev-2606 s-sched-disc-1 — the daemon's 60 s schedule tick was gated on
+//! an internal review s-sched-disc-1 — the daemon's 60 s schedule tick was gated on
 //! `has_schedules`, a bool frozen at boot and never refreshed by reload. A box
 //! that booted with zero schedules had the tick disarmed for the life of the
 //! process, so the FIRST `warden device quiet <dev> --for 1m` (which writes a
@@ -10,15 +10,17 @@
 //! signal loop itself is private and 16-arg, so this test pins the two halves
 //! the gate now tracks, against the REAL on-disk load path:
 //!   1. an empty-schedule config loads with `schedules.is_empty()` — boot ⇒
-//!      gate false (zero per-60 s I/O on a schedule-free box, e.g. the Pi);
+//!      gate false (zero per-60 s I/O on a schedule-free box);
 //!   2. after a quiet-shaped one-shot row is appended, `load_config` reports
 //!      `!schedules.is_empty()` — the exact value `handle_reload` returns, so
 //!      the reload arms the tick (the bug: it never did);
-//!   3. `prune_expired_schedules` — the work the re-armed tick performs every
-//!      60 s — drops the lapsed row and keeps a still-future one.
+//!   3. `prune_expired_schedules` drops the lapsed row and keeps a still-future
+//!      one. The re-armed tick does not prune: every 60 s it only refreshes the
+//!      schedules (`handle_schedule_tick` calls `refresh_schedules`), and
+//!      `warden device quiet` is the caller that prunes.
 //!
 //! The end-to-end "device un-quiets within ~60 s of expiry without a manual
-//! reload" is CT-smoke-proven on the isolated `:15353` daemon (see DONE.md).
+//! reload" is CT-smoke-proven on the isolated `:15353` daemon (see the project history).
 
 use purge_warden::cli::commands::schedules::prune_expired_schedules;
 use purge_warden::config::loader::{load_current_config, LoadedConfig};
@@ -120,8 +122,8 @@ expires_at = "{future}"
     );
     assert_eq!(loaded.config.schedules.len(), 2);
 
-    // The work the re-armed 60 s tick performs: drop the lapsed row, keep the
-    // future one.
+    // The prune `warden device quiet` runs (the 60 s tick only refreshes the
+    // schedules): drop the lapsed row, keep the future one.
     let pruned = prune_expired_schedules(&path, &loaded, now()).expect("prune");
     assert_eq!(pruned, vec!["quiet-x-expired".to_string()]);
 

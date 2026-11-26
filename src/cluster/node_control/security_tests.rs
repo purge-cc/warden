@@ -166,7 +166,7 @@ fn identity(byte: char) -> ArtifactIdentity {
     }
 }
 
-fn test_peer(
+pub(super) fn test_peer(
     node_id: String,
     name: &str,
     endpoint: SocketAddr,
@@ -193,7 +193,7 @@ fn test_peer(
     }
 }
 
-fn test_operation(
+pub(super) fn test_operation(
     operation_id: String,
     source_id: String,
     target_id: String,
@@ -1334,6 +1334,13 @@ async fn acknowledged_detach_can_reassociate_same_stable_target_with_fresh_crede
         crate::cluster::membership::now().unwrap(),
     )
     .unwrap();
+    // The source claims with this token next, often while the lock is busy.
+    assert!(super::tests::admitted_with_the_lock_held(
+        &controller.master,
+        &controller.claim_tokens,
+        &original.secret.0,
+        claim_hashes,
+    ));
     let old_source_credential = SecretString(crate::auth::token::generate_token().0);
     let first_claim = controller
         .accept_bootstrap(BootstrapClaimRequest {
@@ -1347,6 +1354,13 @@ async fn acknowledged_detach_can_reassociate_same_stable_target_with_fresh_crede
         })
         .await
         .unwrap();
+    // The source's first call after its claim carries this credential.
+    assert!(super::tests::admitted_with_the_lock_held(
+        &controller.master,
+        &controller.peer_credentials,
+        &first_claim.target_credential.0,
+        peer_hashes,
+    ));
     let add = test_operation(
         add_operation_id.clone(),
         source_id.clone(),
@@ -1986,6 +2000,14 @@ async fn add_preview_pins_the_reviewed_corpus_until_the_record_owns_it() {
             assert_eq!(operation.phase, NodeOperationPhase::PreparingTarget);
             assert_eq!(operation.message, PREPARE_ADD_FAILED_MESSAGE);
             assert!(kept, "the retained Add lost its reviewed corpus");
+            let peer = state.peers.values().next().unwrap();
+            // The destination calls back with this credential while it stages.
+            assert!(super::tests::admitted_with_the_lock_held(
+                &master,
+                &source.peer_credentials,
+                &peer.issued_incoming_credential.as_ref().unwrap().0,
+                peer_hashes,
+            ));
         } else {
             assert!(state.operations.is_empty());
             assert!(!kept, "a refused claim kept its corpus pin");
@@ -2122,6 +2144,13 @@ async fn cancel_after_primary_admission_withdraws_it_and_restarts_once() {
         );
         if committed {
             source.admit_prepared_target(&operation).await.unwrap();
+            // The new member replicates with this credential at once.
+            assert!(super::tests::admitted_with_the_lock_held(
+                &master,
+                &source.roster_credentials,
+                &operation.replication_credential.as_ref().unwrap().0,
+                |guard| crate::cluster::membership::MembershipStore::open(guard)?.credential_set(),
+            ));
         }
 
         let reply = source

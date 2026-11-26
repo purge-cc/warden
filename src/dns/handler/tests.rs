@@ -79,7 +79,7 @@ fn empty_records_returns_none() {
     assert!(cname_chain_blocked(&[], 16, |t| filter.is_blocked(t)).is_none());
 }
 
-// --- check_pre_query qtype gate (query-validator-01, rev-2606) ---
+// --- check_pre_query qtype gate (query-validator-01, an internal review) ---
 
 fn default_security_layer() -> SecurityLayer {
     SecurityLayer::from_config(
@@ -358,7 +358,7 @@ fn ptr_flood_trips_the_rate_gate_while_reverse_lookups_never_create_a_bucket() {
 
 #[test]
 fn cname_chain_depth_exceeded_fails_closed() {
-    // handler-02 (rev-2606): a chain longer than the cap counts as
+    // handler-02 (an internal review): a chain longer than the cap counts as
     // BLOCKED — mirrors walk_response's CnameDepthExceeded on the
     // request path. Pre-fix the walker returned None here (fail
     // open) and the prefetch paths cached the over-long chain.
@@ -516,7 +516,30 @@ fn source_allowed_family_mismatch_refused() {
     assert!(!source_allowed(IpAddr::V6(Ipv6Addr::LOCALHOST), Some(&acl)));
 }
 
-// ── send_block_response dispatch (Sprint 23 s23-block-response-handler) ──
+/// A reload, and the agent server's query check, reach the allow list only
+/// through this handle once the handler has moved into the DNS server, so
+/// the handle must be the cell the query path reads.
+#[tokio::test]
+async fn a_list_stored_through_the_allow_from_handle_refuses_other_sources() {
+    let upstream = Arc::new(RecordingUpstream::default());
+    let handler = handler_with(
+        resolver_with_network_name("lab-host", false, None),
+        Arc::clone(&upstream),
+        60,
+        None,
+    );
+    let open = drive(&handler, &net_name_request("example.com", RecordType::A)).await;
+    assert_eq!(open.rcode(), Some(ResponseCode::NoError));
+    assert_eq!(upstream.calls(), 1);
+    handler
+        .allow_from_handle()
+        .store(Some(Arc::new(vec![cidr("192.0.2.0/24")])));
+    let sink = drive(&handler, &net_name_request("example.com", RecordType::A)).await;
+    assert_eq!(sink.rcode(), Some(ResponseCode::Refused));
+    assert_eq!(upstream.calls(), 1);
+}
+
+// ── send_block_response dispatch (an earlier release s23-block-response-handler) ──
 
 /// Capturing mock for the hickory `ResponseHandler` trait. Stores
 /// the `ResponseCode` of the most recent `send_response` call so
@@ -771,7 +794,7 @@ async fn send_block_response_zero_aaaa_returns_noerror_and_canned_record() {
     // AAAA branch of send_blocked — mirror of the A test. Pins the
     // explicit set_response_code(NoError) call so a refactor that
     // drops it leaves the test failing instead of silently
-    // depending on hickory's default. Closes Sprint 9 audit bug #1
+    // depending on hickory's default. Closes an earlier release audit bug #1
     // for the IPv6 path.
     let req = test_request();
     let qname = Name::from_str("ads.example.com").unwrap();
@@ -1032,7 +1055,7 @@ fn prefetch_helper_depth_capped_at_configured_limit() {
     // L-8 (rev-2026-04-cname-prefetch-cap) regression pin: the
     // pre-fix prefetch CNAME inspection used `iter().any(...)` and
     // walked the entire chain unbounded. The cap still stops the
-    // scan at cname_max_depth — but per handler-02 (rev-2606) the
+    // scan at cname_max_depth — but per handler-02 (an internal review) the
     // cap trip now FAILS CLOSED (returns the hop at the cap as
     // blocked) instead of returning None, mirroring walk_response's
     // CnameDepthExceeded. The filter probe count check below pins
@@ -1075,7 +1098,7 @@ fn check_cname_chain_blocks_via_resolved_profile() {
         cname_record("alias.example.com.", "hop1.example.com.", 300),
         cname_record("hop1.example.com.", "evil.example.com.", 300),
     ];
-    // §4.5 Sprint 2/2: post wire-in the request-path uses
+    // §4.5 an earlier release: post wire-in the request-path uses
     // `walk_response` directly. The flat-filter fallback this test
     // pinned now lives in `cname_chain_blocked` (still pub(crate) for
     // the prefetch path).
@@ -1121,7 +1144,7 @@ async fn cached_nodata_response_includes_soa_in_authority() {
     assert_eq!(handler.answer_count(), 0);
 }
 
-// ── Sprint 43 T4: per-device overlay path ─────────────────
+// ── an earlier release: per-device overlay path ─────────────────
 
 use ahash::RandomState;
 use std::collections::HashSet;
@@ -4116,4 +4139,489 @@ async fn empty_global_local_table_behaves_like_none() {
         Some(queries.len()),
         "every query must reach the upstream"
     );
+}
+
+/// Keeps every lookup waiting until the test adds permits to `gate`.
+#[derive(Clone)]
+struct GatedUpstream {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+impl GatedUpstream {
+    fn new() -> Self {
+        Self {
+            calls: Arc::default(),
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl Upstream for GatedUpstream {
+    async fn lookup(
+        &self,
+        name: &Name,
+        _record_type: RecordType,
+        _ecs: Option<crate::dns::edns::EdnsClientSubnet>,
+    ) -> Result<crate::upstream::UpstreamResponse, DnsError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(self.gate.acquire().await);
+        Ok(crate::upstream::UpstreamResponse {
+            records: vec![Record::from_rdata(
+                name.clone(),
+                60,
+                RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
+            )],
+            response_code: ResponseCode::NoError,
+            generation: None,
+            soa_minimum_ttl: None,
+            #[cfg(feature = "dnssec")]
+            authority: Vec::new(),
+        })
+    }
+}
+
+fn handler_with_load(
+    upstream: Arc<dyn Upstream>,
+    cache: DnsCache,
+    load: &Arc<QueryLoad>,
+) -> ForwardHandler {
+    ForwardHandler::new(
+        upstream,
+        Arc::new(FilterEngine::new()),
+        cache,
+        Some(permissive_test_resolver()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        60,
+        None,
+        0.0,
+        16,
+    )
+    .with_query_load(Arc::clone(load))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stopped_server_lets_go_of_its_socket() {
+    let load = Arc::new(QueryLoad::default());
+    let server = crate::dns::server::DnsServer::new(
+        build_test_handler(Arc::new(RecordingUpstream::default())),
+        "127.0.0.1:0".parse().unwrap(),
+        std::time::Duration::from_secs(1),
+        Arc::clone(&load),
+    )
+    .await
+    .unwrap();
+    assert_eq!(load.snapshot().dropped_at_socket, Some(0));
+
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let run = tokio::spawn(server.run(stopped));
+    stop.send(()).unwrap();
+    run.await.unwrap().unwrap();
+    assert_eq!(load.snapshot().dropped_at_socket, None);
+}
+
+/// Twelve lookups named by `name_of`, against a cap of 2 and a gated primary
+/// behind a circuit breaker: 2 wait on the upstream and 10 get SERVFAIL at
+/// once, which the breaker never sees.
+async fn twelve_lookups_over_a_cap_of_two(name_of: fn(usize) -> String, upstream_calls: usize) {
+    let upstream = GatedUpstream::new();
+    let breaker = Arc::new(crate::upstream::circuit::CircuitBreaker::new(Box::new(
+        upstream.clone(),
+    )));
+    let load = Arc::new(QueryLoad::new(4));
+    let handler = Arc::new(handler_with_load(
+        Arc::clone(&breaker) as Arc<dyn Upstream>,
+        DnsCache::new(&cache_test_config()),
+        &load,
+    ));
+
+    let lookups: Vec<_> = (0..12)
+        .map(|i| {
+            let handler = Arc::clone(&handler);
+            let request = net_name_request(&name_of(i), RecordType::A);
+            tokio::spawn(async move { drive(&handler, &request).await.rcode() })
+        })
+        .collect();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while load.snapshot().upstream_capped_servfail < 10 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("lookups over the cap must not wait on the upstream");
+
+    assert_eq!(load.snapshot().upstream_in_flight, 2);
+    assert_eq!(upstream.calls(), upstream_calls);
+    assert!(breaker.state() == crate::upstream::circuit::State::Closed);
+
+    upstream.gate.add_permits(2);
+    let mut answered = 0;
+    let mut refused = 0;
+    for lookup in lookups {
+        match lookup.await.unwrap() {
+            Some(ResponseCode::NoError) => answered += 1,
+            Some(ResponseCode::ServFail) => refused += 1,
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+    assert_eq!((answered, refused), (2, 10));
+    assert_eq!(load.snapshot().upstream_in_flight, 0);
+    assert_eq!(load.snapshot().upstream_capped_servfail, 10);
+    assert!(breaker.state() == crate::upstream::circuit::State::Closed);
+}
+
+#[tokio::test]
+async fn lookups_over_the_upstream_cap_get_servfail_and_the_breaker_stays_closed() {
+    twelve_lookups_over_a_cap_of_two(|i| format!("name-{i}.example"), 2).await;
+}
+
+#[tokio::test]
+async fn waiters_on_one_upstream_call_each_count_against_the_cap() {
+    twelve_lookups_over_a_cap_of_two(|_| "same.example".to_string(), 1).await;
+}
+
+/// A flood reaches the over-cap paths per query, so they must stay quiet.
+fn assert_no_line_at_info_or_above() {
+    let logged = crate::common::log_capture::take_log_capture();
+    let lines: Vec<_> = logged
+        .iter()
+        .filter(|(level, _)| *level <= tracing::Level::INFO)
+        .collect();
+    assert!(lines.is_empty(), "logged per query: {lines:?}");
+}
+
+#[tokio::test]
+async fn over_the_upstream_cap_a_servfail_logs_nothing() {
+    let upstream = Arc::new(RecordingUpstream::default());
+    let load = Arc::new(QueryLoad::new(1));
+    let cache = DnsCache::new(&cache_test_config());
+    let handler = handler_with_load(Arc::clone(&upstream) as Arc<dyn Upstream>, cache, &load);
+
+    let _cap = load.upstream.try_take().expect("the cap of 1 is free");
+    crate::common::log_capture::arm_log_capture();
+    let refused = query_handler(&handler, "capped.example", RecordType::A).await;
+    assert_no_line_at_info_or_above();
+    assert_eq!(refused.rcode(), Some(ResponseCode::ServFail));
+    assert_eq!(load.snapshot().upstream_capped_servfail, 1);
+}
+
+#[tokio::test]
+async fn over_the_upstream_cap_a_stale_entry_is_served_and_counted() {
+    let mut cfg = cache_test_config();
+    cfg.min_ttl_secs = 1;
+    cfg.max_ttl_secs = 1;
+    let cache = DnsCache::new(&cfg);
+    cache
+        .insert(
+            "stale.example",
+            RecordType::A,
+            DNSClass::IN,
+            vec![a_record("stale.example.", 60)],
+            ResponseCode::NoError,
+            None,
+            None,
+        )
+        .await;
+    let upstream = Arc::new(RecordingUpstream::default());
+    let load = Arc::new(QueryLoad::new(1));
+    let handler = handler_with_load(Arc::clone(&upstream) as Arc<dyn Upstream>, cache, &load);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    let cap = load.upstream.try_take().expect("the cap of 1 is free");
+    crate::common::log_capture::arm_log_capture();
+    let stale = query_handler(&handler, "stale.example", RecordType::A).await;
+    assert_no_line_at_info_or_above();
+    assert_eq!(stale.rcode(), Some(ResponseCode::NoError));
+    assert_eq!(stale.answer_count(), 1);
+    assert_eq!(load.snapshot().upstream_capped_stale, 1);
+    assert_eq!(upstream.calls(), 0);
+
+    drop(cap);
+    query_handler(&handler, "stale.example", RecordType::A).await;
+    assert_eq!(upstream.calls(), 1, "a freed slot forwards again");
+}
+
+/// A stats engine and an on-disk query log wired into one handler.
+struct Recording {
+    stats: Arc<StatsEngine>,
+    log_path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Recording {
+    fn attach(handler: &mut ForwardHandler) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("query.log");
+        let stats = Arc::new(StatsEngine::new(
+            &crate::config::settings::TrackingConfig::default(),
+        ));
+        let log = crate::tracking::query_log::QueryLog::start(log_path.clone(), 1 << 20, 3, 7);
+        stats.attach_query_log(Arc::new(log), log_path.clone());
+        handler.stats = Some(Arc::clone(&stats));
+        Self {
+            stats,
+            log_path,
+            _dir: dir,
+        }
+    }
+
+    /// The one query sent so far left one log row and one count.
+    async fn assert_one(&self, result: &str, blocked: u64, failed: u64) {
+        let log = self.stats.detach_query_log().expect("a log is attached");
+        Arc::try_unwrap(log)
+            .ok()
+            .expect("the engine held the only handle")
+            .shutdown()
+            .await;
+        let rows = std::fs::read_to_string(&self.log_path).unwrap();
+        let rows: Vec<String> = rows
+            .lines()
+            .map(|row| {
+                serde_json::from_str::<crate::tracking::query_log::QueryLogEntry>(row)
+                    .unwrap()
+                    .result
+            })
+            .collect();
+        assert_eq!(rows, [result]);
+
+        let load = |counter: &std::sync::atomic::AtomicU64| {
+            counter.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let global = &self.stats.global;
+        assert_eq!(
+            (
+                load(&global.total_queries),
+                load(&global.total_blocked),
+                load(&global.total_failed),
+            ),
+            (1, blocked, failed)
+        );
+        let series = &self.stats.time_series;
+        for buckets in [series.hourly_snapshot(), series.daily_snapshot()] {
+            let queries: u64 = buckets.iter().map(|b| b.queries).sum();
+            let blocks: u64 = buckets.iter().map(|b| b.blocked).sum();
+            let failures: u64 = buckets.iter().map(|b| b.failed).sum();
+            assert_eq!((queries, blocks, failures), (1, blocked, failed));
+        }
+    }
+
+    /// The row [`Self::assert_one`] found.
+    fn row(&self) -> crate::tracking::query_log::QueryLogEntry {
+        let row = std::fs::read_to_string(&self.log_path).unwrap();
+        serde_json::from_str(row.trim()).unwrap()
+    }
+}
+
+fn failing_upstream() -> Arc<FailingResponseUpstream> {
+    Arc::new(FailingResponseUpstream {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    })
+}
+
+/// A cache whose only entry, for `domain`, has already expired.
+async fn stale_cache(domain: &str, record: Record) -> DnsCache {
+    let mut cfg = cache_test_config();
+    cfg.min_ttl_secs = 1;
+    cfg.max_ttl_secs = 1;
+    let cache = DnsCache::new(&cfg);
+    cache
+        .insert(
+            domain,
+            RecordType::A,
+            DNSClass::IN,
+            vec![record],
+            ResponseCode::NoError,
+            None,
+            None,
+        )
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    cache
+}
+
+#[tokio::test]
+async fn an_answered_lookup_is_recorded_once_as_allowed() {
+    let load = Arc::new(QueryLoad::new(4));
+    let mut handler = handler_with_load(
+        Arc::new(RecordingUpstream::default()),
+        DnsCache::new(&cache_test_config()),
+        &load,
+    );
+    let recording = Recording::attach(&mut handler);
+
+    let answer = query_handler(&handler, "plain.example", RecordType::A).await;
+    assert_eq!(answer.rcode(), Some(ResponseCode::NoError));
+    recording.assert_one("ALLOWED", 0, 0).await;
+}
+
+#[tokio::test]
+async fn a_cname_blocked_answer_is_recorded_once_as_blocked() {
+    let upstream = Arc::new(FixedResponseUpstream::new(
+        vec![cname_record("alias.example.", "tracker.example.", 60)],
+        ResponseCode::NoError,
+    ));
+    let mut handler = operator_rules_handler(
+        upstream,
+        DnsCache::new(&cache_test_config()),
+        "tracker.example",
+    );
+    let recording = Recording::attach(&mut handler);
+
+    let blocked = query_handler(&handler, "alias.example", RecordType::A).await;
+    assert_eq!(
+        blocked.answers()[0].data,
+        RData::A(A(Ipv4Addr::UNSPECIFIED))
+    );
+    recording.assert_one("BLOCKED", 1, 0).await;
+    assert_eq!(
+        recording.row().cname_chain_via.as_deref(),
+        Some("tracker.example")
+    );
+}
+
+#[tokio::test]
+async fn an_ip_blocked_answer_is_recorded_once_as_blocked() {
+    let load = Arc::new(QueryLoad::new(4));
+    let mut handler = handler_with_load(
+        Arc::new(RecordingUpstream::default()),
+        DnsCache::new(&cache_test_config()),
+        &load,
+    );
+    let mut blocked_ips: HashSet<IpAddr, RandomState> = HashSet::default();
+    blocked_ips.insert(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+    handler.ip_filter = Some(Arc::new(IpFilter::with_ips(blocked_ips)));
+    let recording = Recording::attach(&mut handler);
+
+    let blocked = query_handler(&handler, "plain.example", RecordType::A).await;
+    assert_eq!(
+        blocked.answers()[0].data,
+        RData::A(A(Ipv4Addr::UNSPECIFIED))
+    );
+    recording.assert_one("BLOCKED", 1, 0).await;
+}
+
+#[tokio::test]
+async fn a_failed_lookup_is_recorded_once_as_failed() {
+    let load = Arc::new(QueryLoad::new(4));
+    let mut handler = handler_with_load(
+        failing_upstream(),
+        DnsCache::new(&cache_test_config()),
+        &load,
+    );
+    let recording = Recording::attach(&mut handler);
+
+    let request = net_name_request("down.example", RecordType::A);
+    let outcome = handler
+        .handle_inner(&request, &mut CapturingHandler::new())
+        .await;
+    assert!(outcome.is_err(), "handle_request answers SERVFAIL for this");
+    recording.assert_one("FAILED", 0, 1).await;
+}
+
+/// An upstream REFUSED reaches the client as it is, and it is no security
+/// refusal of ours.
+#[tokio::test]
+async fn an_upstream_error_answer_is_recorded_once_as_failed() {
+    for rcode in [ResponseCode::ServFail, ResponseCode::Refused] {
+        let load = Arc::new(QueryLoad::new(4));
+        let mut handler = handler_with_load(
+            Arc::new(FixedResponseUpstream::new(Vec::new(), rcode)),
+            DnsCache::new(&cache_test_config()),
+            &load,
+        );
+        let recording = Recording::attach(&mut handler);
+
+        let answer = query_handler(&handler, "sick.example", RecordType::A).await;
+        assert_eq!(answer.rcode(), Some(rcode));
+        recording.assert_one("FAILED", 0, 1).await;
+        let refused = &recording.stats.global.total_refused_security;
+        assert_eq!(refused.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+}
+
+/// An upstream error answer never falls back to a stale entry.
+#[tokio::test]
+async fn an_upstream_error_answer_over_a_stale_entry_is_recorded_once_as_failed() {
+    let cache = stale_cache("stale.example", a_record("stale.example.", 60)).await;
+    let load = Arc::new(QueryLoad::new(4));
+    let upstream = FixedResponseUpstream::new(Vec::new(), ResponseCode::ServFail);
+    let mut handler = handler_with_load(Arc::new(upstream), cache, &load);
+    let recording = Recording::attach(&mut handler);
+
+    let answer = query_handler(&handler, "stale.example", RecordType::A).await;
+    assert_eq!(answer.rcode(), Some(ResponseCode::ServFail));
+    recording.assert_one("FAILED", 0, 1).await;
+}
+
+#[tokio::test]
+async fn a_lookup_over_the_cap_is_recorded_once_as_failed() {
+    let load = Arc::new(QueryLoad::new(1));
+    let mut handler = handler_with_load(
+        Arc::new(RecordingUpstream::default()),
+        DnsCache::new(&cache_test_config()),
+        &load,
+    );
+    let recording = Recording::attach(&mut handler);
+
+    let _cap = load.upstream.try_take().expect("the cap of 1 is free");
+    let refused = query_handler(&handler, "capped.example", RecordType::A).await;
+    assert_eq!(refused.rcode(), Some(ResponseCode::ServFail));
+    recording.assert_one("FAILED", 0, 1).await;
+}
+
+#[tokio::test]
+async fn a_stale_serve_is_recorded_once_as_stale() {
+    let cache = stale_cache("stale.example", a_record("stale.example.", 60)).await;
+    let load = Arc::new(QueryLoad::new(4));
+    let mut handler = handler_with_load(failing_upstream(), cache, &load);
+    let recording = Recording::attach(&mut handler);
+
+    let stale = query_handler(&handler, "stale.example", RecordType::A).await;
+    assert_eq!(stale.answer_count(), 1);
+    recording.assert_one("STALE", 0, 0).await;
+}
+
+#[tokio::test]
+async fn a_stale_serve_over_the_cap_is_recorded_once_as_stale() {
+    let cache = stale_cache("stale.example", a_record("stale.example.", 60)).await;
+    let load = Arc::new(QueryLoad::new(1));
+    let mut handler = handler_with_load(Arc::new(RecordingUpstream::default()), cache, &load);
+    let recording = Recording::attach(&mut handler);
+
+    let _cap = load.upstream.try_take().expect("the cap of 1 is free");
+    let stale = query_handler(&handler, "stale.example", RecordType::A).await;
+    assert_eq!(stale.answer_count(), 1);
+    recording.assert_one("STALE", 0, 0).await;
+}
+
+#[tokio::test]
+async fn a_stale_entry_blocked_on_the_recheck_is_recorded_once_as_blocked() {
+    let cname = cname_record("alias.example.", "tracker.example.", 60);
+    let cache = stale_cache("alias.example", cname).await;
+    let load = Arc::new(QueryLoad::new(1));
+    let upstream = Arc::new(FixedResponseUpstream::new(
+        Vec::new(),
+        ResponseCode::NoError,
+    ));
+    let mut handler = operator_rules_handler(upstream, cache, "tracker.example")
+        .with_query_load(Arc::clone(&load));
+    let recording = Recording::attach(&mut handler);
+
+    let _cap = load.upstream.try_take().expect("the cap of 1 is free");
+    let blocked = query_handler(&handler, "alias.example", RecordType::A).await;
+    assert_eq!(
+        blocked.answers()[0].data,
+        RData::A(A(Ipv4Addr::UNSPECIFIED))
+    );
+    recording.assert_one("BLOCKED", 1, 0).await;
 }

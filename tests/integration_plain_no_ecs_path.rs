@@ -1,4 +1,4 @@
-//! §4.8 Sprint 1/2 regression guard: with `[upstream.ecs] enabled = false`,
+//! §4.8 an earlier release regression guard: with `[upstream.ecs] enabled = false`,
 //! the plain transport stays on `hickory_resolver::Resolver` and the
 //! pre-§4.8 wire behaviour is preserved bit-for-bit. LAN-only deploys
 //! must observe ZERO behavioural change.

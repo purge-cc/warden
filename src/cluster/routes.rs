@@ -4,14 +4,14 @@
 //! `cluster.enabled && role == primary`. The cluster routes carry their own
 //! auth layer, distinct from `/api`'s:
 //!   1. optional `allow_peer` CIDR gate (defence-in-depth — network layer);
-//!   2. the SHARED per-IP [`crate::auth::middleware::AuthRateLimiter`] from `ApiState`;
+//!   2. the per-IP [`crate::auth::middleware::AuthRateLimiter`] shared with `/api`;
 //!   3. a DISTINCT cluster bearer token verified constant-time against
 //!      `[cluster] token_hash` — the API token does NOT work here.
 
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Extension, Path as RoutePath, Query, State};
@@ -25,9 +25,38 @@ use tower_http::timeout::TimeoutLayer;
 use crate::api::state::ApiState;
 use crate::auth::token::verify_token;
 use crate::config::cidr::any_contains;
+use crate::config::write_lock::{acquire_for_migration_within, client_text, MigrationWriteLock};
 use anyhow::Context;
 
 use super::dto::{ClusterStats, ClusterStatusResponse, HeartbeatRequest};
+
+/// How long a replication request waits at each lock take. A request takes the
+/// lock at most twice, so both waits and the work end before a secondary's
+/// request timeout and no blocking task outlives its client.
+const PEER_LOCK_WAIT: Duration = Duration::from_secs(4);
+const _: () = assert!(2 * PEER_LOCK_WAIT.as_secs() < super::poll::REQUEST_TIMEOUT.as_secs());
+
+fn peer_lock(master: &std::path::Path) -> anyhow::Result<MigrationWriteLock> {
+    acquire_for_migration_within(master, PEER_LOCK_WAIT)
+}
+
+/// Enrollments in flight, apart from the shared cluster permits.
+pub(super) const ENROLL_PERMITS: usize = 4;
+/// An enrollment body is a few hundred bytes sent with its headers.
+const ENROLL_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+const ENROLL_BODY_LIMIT: usize = 8192;
+
+/// The roster set the daemon's writers refresh: the Nodes controller's when
+/// one runs, as its Add admits members too.
+fn roster_credentials(
+    state: &ApiState,
+    context: &super::state::MembershipContext,
+) -> Arc<super::credential_set::CredentialSet> {
+    state.node_controller.as_ref().map_or_else(
+        || Arc::clone(&context.credentials),
+        |controller| Arc::clone(&controller.roster_credentials),
+    )
+}
 
 /// Build the cluster sub-router (routes + cluster auth layer). The `State` is
 /// applied by the caller's outer `.with_state(state)`, exactly as the `/api`
@@ -120,7 +149,7 @@ async fn management_capability(
     let primary_node_id = context.primary_node_id.clone();
     let node_id = principal.node_id.clone();
     let authenticated_name = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        let guard = crate::config::write_lock::acquire_for_migration(&master)?;
+        let guard = peer_lock(&master)?;
         let members = super::membership::MembershipStore::open(&guard)?;
         anyhow::ensure!(
             members.matches(&cluster_id, &primary_node_id),
@@ -202,7 +231,8 @@ fn source_ip_is_barred(allow_peer: &[crate::config::cidr::Cidr], ip: std::net::I
     !allow_peer.is_empty() && !any_contains(allow_peer, ip)
 }
 
-/// Cluster auth middleware. Order: allow_peer gate → lockout → token.
+/// Cluster auth middleware. Order: allow_peer gate → lockout → enroll or
+/// permit → token.
 async fn cluster_auth_middleware(
     State(state): State<Arc<ApiState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -226,28 +256,67 @@ async fn cluster_auth_middleware(
         return (StatusCode::FORBIDDEN, "source not in cluster allow_peer").into_response();
     }
 
-    // (2) Shared per-IP lockout (same AuthRateLimiter instance as /api).
-    // Because the instance is shared, an IP flooding
+    // (2) Shared per-IP lockout (same AuthRateLimiter instance as /api, on
+    // both mounts of these routes). Because the instance is shared, an IP flooding
     // `/api/cluster/*` with bad cluster tokens also locks itself out of `/api`
     // (and vice-versa). Defensible — lockout is per-IP and a peer has no reason
     // to share an IP with an API client — but the cross-surface amplification is
-    // intentional, not an oversight.
-    if state.rate_limiter.is_locked_out(&ip) {
+    // intentional, not an oversight. `/api/nodes/*` is not part of this: it has
+    // its own limiter and counts its failures separately.
+    if let Some(left) = state.rate_limiter.lockout_remaining(&ip) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", "300")],
+            [(
+                "Retry-After",
+                crate::auth::middleware::retry_after_seconds(left).to_string(),
+            )],
             "Too many failed attempts. Try again later.",
         )
             .into_response();
     }
 
     if request.uri().path() == "/api/cluster/v2/enroll" {
-        return if cluster.membership_context().is_some() {
-            next.run(request).await
-        } else {
-            (StatusCode::UPGRADE_REQUIRED, "modern membership required").into_response()
+        if cluster.membership_context().is_none() {
+            return (StatusCode::UPGRADE_REQUIRED, "modern membership required").into_response();
+        }
+        let Ok(permit) = cluster.enroll_permits.clone().try_acquire_owned() else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "enrollments at capacity").into_response();
+        };
+        // An enrollment keeps its permit and its count to the end of its work,
+        // even when its client goes.
+        let state = Arc::clone(&state);
+        return match tokio::spawn(async move {
+            let _permit = permit;
+            let (parts, body) = request.into_parts();
+            match tokio::time::timeout(
+                ENROLL_BODY_TIMEOUT,
+                axum::body::to_bytes(body, ENROLL_BODY_LIMIT),
+            )
+            .await
+            {
+                Ok(Ok(body)) => next.run(Request::from_parts(parts, body.into())).await,
+                Ok(Err(_)) => StatusCode::BAD_REQUEST.into_response(),
+                Err(_) => {
+                    // A stalled body counts, as a stalled claim does.
+                    state.rate_limiter.record_failure(&ip);
+                    StatusCode::REQUEST_TIMEOUT.into_response()
+                }
+            }
+        })
+        .await
+        {
+            Ok(response) => response,
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
     }
+
+    let Ok(_permit) = cluster.request_permits.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cluster requests at capacity",
+        )
+            .into_response();
+    };
     // Authentication produces a stable principal independently of the source IP.
 
     let token = request
@@ -270,9 +339,21 @@ async fn cluster_auth_middleware(
         let master = context.master.clone();
         let cluster_id = context.cluster_id.clone();
         let primary = context.primary_node_id.clone();
+        let credentials = roster_credentials(&state, context);
         let authenticated = tokio::task::spawn_blocking(
             move || -> anyhow::Result<Option<super::membership::AuthenticatedNode>> {
-                let guard = crate::config::write_lock::acquire_for_migration(&master)?;
+                let admitted = credentials.admits(&master, &token.0, |guard| {
+                    let members = super::membership::MembershipStore::open(guard)?;
+                    anyhow::ensure!(
+                        members.matches(&cluster_id, &primary),
+                        "membership configuration changed; restart required"
+                    );
+                    members.credential_set()
+                })?;
+                if !admitted {
+                    return Ok(None);
+                }
+                let guard = peer_lock(&master)?;
                 let members = super::membership::MembershipStore::open(&guard)?;
                 anyhow::ensure!(
                     members.matches(&cluster_id, &primary),
@@ -372,23 +453,46 @@ async fn heartbeat_v2(
         .is_some_and(|name| super::membership::validate_name(name).is_err());
     let desired = super::dto::ArtifactIdentity::from(manifest.as_ref());
     let acknowledged = active_acknowledged(&request, &desired);
+    // Both wait for the Active member check below: a Pending peer must not
+    // change the stall line.
+    let mut corpus_stall = None;
+    let mut store_unreadable = false;
     let desired_corpus = if cluster.membership_context().is_some() {
         let store = cluster.corpus_store().cloned();
         let artifact = desired.artifact_hash.clone();
-        match tokio::task::spawn_blocking(move || {
+        let lookup = tokio::task::spawn_blocking(move || {
             store
-                .and_then(|s| s.manifest_for_artifact(&artifact).ok())
+                .context("no policy corpus store")?
+                .manifest_for_artifact(&artifact)
                 .map(|m| m.generation)
         })
         .await
-        {
-            Ok(Some(generation)) => Some(generation),
-            _ => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "complete policy corpus not published",
-                )
-                    .into_response()
+        .unwrap_or_else(|error| Err(error.into()));
+        match lookup {
+            Ok(generation) => {
+                corpus_stall = Some(None);
+                Some(generation)
+            }
+            // A partial list cycle publishes no corpus. The peer still
+            // acknowledges, and keeps its last pair on `corpus_acknowledged`.
+            Err(error) if super::corpus::is_not_found(&error) => {
+                corpus_stall = Some(Some((
+                    "no list corpus is published for the current policy: a list source \
+                     failed or a list rebuild is running; secondaries keep their last \
+                     policy until one is"
+                        .into(),
+                    Some(desired.artifact_hash.clone()),
+                )));
+                None
+            }
+            Err(error) => {
+                // A store that may be damaged keeps its line until a heartbeat reads it.
+                corpus_stall = Some(Some((
+                    format!("policy corpus store unreadable: {error:#}"),
+                    None,
+                )));
+                store_unreadable = true;
+                None
             }
         }
     } else {
@@ -408,8 +512,13 @@ async fn heartbeat_v2(
     let active = (!incompatible && !invalid_name)
         .then(|| request.active.clone())
         .flatten();
-    let recorded = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let guard = crate::config::write_lock::acquire_for_migration(&master)?;
+    // A peer answered 426 or 400, or offered no corpus, cannot confirm a
+    // primary rebind: its poll fails.
+    let confirms = !incompatible && !invalid_name && desired_corpus.is_some();
+    // `Some`: the Active member whose acknowledgement this recorded, on a
+    // heartbeat that confirms.
+    let recorded = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
+        let guard = peer_lock(&master)?;
         if let Some(context) = serve_state.membership_context() {
             let principal = principal
                 .as_ref()
@@ -434,6 +543,9 @@ async fn heartbeat_v2(
                         && m.state == super::membership::MemberState::Active),
                 "active member required for acknowledgement"
             );
+            if store_unreadable {
+                return Ok(None);
+            }
             if !invalid_name {
                 apply_heartbeat_membership_name(
                     &mut members,
@@ -442,6 +554,8 @@ async fn heartbeat_v2(
                     reported_name.as_deref(),
                 )?;
             }
+            // Under the peer lock, so no older view can overwrite this one.
+            serve_state.record_membership_roster(members.views(super::membership::now()?));
             return context
                 .acknowledgements
                 .lock()
@@ -456,7 +570,8 @@ async fn heartbeat_v2(
                         active_corpus,
                     },
                     Instant::now(),
-                );
+                )
+                .map(|()| confirms.then(|| principal.node_id.clone()));
         }
         let ip = match addr.ip() {
             std::net::IpAddr::V6(ip) => ip
@@ -464,13 +579,28 @@ async fn heartbeat_v2(
                 .map_or(std::net::IpAddr::V6(ip), std::net::IpAddr::V4),
             ip => ip,
         };
-        serve_state.acknowledge(&guard, ip, persisted, active, Instant::now())
+        serve_state
+            .acknowledge(&guard, ip, persisted, active, Instant::now())
+            .map(|()| None)
     })
     .await;
-    if !matches!(recorded, Ok(Ok(()))) {
+    let Ok(Ok(heard)) = recorded else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "ArtifactAcknowledgementUnavailable",
+        )
+            .into_response();
+    };
+    if let (Some(stall), Some(controller)) = (corpus_stall, &state.node_controller) {
+        controller.set_corpus_stall(stall);
+    }
+    if let (Some(node_id), Some(controller)) = (heard, &state.node_controller) {
+        controller.record_heartbeat(&node_id, Instant::now());
+    }
+    if store_unreadable {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "policy corpus store unreadable",
         )
             .into_response();
     }
@@ -542,7 +672,7 @@ async fn status_v2(State(state): State<Arc<ApiState>>) -> Response {
         let cluster = Arc::clone(cluster);
         let master = context.master.clone();
         return match tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
-            let guard=crate::config::write_lock::acquire_for_migration(&master)?;
+            let guard=peer_lock(&master)?;
             let primary_config=crate::config::loader::load_config_v5_with_policy_overlays_under_service_migration_guard(&guard,&master,time::OffsetDateTime::now_utc(),None,None).map_err(|_|anyhow::anyhow!("primary identity unavailable"))?;
             let mut roster=super::membership::MembershipStore::open(&guard)?.views(super::membership::now()?);
             cluster.record_membership_roster(roster.clone());
@@ -580,7 +710,7 @@ async fn artifact_manifest(
     }
     let master = state.config_path.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let guard = crate::config::write_lock::acquire_for_migration(&master)?;
+        let guard = peer_lock(&master)?;
         let mut store = super::publication::PublicationStore::open(&guard)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -611,7 +741,7 @@ async fn artifact_object(
     }
     let master = state.config_path.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let guard = crate::config::write_lock::acquire_for_migration(&master)?;
+        let guard = peer_lock(&master)?;
         let store = super::publication::PublicationStore::open(&guard)?;
         store.object(&hash, &digest)
     })
@@ -735,6 +865,10 @@ fn current_stats(state: &ApiState) -> ClusterStats {
 }
 
 #[cfg(test)]
+#[path = "routes_admission_tests.rs"]
+mod admission_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
@@ -801,6 +935,49 @@ mod tests {
                 "{ip} must reach the token check when allow_peer is unset"
             );
         }
+    }
+
+    /// The cluster routes share the `/api` lock, so they tell the same time
+    /// left on it, not a fixed 300.
+    #[tokio::test]
+    async fn a_locked_address_is_told_the_time_left_on_its_lock() {
+        use axum::extract::connect_info::MockConnectInfo;
+        use tower::ServiceExt;
+
+        let cluster = crate::cluster::state::ClusterState::new(
+            crate::config::schema::ClusterRole::Primary,
+            1,
+            String::new(),
+            Vec::new(),
+        );
+        let state = Arc::into_inner(crate::api::handlers::tests::test_state_with_stats()).unwrap();
+        let state = Arc::new(ApiState {
+            cluster: Some(Arc::new(cluster)),
+            ..state
+        });
+        let addr: SocketAddr = "192.0.2.7:40000".parse().unwrap();
+        for _ in 0..10 {
+            state.rate_limiter.record_failure(&addr.ip());
+        }
+        state
+            .rate_limiter
+            .set_lockout_left(&addr.ip(), Duration::from_secs(100));
+        let router = cluster_router(state.clone())
+            .with_state(state)
+            .layer(MockConnectInfo(addr));
+
+        let request = Request::builder()
+            .uri("/api/cluster/status")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = response.headers()["Retry-After"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((90..=100).contains(&retry_after), "{retry_after}");
     }
 
     /// An IPv4-mapped IPv6 source (`::ffff:a.b.c.d`) must be matched against
@@ -1109,8 +1286,9 @@ async fn enroll(
     let master = context.master.clone();
     let cluster_id = context.cluster_id.clone();
     let primary = context.primary_node_id.clone();
+    let credentials = roster_credentials(&state, context);
     let result = tokio::task::spawn_blocking(move || {
-        let guard = crate::config::write_lock::acquire_for_migration(&master)?;
+        let guard = peer_lock(&master)?;
         let mut members = super::membership::MembershipStore::open(&guard)?;
         anyhow::ensure!(
             members.matches(&cluster_id, &primary)
@@ -1125,6 +1303,8 @@ async fn enroll(
             &request.credential,
             super::membership::now()?,
         )?;
+        // The new node calls next with this credential, often while the lock is busy.
+        credentials.refresh(&guard, members.credential_set());
         cluster.record_membership_roster(members.views(super::membership::now()?));
         Ok::<_, anyhow::Error>(view)
     })
@@ -1133,6 +1313,10 @@ async fn enroll(
         Ok(Ok(view)) => {
             state.rate_limiter.record_success(&addr.ip());
             Json(view).into_response()
+        }
+        // No invitation was read, so there is nothing to count.
+        Ok(Err(error)) if client_text(&error).is_some() => {
+            (StatusCode::SERVICE_UNAVAILABLE, "membership unavailable").into_response()
         }
         _ => {
             state.rate_limiter.record_failure(&addr.ip());
@@ -1167,7 +1351,7 @@ async fn membership_transition(
     let master = context.master.clone();
     let cluster = state.cluster.as_ref().unwrap().clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let guard = crate::config::write_lock::acquire_for_migration(&master)?;
+        let guard = peer_lock(&master)?;
         let mut members = super::membership::MembershipStore::open(&guard)?;
         let was_pending = members.views(super::membership::now()?).iter().any(|m| {
             m.node_id == principal.node_id && m.state == super::membership::MemberState::Pending
@@ -1198,10 +1382,12 @@ async fn membership_transition(
         Ok::<_, anyhow::Error>(())
     })
     .await;
-    if matches!(result, Ok(Ok(()))) {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        (StatusCode::CONFLICT, "membership transition refused").into_response()
+    match result {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(error)) if client_text(&error).is_some() => {
+            (StatusCode::SERVICE_UNAVAILABLE, "membership unavailable").into_response()
+        }
+        _ => (StatusCode::CONFLICT, "membership transition refused").into_response(),
     }
 }
 

@@ -191,7 +191,7 @@ servers = ["192.0.2.1:53"]
     assert!(combined.contains("no-such-file.toml"), "got {combined}");
 }
 
-// ── rev-2606 §05 loader include-path hardening (07/08/10/11) ─────────
+// ── an internal review §05 loader include-path hardening (07/08/10/11) ─────────
 
 #[test]
 fn non_regular_file_include_is_refused() {
@@ -764,7 +764,7 @@ fn known_top_level_covers_configv1_serialized_keys() {
 
 #[test]
 fn known_top_level_has_no_stale_entries() {
-    // The REVERSE of the guard above (rev-2606 loader-01): every key in
+    // The REVERSE of the guard above (an internal review loader-01): every key in
     // `KNOWN_TOP_LEVEL` must be a real `ConfigV1` serde field — except the
     // deprecated aliases that `normalise_deprecated_keys` renames away
     // BEFORE deserialise. A stale entry (e.g. `categories`, retired in the
@@ -2089,7 +2089,7 @@ fn tracking_max_clients_legacy_alias_loads_into_max_devices() {
     assert_eq!(loaded.config.tracking.max_devices, 2048);
 }
 
-// ── rev-2606 schema-validator-01 — expired schedule must not brick ───
+// ── an internal review schema-validator-01 — expired schedule must not brick ───
 
 #[test]
 fn expired_schedule_on_disk_still_loads() {

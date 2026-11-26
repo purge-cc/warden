@@ -537,7 +537,7 @@ pub(crate) enum ResultSeverity {
     /// The query was stopped. Red. — `BLOCKED`, CNAME-chain block.
     Blocked,
     /// Served, but degraded. Amber. — `STALE` (expired cache served),
-    /// `REFUSED` (declined by a security check).
+    /// `REFUSED` (declined by a security check), `FAILED` (lookup failed).
     Degraded,
     /// Clean serve. No accent colour (grey). — `ALLOWED` / `CACHED` /
     /// `LOCAL`, plus any unknown future status.
@@ -555,7 +555,7 @@ pub(crate) fn result_severity(result: &str, is_cname_chain: bool) -> ResultSever
     }
     match result {
         "BLOCKED" => ResultSeverity::Blocked,
-        "STALE" | "REFUSED" => ResultSeverity::Degraded,
+        "STALE" | "REFUSED" | "RRL_DROP" | "FAILED" => ResultSeverity::Degraded,
         // ALLOWED / CACHED / LOCAL / HINFO / unknown future status
         _ => ResultSeverity::Clean,
     }
@@ -829,6 +829,8 @@ mod tests {
     fn result_severity_degraded_bucket() {
         assert_eq!(result_severity("STALE", false), ResultSeverity::Degraded);
         assert_eq!(result_severity("REFUSED", false), ResultSeverity::Degraded);
+        assert_eq!(result_severity("RRL_DROP", false), ResultSeverity::Degraded);
+        assert_eq!(result_severity("FAILED", false), ResultSeverity::Degraded);
     }
 
     #[test]

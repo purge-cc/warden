@@ -1,4 +1,4 @@
-//! rev-2606 §07 `[api]` validation — frozen-strings test.
+//! an internal review §07 `[api]` validation — frozen-strings test.
 //!
 //! Pins every operator-facing recovery-hint const emitted by
 //! `check_api` byte-for-byte. If a string drifts the test fails:

@@ -1,8 +1,11 @@
 //! Dynamic HTTPS listeners for the Nodes control plane.
 
+pub(crate) mod api_listener;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 use anyhow::{ensure, Context};
 use async_trait::async_trait;
@@ -11,37 +14,23 @@ use axum::http::{Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{extract::State, Router};
-use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
+use crate::api::listener::{ListenerLimits, ServeControl, STOP_GRACE};
 use crate::cluster::node_control::{ListenerScope, NodeListenerControl, NodeListenerSpec};
-use crate::config::settings::ApiConfig;
 
 #[derive(Clone, PartialEq, Eq)]
 struct TlsMaterial {
     certificate: Arc<[u8]>,
-    private_key: Arc<[u8]>,
+    /// Wiped when the last holder drops it. No `Debug`: it would print it.
+    private_key: Arc<Zeroizing<Vec<u8>>>,
 }
 
 impl TlsMaterial {
     fn from_node(spec: &NodeListenerSpec) -> Self {
         Self {
             certificate: Arc::from(spec.certificate_pem.as_bytes()),
-            private_key: Arc::from(spec.private_key_pem.0.as_bytes()),
-        }
-    }
-
-    fn from_api(config: &ApiConfig) -> anyhow::Result<Option<Self>> {
-        match (&config.tls_cert, &config.tls_key) {
-            (Some(certificate), Some(private_key)) => Ok(Some(Self {
-                certificate: Arc::from(std::fs::read(certificate).with_context(|| {
-                    format!("failed to read API certificate {}", certificate.display())
-                })?),
-                private_key: Arc::from(std::fs::read(private_key).with_context(|| {
-                    format!("failed to read API private key {}", private_key.display())
-                })?),
-            })),
-            (None, None) => Ok(None),
-            _ => anyhow::bail!("API TLS requires both certificate and private key"),
+            private_key: Arc::new(Zeroizing::new(spec.private_key_pem.0.as_bytes().to_vec())),
         }
     }
 }
@@ -76,42 +65,34 @@ struct Listener {
     tls: Option<TlsMaterial>,
     api: bool,
     node_gate: Arc<NodeGate>,
-    handle: JoinHandle<()>,
+    /// `None` on the API socket, which the API listener serves and stops.
+    control: Option<ServeControl>,
 }
 
 /// Owns API and Nodes listeners so compatible logical endpoints share a socket.
 pub struct NodeTransport {
-    api: Option<ApiBinding>,
-    api_router: OnceLock<Router>,
+    api: RwLock<Option<ApiBinding>>,
     node_router: OnceLock<Router>,
     replication_router: OnceLock<Router>,
     listeners: tokio::sync::Mutex<BTreeMap<SocketAddr, Listener>>,
+    /// For the Nodes listeners on ports of their own.
+    limits: ListenerLimits,
 }
 
 impl NodeTransport {
-    pub fn new(api: Option<&ApiConfig>) -> anyhow::Result<Arc<Self>> {
-        let api = api
-            .filter(|config| config.enabled)
-            .map(|config| -> anyhow::Result<ApiBinding> {
-                Ok(ApiBinding {
-                    endpoint: config.listen,
-                    tls: TlsMaterial::from_api(config)?,
-                })
-            })
-            .transpose()?;
-        Ok(Arc::new(Self {
-            api,
-            api_router: OnceLock::new(),
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            api: RwLock::new(None),
             node_router: OnceLock::new(),
             replication_router: OnceLock::new(),
             listeners: tokio::sync::Mutex::new(BTreeMap::new()),
-        }))
+            limits: ListenerLimits::NODES,
+        })
     }
 
-    pub fn install_api_router(&self, router: Router) -> anyhow::Result<()> {
-        self.api_router
-            .set(router)
-            .map_err(|_| anyhow::anyhow!("API router is already installed"))
+    #[cfg(test)]
+    pub(crate) fn set_test_limits(&mut self, limits: ListenerLimits) {
+        self.limits = limits;
     }
 
     pub fn install_node_router(&self, router: Router) -> anyhow::Result<()> {
@@ -126,55 +107,21 @@ impl NodeTransport {
             .map_err(|_| anyhow::anyhow!("replication router is already installed"))
     }
 
-    /// Bind the configured administrative API endpoint with Nodes routes gated off.
-    ///
-    /// The bind is free (Linux): `api.listen` may name an address the host
-    /// gets after the start (a late DHCP lease), and the start must not fail
-    /// on it. The listener accepts once the address is assigned.
-    pub async fn start_api(&self) -> anyhow::Result<()> {
-        let Some(api) = &self.api else {
-            return Ok(());
-        };
-        let api_router = self
-            .api_router
-            .get()
-            .context("API router is not installed")?
-            .clone();
-        let node_router = self
-            .node_router
-            .get()
-            .context("Nodes router is not installed")?
-            .clone();
-        let gate = Arc::new(NodeGate::default());
-        let router = api_router.merge(gated_nodes(node_router, Arc::clone(&gate)));
-        let handle = spawn_router(api.endpoint, api.tls.clone(), router, "REST API", true).await?;
-        if !crate::cli::commands::init::upstream::is_local_address(api.endpoint.ip()) {
-            tracing::warn!(
-                endpoint = %api.endpoint,
-                "api.listen address is not assigned to this host yet; the API will accept connections once it is"
-            );
-        }
-        let replaced = self.listeners.lock().await.insert(
-            api.endpoint,
-            Listener {
-                tls: api.tls.clone(),
-                api: true,
-                node_gate: gate,
-                handle,
-            },
-        );
-        ensure!(replaced.is_none(), "API endpoint was bound twice");
-        Ok(())
-    }
-
     /// Stop every listener after request-producing controllers have retired.
     pub async fn shutdown(&self) {
         let mut guard = self.listeners.lock().await;
         let listeners = std::mem::take(&mut *guard);
         drop(guard);
-        for (_, listener) in listeners {
-            listener.handle.abort();
-            let _ = listener.handle.await;
+        let controls: Vec<ServeControl> = listeners
+            .into_values()
+            .filter_map(|listener| listener.control)
+            .collect();
+        // Stop them all first, so their waits overlap.
+        for control in &controls {
+            control.stop(Duration::ZERO);
+        }
+        for control in controls {
+            control.stopped(Duration::ZERO).await;
         }
     }
 
@@ -194,7 +141,8 @@ impl NodeListenerControl for NodeTransport {
         &self,
         endpoint: SocketAddr,
     ) -> anyhow::Result<Option<NodeListenerSpec>> {
-        let Some(api) = self.api.as_ref().filter(|api| api.endpoint == endpoint) else {
+        let api = self.api.read().unwrap_or_else(|error| error.into_inner());
+        let Some(api) = api.as_ref().filter(|api| api.endpoint == endpoint) else {
             return Ok(None);
         };
         let Some(tls) = &api.tls else {
@@ -203,7 +151,7 @@ impl NodeListenerControl for NodeTransport {
         let certificate_pem = std::str::from_utf8(&tls.certificate)
             .context("configured API certificate is not UTF-8 PEM")?
             .to_owned();
-        let private_key_pem = std::str::from_utf8(&tls.private_key)
+        let private_key_pem = std::str::from_utf8(tls.private_key.as_slice())
             .context("configured API private key is not UTF-8 PEM")?
             .to_owned();
         Ok(Some(NodeListenerSpec {
@@ -222,8 +170,8 @@ impl NodeListenerControl for NodeTransport {
         self.listen(spec, false).await
     }
 
-    /// Free bind, as `start_api`: a stored listener on an address the host
-    /// gets after the start accepts once the address is assigned.
+    /// Free bind, as the API listener: a stored listener on an address the
+    /// host gets after the start accepts once the address is assigned.
     async fn restore(&self, spec: NodeListenerSpec) -> anyhow::Result<()> {
         self.listen(spec, true).await
     }
@@ -242,12 +190,18 @@ impl NodeListenerControl for NodeTransport {
         let listener = listeners.remove(&endpoint);
         drop(listeners);
         if let Some(listener) = listener {
-            listener.handle.abort();
-            let _ = listener.handle.await;
+            listener.node_gate.set(None);
+            if let Some(control) = listener.control {
+                // Not awaited: retire runs in request handlers and operator
+                // calls, and a request in flight may be on this listener.
+                control.stop(STOP_GRACE);
+            }
         }
         Ok(())
     }
 }
+
+const LABEL: &str = "Nodes HTTPS";
 
 impl NodeTransport {
     async fn listen(&self, spec: NodeListenerSpec, free_bind: bool) -> anyhow::Result<()> {
@@ -273,21 +227,31 @@ impl NodeTransport {
         }
         let gate = Arc::new(NodeGate::default());
         gate.set(Some(spec.scope));
-        let handle = spawn_router(
-            spec.endpoint,
-            tls.clone(),
+        let config = crate::api::listener::tls_config_pem(
+            spec.certificate_pem.as_bytes(),
+            spec.private_key_pem.0.as_bytes(),
+        )?;
+        let socket = crate::api::listener::bind(spec.endpoint, free_bind)?;
+        tracing::info!(
+            endpoint = %spec.endpoint,
+            tls = true,
+            service = LABEL,
+            "HTTPS listener ready"
+        );
+        let control = crate::api::listener::serve(
+            socket,
+            Some(config),
             gated_nodes(node_router, Arc::clone(&gate)),
-            "Nodes HTTPS",
-            free_bind,
-        )
-        .await?;
+            self.limits,
+            LABEL,
+        );
         listeners.insert(
             spec.endpoint,
             Listener {
                 tls,
                 api: false,
                 node_gate: gate,
-                handle,
+                control: Some(control),
             },
         );
         Ok(())
@@ -310,94 +274,11 @@ async fn node_gate(
     }
 }
 
-async fn spawn_router(
-    endpoint: SocketAddr,
-    tls: Option<TlsMaterial>,
-    router: Router,
-    label: &'static str,
-    free_bind: bool,
-) -> anyhow::Result<JoinHandle<()>> {
-    let handle = if let Some(tls) = tls {
-        crate::upstream::install_ring_crypto_provider_once();
-        let config = axum_server::tls_rustls::RustlsConfig::from_pem(
-            tls.certificate.to_vec(),
-            tls.private_key.to_vec(),
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("failed to load TLS config: {error}"))?;
-        let listener = bind_listener(endpoint, free_bind)?;
-        let server = axum_server::from_tcp_rustls(listener, config)?;
-        tracing::info!(%endpoint, tls = true, service = label, "HTTPS listener ready");
-        tokio::spawn(async move {
-            match server
-                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-                .await
-            {
-                Ok(()) => tracing::error!(%endpoint, service = label, "listener stopped"),
-                Err(error) => {
-                    tracing::error!(%endpoint, service = label, %error, "listener failed")
-                }
-            }
-        })
-    } else {
-        let listener = tokio::net::TcpListener::from_std(bind_listener(endpoint, free_bind)?)?;
-        tracing::info!(%endpoint, tls = false, service = label, "HTTP listener ready");
-        tokio::spawn(async move {
-            match axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            {
-                Ok(()) => tracing::error!(%endpoint, service = label, "listener stopped"),
-                Err(error) => {
-                    tracing::error!(%endpoint, service = label, %error, "listener failed")
-                }
-            }
-        })
-    };
-    Ok(handle)
-}
-
-/// Bind a non-blocking listener with `SO_REUSEADDR`, as the std and tokio
-/// binds do. `free_bind` adds `IP_FREEBIND` or `IPV6_FREEBIND` on Linux,
-/// like systemd's `FreeBind=`: the bind succeeds for an address the host
-/// does not hold yet.
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-fn bind_listener(endpoint: SocketAddr, free_bind: bool) -> std::io::Result<std::net::TcpListener> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(
-        Domain::for_address(endpoint),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
-    socket.set_reuse_address(true)?;
-    #[cfg(target_os = "linux")]
-    if free_bind {
-        let set = if endpoint.is_ipv4() {
-            socket.set_freebind_v4(true)
-        } else {
-            socket.set_freebind_v6(true)
-        };
-        // Best effort, as `FreeBind=` (`IPV6_FREEBIND` needs Linux 4.15):
-        // without it the bind is strict, as before.
-        if let Err(error) = set {
-            tracing::warn!(
-                %endpoint,
-                %error,
-                "free bind unavailable; the address must be assigned before the bind"
-            );
-        }
-    }
-    socket.bind(&endpoint.into())?;
-    socket.listen(1024)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket.into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::listener::{ApiListener, ApiListenerParts};
+    use crate::config::settings::ApiConfig;
     use axum::routing::get;
 
     fn node_spec(endpoint: SocketAddr, tag: &str) -> NodeListenerSpec {
@@ -424,10 +305,28 @@ mod tests {
         endpoint
     }
 
+    /// The REST API on `api.listen`, registered in `transport` as the
+    /// daemon starts it.
+    async fn start_api(
+        transport: &Arc<NodeTransport>,
+        api: &ApiConfig,
+    ) -> anyhow::Result<Arc<ApiListener>> {
+        let listener = ApiListener::new(ApiListenerParts {
+            api_state: crate::api::handlers::tests::test_state_with_stats(),
+            rest_enabled: true,
+            metrics_enabled: false,
+            runtime_enabled: true,
+            mcp: None,
+            transport: Arc::clone(transport),
+        });
+        listener.start(api).await?;
+        Ok(listener)
+    }
+
     #[tokio::test]
     async fn node_only_listener_can_be_prepared_and_retired() {
         let endpoint = free_endpoint();
-        let transport = NodeTransport::new(None).unwrap();
+        let transport = NodeTransport::new();
         transport
             .install_node_router(Router::new().route("/nodes", get(|| async {})))
             .unwrap();
@@ -444,7 +343,7 @@ mod tests {
     async fn dual_nodes_listeners_remain_independently_retirable() {
         let old_endpoint = free_endpoint();
         let new_endpoint = free_endpoint();
-        let transport = NodeTransport::new(None).unwrap();
+        let transport = NodeTransport::new();
         transport
             .install_node_router(Router::new().route("/nodes", get(|| async {})))
             .unwrap();
@@ -473,7 +372,7 @@ mod tests {
     async fn occupied_endpoint_is_an_explicit_error() {
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = occupied.local_addr().unwrap();
-        let transport = NodeTransport::new(None).unwrap();
+        let transport = NodeTransport::new();
         transport
             .install_node_router(Router::new().route("/nodes", get(|| async {})))
             .unwrap();
@@ -493,7 +392,7 @@ mod tests {
     #[tokio::test]
     async fn same_endpoint_with_different_tls_is_refused() {
         let endpoint = free_endpoint();
-        let transport = NodeTransport::new(None).unwrap();
+        let transport = NodeTransport::new();
         transport
             .install_node_router(Router::new().route("/nodes", get(|| async {})))
             .unwrap();
@@ -527,14 +426,11 @@ mod tests {
             tls_key: Some(private_key_path),
             ..Default::default()
         };
-        let transport = NodeTransport::new(Some(&api)).unwrap();
-        transport
-            .install_api_router(Router::new().route("/api", get(|| async {})))
-            .unwrap();
+        let transport = NodeTransport::new();
         transport
             .install_node_router(Router::new().route("/nodes", get(|| async {})))
             .unwrap();
-        transport.start_api().await.unwrap();
+        let listener = start_api(&transport, &api).await.unwrap();
 
         let error = transport
             .prepare(node_spec(endpoint, "management"))
@@ -545,6 +441,7 @@ mod tests {
         tokio::net::TcpStream::connect(endpoint)
             .await
             .expect("API socket must remain bound");
+        listener.shutdown().await;
         transport.shutdown().await;
     }
 
@@ -567,14 +464,11 @@ mod tests {
             tls_key: Some(private_key_path),
             ..Default::default()
         };
-        let transport = NodeTransport::new(Some(&api)).unwrap();
-        transport
-            .install_api_router(Router::new().route("/api", get(|| async {})))
-            .unwrap();
+        let transport = NodeTransport::new();
         transport
             .install_node_router(Router::new().route("/nodes", get(|| async {})))
             .unwrap();
-        transport.start_api().await.unwrap();
+        let listener = start_api(&transport, &api).await.unwrap();
         assert_eq!(transport.listener_view(endpoint).await, Some((true, false)));
 
         transport
@@ -592,7 +486,16 @@ mod tests {
         tokio::net::TcpStream::connect(endpoint)
             .await
             .expect("API socket must remain bound");
+        listener.shutdown().await;
         transport.shutdown().await;
+    }
+
+    #[test]
+    fn tls_material_keeps_the_key_in_a_wiping_buffer() {
+        let spec = node_spec(free_endpoint(), "management");
+        let material = TlsMaterial::from_node(&spec);
+        let key: &Zeroizing<Vec<u8>> = &material.private_key;
+        assert_eq!(key.as_slice(), spec.private_key_pem.0.as_bytes());
     }
 
     #[tokio::test]
@@ -615,7 +518,11 @@ mod tests {
             tls_key: Some(private_key_path),
             ..Default::default()
         };
-        let transport = NodeTransport::new(Some(&api)).unwrap();
+        let transport = NodeTransport::new();
+        transport
+            .install_node_router(Router::new().route("/nodes", get(|| async {})))
+            .unwrap();
+        let listener = start_api(&transport, &api).await.unwrap();
 
         let material = transport
             .existing_material(endpoint)
@@ -630,6 +537,8 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+        listener.shutdown().await;
+        transport.shutdown().await;
     }
 
     /// `api.listen` or a stored Nodes listener may name an address the host
@@ -660,21 +569,18 @@ mod tests {
                 tls_key: Some(private_key_path),
                 ..Default::default()
             };
-            let transport = NodeTransport::new(Some(&api)).unwrap();
-            transport
-                .install_api_router(Router::new().route("/api", get(|| async {})))
-                .unwrap();
+            let transport = NodeTransport::new();
             transport
                 .install_node_router(Router::new().route("/nodes", get(|| async {})))
                 .unwrap();
-            transport
-                .start_api()
+            let listener = start_api(&transport, &api)
                 .await
                 .unwrap_or_else(|error| panic!("{endpoint}: {error:#}"));
             assert_eq!(transport.listener_view(endpoint).await, Some((true, false)));
+            listener.shutdown().await;
             transport.shutdown().await;
 
-            let nodes = NodeTransport::new(None).unwrap();
+            let nodes = NodeTransport::new();
             nodes
                 .install_node_router(Router::new().route("/nodes", get(|| async {})))
                 .unwrap();

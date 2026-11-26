@@ -29,11 +29,13 @@ use std::path::Path;
 use anyhow::{bail, Context};
 use toml::Value;
 
+use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
 use crate::config::loader::load_current_config;
 use crate::ipc::protocol::{IpcCommand, IpcResponse};
 use crate::ipc::socket_client::send_command;
 use crate::lists::status::{CorpusRefusal, CycleMark};
 
+use super::audit_emit::{current_uid, persist_cli_mutation_audit};
 use super::target::{read_or_empty_locked, write_value_validated_locked};
 
 /// One tunable, its field name under `[lists]`, and how to parse an
@@ -668,12 +670,25 @@ pub async fn run_set(
     // config untouched rather than written and then rejected at load.
     write_value_validated_locked(&guard, config_path, config_path, &doc)?;
 
-    match previous {
+    match &previous {
         Some(p) => println!("lists.{key}: {p} → {value}"),
         None => println!("lists.{key} = {value} (was unset, using the built-in default)"),
     }
 
     drop(guard);
+    persist_cli_mutation_audit(config_path, || {
+        let record = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+            .with_uid(current_uid())
+            .with_action("lists.set")
+            .with_scope("lists")
+            .with_target_id(key)
+            .with_fields_after(format!("{key}={value}"))
+            .with_files([config_path]);
+        match previous {
+            Some(p) => record.with_fields_before(format!("{key}={p}")),
+            None => record,
+        }
+    });
     let outcome = super::ipc_reload::attempt_reload(socket_path).await;
     super::ipc_reload::report_reload_outcome(&outcome);
     Ok(())
@@ -709,6 +724,41 @@ fn parse_value(knob: &Knob, raw: &str) -> anyhow::Result<Value> {
 mod tests {
     use super::Projection::{Disabled, Fits, MayCross, Unknown};
     use super::*;
+
+    #[tokio::test]
+    async fn lists_knobs_run_set_writes_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = dir.path().join("config.toml");
+        std::fs::write(
+            &master,
+            "schema_version = 5\n\n[server]\ndefault_profile = \"default\"\n\n\
+             [profiles.default]\ndisplay_name = \"Default\"\n\n\
+             [upstream]\nservers = [\"192.0.2.1:53\"]\n",
+        )
+        .unwrap();
+        let sock = dir.path().join("ghost.sock");
+
+        run_set(&master, &sock, "shrink_guard_enabled", "true")
+            .await
+            .unwrap();
+        run_set(&master, &sock, "shrink_guard_enabled", "false")
+            .await
+            .unwrap();
+        let record = super::super::audit_emit::last_record(&master);
+        assert_eq!(record.event, AuditEvent::CliMutation);
+        assert_eq!(record.action.as_deref(), Some("lists.set"));
+        assert_eq!(record.target_id.as_deref(), Some("shrink_guard_enabled"));
+        assert_eq!(
+            record.fields_before.as_deref(),
+            Some("shrink_guard_enabled=true")
+        );
+        assert_eq!(
+            record.fields_after.as_deref(),
+            Some("shrink_guard_enabled=false")
+        );
+        assert_eq!(record.files, vec![master.display().to_string()]);
+        assert_eq!(record.uid, current_uid());
+    }
 
     #[test]
     fn knob_keys_are_unique() {

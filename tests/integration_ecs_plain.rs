@@ -1,4 +1,4 @@
-//! §4.8 Sprint 1/2 integration test: plain raw-socket upstream attaches
+//! §4.8 an earlier release integration test: plain raw-socket upstream attaches
 //! the EDNS Client Subnet option to outbound UDP queries.
 //!
 //! Spawns a one-shot UDP mock server that:
@@ -6,7 +6,7 @@
 //!   2. parses the wire bytes via `hickory_proto::op::Message`;
 //!   3. asserts the EDNS extension is present and carries the ECS option
 //!      (code 8) in its expected anonymous form (source_prefix=0, scope=0,
-//!      zero address bytes — the privacy-safe Sprint 1 default);
+//!      zero address bytes — the privacy-safe an earlier release default);
 //!   4. emits a minimal NOERROR response so the client lookup completes
 //!      without surfacing an error.
 //!
@@ -45,7 +45,11 @@ async fn plain_raw_attaches_ecs_option_to_outbound_udp_query() {
             .expect("ECS option (code 8) present");
         match opt {
             EdnsOption::Subnet(cs) => {
-                assert_eq!(cs.source_prefix(), 0, "Sprint 1 default: anonymous form");
+                assert_eq!(
+                    cs.source_prefix(),
+                    0,
+                    "an earlier release default: anonymous form"
+                );
                 assert_eq!(cs.scope_prefix(), 0, "query side: scope_prefix=0");
             }
             other => panic!("expected EdnsOption::Subnet, got {other:?}"),

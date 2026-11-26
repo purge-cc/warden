@@ -34,6 +34,7 @@ fn mk_mapped(name: &str, ip: &str) -> MappedDeviceDto {
         hourly_queries: Vec::new(),
         hourly_blocked: None,
         unfiltered: false,
+        mac_drop: None,
     }
 }
 
@@ -838,20 +839,243 @@ fn g4_promote_form_cannot_offer_a_group_the_wire_will_not_carry() {
     assert!(!edit_form_from(&mk_mapped_with_groups(vec![])).is_locked(DeviceFormField::Group));
 }
 
-/// The defect itself, at the builder: a rename must carry BOTH ids
-/// into the patch. The file-level twin lives in `socket_server.rs`
+/// The membership list at the builder: a rename leaves it alone, and a
+/// changed membership carries EVERY id, in buffer order. The file-level
+/// twin in `socket_server.rs`
 /// (`tui_edit_of_a_two_group_device_keeps_both_memberships_in_the_file`)
-/// — this one localises a failure to the TUI half of the chain.
+/// covers only the rename half; this test alone pins the whole list a
+/// changed membership sends.
 #[test]
 fn g4_edit_patch_carries_the_whole_membership_list() {
     let mut form = edit_form_from(&mk_mapped_with_groups(vec!["phones", "kids"]));
     form.name = "dwe-thinkpad".into();
     let patch = device_update_patch(&form).expect("form parses");
+    assert_eq!(patch.groups, None, "a rename leaves the memberships alone");
+
+    form.groups = "phones,kids,media".into();
+    let patch = device_update_patch(&form).expect("form parses");
     assert_eq!(
         patch.groups,
-        Some(vec!["phones".to_string(), "kids".to_string()]),
+        Some(vec![
+            "phones".to_string(),
+            "kids".to_string(),
+            "media".to_string()
+        ]),
         "DevicePatch.groups is a FULL-LIST replacement — a short list deletes"
     );
+}
+
+/// A rename sends the name and nothing else. The form opens on the
+/// listed row, whose profile and address are derived values; resending
+/// them would pin both into the device.
+#[test]
+fn edit_rename_only_sends_only_the_name() {
+    let mut form = edit_form_from(&mk_mapped_with_groups(vec!["kids"]));
+    form.name = "dwe-thinkpad".into();
+    assert_eq!(
+        device_update_patch(&form),
+        Ok(DevicePatch {
+            new_name: Some("dwe-thinkpad".into()),
+            ..Default::default()
+        })
+    );
+}
+
+/// The listed profile of a group member is the group's. A rename must
+/// not write it back as a direct profile, which would win over the group.
+#[test]
+fn edit_of_a_group_device_sends_no_profile() {
+    let row = MappedDeviceDto {
+        profile: "kids".into(),
+        ..mk_mapped_with_groups(vec!["kids"])
+    };
+    let mut form = edit_form_from(&row);
+    form.name = "dwe-thinkpad".into();
+    let patch = device_update_patch(&form).expect("form parses");
+    assert_eq!(
+        patch.profile, None,
+        "the listed profile came from the group"
+    );
+    assert_eq!(patch.groups, None, "the membership did not change");
+}
+
+/// A device pinned by MAC with no address on the network lists an empty
+/// address. Its form must save with that field still empty.
+#[test]
+fn edit_of_a_mac_only_device_without_arp_saves() {
+    let row = MappedDeviceDto {
+        ip: String::new(),
+        ..mk_mapped_with_groups(vec![])
+    };
+    let mut form = edit_form_from(&row);
+    form.name = "dwe-thinkpad".into();
+    let patch = device_update_patch(&form).expect("an address empty at open may stay empty");
+    assert_eq!(patch.ip, None);
+}
+
+#[test]
+fn edit_of_a_changed_profile_sends_it() {
+    let mut form = edit_form_from(&mk_mapped_with_groups(vec!["kids"]));
+    form.profile = "strict".into();
+    assert_eq!(
+        device_update_patch(&form),
+        Ok(DevicePatch {
+            profile: Some("strict".into()),
+            ..Default::default()
+        })
+    );
+}
+
+#[test]
+fn edit_with_no_change_sends_an_empty_patch() {
+    let form = edit_form_from(&mk_mapped_with_groups(vec!["kids"]));
+    assert_eq!(device_update_patch(&form), Ok(DevicePatch::default()));
+}
+
+/// An emptied address cannot mean "remove the fixed address": the listed
+/// address may be one seen on the network, which stays listed. The
+/// refusal names the command that removes a fixed one, and says the
+/// Save did not go through.
+#[test]
+fn edit_with_an_emptied_address_names_the_cli_command() {
+    let mut form = edit_form_from(&mk_mapped_with_groups(vec!["kids"]));
+    form.ip.clear();
+    assert_eq!(
+        parse_form(&form).unwrap_err(),
+        "`warden device set edo-laptop ip none` removes a fixed address; not saved"
+    );
+}
+
+/// Without the values it opened with, an Edit form cannot tell a change
+/// from an untouched field. It refuses rather than send every field.
+#[test]
+fn edit_without_an_original_snapshot_is_refused() {
+    let mut form = DeviceFormState::new_add();
+    form.mode = DeviceFormMode::Edit;
+    form.name = "edo-laptop".into();
+    form.ip = "192.168.1.42".into();
+    form.network_name_wildcard = "false".into();
+    assert_eq!(
+        device_update_patch(&form),
+        Err("internal error: edit modal lost its original snapshot".into())
+    );
+}
+
+/// `press` points at a socket that does not exist and the dispatch runs
+/// inline, so a sent update would leave the form open with an error.
+#[tokio::test]
+async fn a_save_with_no_change_closes_the_form_and_sends_nothing() {
+    let mut app = device_form_app(edit_form_from(&mk_mapped_with_groups(vec!["kids"])));
+    press(&mut app, KeyCode::Enter).await;
+    assert!(
+        app.devices.modal.is_none(),
+        "an unchanged Save closes the form"
+    );
+    let status = app.last_status.as_ref().expect("the Save reports");
+    assert_eq!(status.severity, app::StatusSeverity::Info);
+    assert_eq!(status.text, "device edo-laptop unchanged");
+}
+
+/// The 80-column frame of `app` at `height` rows, one line per row.
+fn frame_text(app: &mut App, height: u16) -> String {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+    term.draw(|f| ui::render(f, app)).unwrap();
+    let buf = term.backend().buffer();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The frame after Save on an Edit form whose address was emptied, for a
+/// device whose stable id is `id`.
+async fn emptied_address_frame(id: &str, height: u16) -> String {
+    let row = MappedDeviceDto {
+        id: Some(id.into()),
+        ..mk_mapped_with_groups(vec!["kids"])
+    };
+    let mut form = edit_form_from(&row);
+    form.ip.clear();
+    let mut app = device_form_app(form);
+    press(&mut app, KeyCode::Enter).await;
+    frame_text(&mut app, height)
+}
+
+/// A 40-character id still leaves the whole refusal on its two rows.
+#[tokio::test]
+async fn emptied_address_refusal_with_a_40_character_id_is_shown_whole() {
+    let id = "a".repeat(40);
+    let frame = emptied_address_frame(&id, 24).await;
+    println!("80x24 emptied address, 40-character id:\n{frame}");
+    for line in [
+        format!("\u{26a0} `warden device set {id}"),
+        "ip none` removes a fixed address; not saved".to_string(),
+    ] {
+        assert!(frame.contains(&line), "{line:?} is shown whole\n{frame}");
+    }
+    assert!(!frame.contains("\u{2026} +"), "no tail\n{frame}");
+    assert!(!frame.contains("CLI"), "no CLI text\n{frame}");
+}
+
+/// A 64-character id fills a row by itself, so the refusal cannot fit two
+/// rows. The TUI composed it and the CLI never prints it, so the last row
+/// ends with the bare count and sends nowhere, behind a single `…`.
+#[tokio::test]
+async fn emptied_address_refusal_with_a_64_character_id_ends_with_the_count() {
+    let id = "b".repeat(64);
+    let frame = emptied_address_frame(&id, 24).await;
+    println!("80x24 emptied address, 64-character id:\n{frame}");
+    let row = frame
+        .lines()
+        .find(|line| line.contains(" more"))
+        .unwrap_or_else(|| panic!("a row carries the count\n{frame}"));
+    let row = row.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{2502}');
+    let (_, count) = row
+        .rsplit_once("\u{2026} +")
+        .expect("the count follows a `…`");
+    let (hidden, rest) = count.split_once(' ').expect("the count has a unit");
+    assert!(hidden.parse::<usize>().is_ok(), "{row:?}");
+    assert_eq!(rest, "more", "nothing follows the count: {row:?}");
+    assert_eq!(row.matches('\u{2026}').count(), 1, "one ellipsis: {row:?}");
+    assert!(!frame.contains("CLI"), "no CLI text\n{frame}");
+}
+
+#[tokio::test]
+async fn device_edit_captures() {
+    for height in [24u16, 32] {
+        let mut form = edit_form_from(&mk_mapped_with_groups(vec!["kids"]));
+        form.ip.clear();
+        let mut app = device_form_app(form);
+        press(&mut app, KeyCode::Enter).await;
+        let frame = frame_text(&mut app, height);
+        println!("80x{height} emptied address:\n{frame}");
+        for line in [
+            "\u{26a0} `warden device set edo-laptop ip none` removes a fixed",
+            "address; not saved",
+        ] {
+            assert!(
+                frame.contains(line),
+                "80x{height}: the refusal is shown whole\n{frame}"
+            );
+        }
+        assert!(
+            !frame.contains("run in the CLI to read it all"),
+            "80x{height}: the refusal is not cut\n{frame}"
+        );
+
+        let mut app = device_form_app(edit_form_from(&mk_mapped_with_groups(vec!["kids"])));
+        press(&mut app, KeyCode::Enter).await;
+        let frame = frame_text(&mut app, height);
+        println!("80x{height} unchanged Save:\n{frame}");
+        assert!(
+            frame.contains("device edo-laptop unchanged"),
+            "80x{height}: the status names the device\n{frame}"
+        );
+    }
 }
 
 #[test]
@@ -953,7 +1177,7 @@ fn parse_form_happy_path_returns_typed_values() {
     form.owner = "Dweller".into();
     let p = parse_form(&form).unwrap();
     assert_eq!(p.name, "edo-laptop");
-    assert_eq!(p.ip.to_string(), "192.168.1.42");
+    assert_eq!(p.ip, Some("192.168.1.42".parse().unwrap()));
     assert_eq!(p.mac_aliases.len(), 2);
     assert_eq!(p.owner.as_deref(), Some("Dweller"));
 }
@@ -1068,11 +1292,11 @@ fn parse_form_rejects_bad_wildcard_text() {
     );
 }
 
-/// An empty Network Name on an Edit form is an explicit CLEAR, not a
-/// leave-alone. `DevicePatch.network_name` is `Option<Option<String>>`
+/// Emptying a Network Name the form opened with is an explicit CLEAR,
+/// not a leave-alone. `DevicePatch.network_name` is `Option<Option<String>>`
 /// and the two arms mean opposite things: `Some(None)` erases the
-/// name, `None` keeps whatever the file has. The form always holds the
-/// operator's whole intent, so it must never emit the second.
+/// name, `None` keeps whatever the file has. An emptied field that held
+/// a name is a change, so the patch sends `Some(None)`.
 #[test]
 fn edit_patch_clears_the_network_name_when_the_field_is_emptied() {
     let dto = MappedDeviceDto {
@@ -1097,12 +1321,13 @@ fn edit_patch_clears_the_network_name_when_the_field_is_emptied() {
 /// writes `error_message` and re-shows the modal) never exercised, and
 /// the two copies free to drift.
 ///
-/// So this pins the BUILDER only: the patch must actually carry the
-/// refusable combination rather than quietly dropping half of it. The
+/// So this pins the BUILDER only: the patch sends the clear and leaves
+/// the untouched wildcard out, so the file keeps
+/// `network_name_wildcard = true` and the daemon refuses the write. The
 /// file-level twin belongs in `socket_server.rs`, next to the other
 /// `device_update_patch` round trips.
 #[test]
-fn edit_patch_carries_wildcard_without_name_for_the_daemon_to_refuse() {
+fn edit_patch_clears_the_name_and_leaves_the_wildcard_for_the_daemon_to_refuse() {
     let dto = MappedDeviceDto {
         network_name: Some("desktop-1".into()),
         network_name_wildcard: true,
@@ -1112,7 +1337,10 @@ fn edit_patch_carries_wildcard_without_name_for_the_daemon_to_refuse() {
     form.network_name.clear(); // wildcard buffer still "true"
     let patch = device_update_patch(&form).expect("the TUI does not pre-refuse this");
     assert_eq!(patch.network_name, Some(None));
-    assert_eq!(patch.network_name_wildcard, Some(true));
+    assert_eq!(
+        patch.network_name_wildcard, None,
+        "the wildcard buffer did not change"
+    );
 }
 
 /// Emptying the wildcard buffer on an Edit form must NOT parse to

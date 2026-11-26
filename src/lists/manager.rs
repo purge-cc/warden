@@ -36,7 +36,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[cfg(test)]
 use super::cancellation::WorkerHook;
-use super::cancellation::{self, Cancelled, RefreshCancellation};
+use super::cancellation::{self, CancelOnDrop, Cancelled, RefreshCancellation};
 use super::catalog::Catalog;
 use super::detector::ListFormat;
 use super::parser::{parse_list_streaming, DomainSink};
@@ -160,6 +160,15 @@ pub enum ListManagerCommand {
         artifact: crate::cluster::dto::ArtifactIdentity,
         prepared: oneshot::Sender<anyhow::Result<()>>,
         commit: oneshot::Receiver<bool>,
+        completed: oneshot::Sender<anyhow::Result<()>>,
+    },
+    /// Point a live secondary at a received manifest with the same bodies.
+    /// Nothing is parsed and no shard changes; a refusal means rebuild.
+    // The manifest type is crate-private, and only the reload sends this.
+    #[cfg(feature = "cluster")]
+    #[allow(private_interfaces)]
+    RebindSecondary {
+        manifest: crate::cluster::corpus::CorpusManifest,
         completed: oneshot::Sender<anyhow::Result<()>>,
     },
 }
@@ -409,7 +418,7 @@ enum NodeCorpusProvider {
 
 /// Manages list downloads, parsing, and periodic refresh into the FilterEngine.
 ///
-/// Owns a shared `reqwest::Client` (connection pooling), a per-URL cache,
+/// Owns a shared `reqwest::Client`, a per-URL cache,
 /// and a reference to the `FilterEngine` for atomic domain map swaps.
 pub struct ListManager {
     client: reqwest::Client,
@@ -422,6 +431,11 @@ pub struct ListManager {
     /// Present only for plan-backed managers so command aliases use the same
     /// generation that owns fetch and cache identity.
     source_plan: Option<ResolvedSourcePlan>,
+    /// The directory this manager was built with. A primary's `cache_dir`
+    /// moves to a parser cache; this does not, so a source that cache lacks
+    /// can still load offline.
+    #[cfg(feature = "cluster")]
+    lists_dir: Option<PathBuf>,
     #[cfg(feature = "cluster")]
     node_corpus: Option<NodeCorpusProvider>,
     #[cfg(feature = "cluster")]
@@ -437,6 +451,14 @@ pub struct ListManager {
         Option<Arc<dyn Fn(crate::cluster::dto::ArtifactIdentity, String) + Send + Sync>>,
     #[cfg(feature = "cluster")]
     node_pair_unconfirmed_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Lists this cycle could not download and had no retained body for, each
+    /// with its cause. The corpus refusal names them.
+    #[cfg(feature = "cluster")]
+    download_failures: Vec<(String, String)>,
+    /// The IP list URLs a cluster primary's secondaries expect in its corpus.
+    /// `None` on any other node, which skips the check.
+    #[cfg(feature = "cluster")]
+    node_ip_sources: Option<Vec<String>>,
     refresh_interval: Duration,
     /// Canonical cadence is plan-owned; compatibility managers retain the
     /// global interval and therefore keep their historical all-source work.
@@ -1111,6 +1133,195 @@ fn run_streamed_cache_body_after_persist_hook_for_test(path: &Path) {
     }
 }
 
+/// Carry one source's verified body and manifest from `from` into `target`
+/// and say whether it did. Whatever is not provably that source's selected
+/// body stays behind, and the caller treats the source as absent.
+#[cfg(feature = "cluster")]
+fn carry_cached_source(
+    from: &Path,
+    target: &Path,
+    source: &str,
+    url: &str,
+) -> anyhow::Result<bool> {
+    let stem = source_to_cache_stem(source);
+    let meta_path = from.join(format!("{stem}.meta"));
+    let meta = load_meta_file(&meta_path);
+    if !cache_identity_matches(source, url, &meta) {
+        return Ok(false);
+    }
+    let Some(manifest) = manifest_from_meta(&stem, &meta) else {
+        // The live manager still serves a pre-manifest
+        // `{stem}.cache`; carry it as a generation so the
+        // candidate and the node corpus keep that body.
+        // ponytail: reads the legacy body whole, once per host;
+        // it is a generation after the first publication.
+        let Some(legacy) = selected_body_path(from, &stem, &meta) else {
+            return Ok(false);
+        };
+        let Ok(raw) = std::fs::read(&legacy) else {
+            return Ok(false);
+        };
+        // Sized on the raw bytes, as `open_body_from_disk` does.
+        if !validate_selected_body_size(&stem, &meta, raw.len()) {
+            return Ok(false);
+        }
+        // As the boot load does: a file mtime can be out of
+        // range, or before 1970, which publication refuses.
+        let fetched_at = meta.fetched_at.unwrap_or_else(OffsetDateTime::now_utc);
+        let staged = stage_cache_body(target, source, &String::from_utf8_lossy(&raw))?;
+        anyhow::ensure!(
+            commit_staged_cache_manifest(
+                target,
+                source,
+                url,
+                &staged,
+                meta.etag.as_deref(),
+                meta.last_modified.as_deref(),
+                fetched_at,
+            )? == ManifestCommit::Durable,
+            "CorpusCacheCopyNotDurable"
+        );
+        tracing::info!(%source, "carried legacy list body into node workspace");
+        return Ok(true);
+    };
+    let Some(bytes) = meta.size else {
+        return Ok(false);
+    };
+    let object = crate::cluster::manifest::ObjectRef {
+        sha256: manifest.sha256.to_owned(),
+        bytes: bytes as u64,
+    };
+    let Ok(mut file) = std::fs::File::open(from.join(manifest.body)) else {
+        return Ok(false);
+    };
+    if crate::cluster::corpus::verify_file(&mut file, &object).is_err() {
+        return Ok(false);
+    }
+    let body = from.join(manifest.body);
+    let copy = target.join(manifest.body);
+    match std::fs::hard_link(&body, &copy) {
+        Ok(()) => {}
+        // A live refresh retired the body; the candidate fetches it again.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(%error, body = %body.display(), "cached list body vanished; fetching it again");
+            return Ok(false);
+        }
+        // A leased cache can hold this body without selecting it.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut existing = std::fs::File::open(&copy)?;
+            crate::cluster::corpus::verify_file(&mut existing, &object)?;
+        }
+        // The lists cache is on another filesystem than the corpus.
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            std::fs::copy(&body, &copy)?;
+            let mut copied = std::fs::File::open(&copy)?;
+            crate::cluster::corpus::verify_file(&mut copied, &object)?;
+            copied.sync_all()?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let raw = read_small_cache_file(&meta_path)?;
+    anyhow::ensure!(
+        write_cache_manifest(&target.join(format!("{stem}.meta")), &raw)?
+            == ManifestCommit::Durable,
+        "CorpusCacheCopyNotDurable"
+    );
+    Ok(true)
+}
+
+/// The lists directory is a fallback: trouble in it leaves the source absent
+/// and never fails the caller.
+#[cfg(feature = "cluster")]
+fn carry_from_lists_dir(lists: &Path, target: &Path, source: &str, url: &str) {
+    match carry_cached_source(lists, target, source, url) {
+        Ok(true) => tracing::warn!(
+            %source,
+            path = %lists.display(),
+            "parser cache lacks this list; loaded it from the lists directory"
+        ),
+        Ok(false) => {}
+        Err(error) => tracing::error!(
+            %source,
+            path = %lists.display(),
+            error = %format_args!("{error:#}"),
+            "cannot load this list from the lists directory"
+        ),
+    }
+}
+
+/// What the boot load accepts, short of hashing the body it streams next.
+#[cfg(feature = "cluster")]
+fn cache_supplies_source(dir: &Path, source: &str, url: &str) -> bool {
+    let stem = source_to_cache_stem(source);
+    let meta = load_meta_file(&dir.join(format!("{stem}.meta")));
+    cache_identity_matches(source, url, &meta)
+        && selected_body_path(dir, &stem, &meta)
+            .and_then(|body| usize::try_from(std::fs::metadata(body).ok()?.len()).ok())
+            .is_some_and(|size| validate_selected_body_size(&stem, &meta, size))
+}
+
+/// An unusable record must not stop a host that can serve from its lists
+/// directory; the record stays as it is.
+#[cfg(feature = "cluster")]
+fn lease_recorded_cache(
+    store: &crate::cluster::corpus::CorpusStore,
+) -> Option<(PathBuf, crate::config::write_lock::Flocked)> {
+    store.lease_primary_cache().unwrap_or_else(|error| {
+        tracing::error!(
+            path = %store.primary_cache_record().display(),
+            error = %format_args!("{error:#}"),
+            "recorded node list cache unusable; using the lists directory"
+        );
+        None
+    })
+}
+
+/// The label of a download failure, without the URL or the transport text
+/// that follows it.
+#[cfg(feature = "cluster")]
+fn download_failure_cause(error: &ListError) -> String {
+    match error {
+        ListError::Download { reason, .. } => {
+            let label = reason.split(": ").next().unwrap_or_default();
+            label
+                .split(" (")
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        }
+        ListError::TooLarge { .. } => "response too large".to_owned(),
+        ListError::Cancelled(cancelled) => cancelled.to_string(),
+    }
+}
+
+/// The corpus refusal text: up to three failed lists with their causes, then
+/// a count of the rest.
+#[cfg(feature = "cluster")]
+fn corpus_refusal(failures: &[(String, String)]) -> String {
+    let named: Vec<String> = failures
+        .iter()
+        .take(3)
+        .map(|(name, cause)| format!("{name} ({cause})"))
+        .collect();
+    let more = match failures.len().saturating_sub(3) {
+        0 => String::new(),
+        rest => format!(" and {rest} more"),
+    };
+    match failures.len() {
+        0 => "CorpusPreparationFailed: parser, quota or complete inventory admission refused"
+            .to_owned(),
+        1 => format!(
+            "CorpusPreparationFailed: download failed for list {}",
+            named[0]
+        ),
+        _ => format!(
+            "CorpusPreparationFailed: download failed for lists {}{more}",
+            named.join(", ")
+        ),
+    }
+}
+
 #[cfg(feature = "cluster")]
 impl ListManager {
     /// Copy only verified selected bodies into a private cache transaction namespace.
@@ -1119,7 +1330,7 @@ impl ListManager {
         &mut self,
         store: &crate::cluster::corpus::CorpusStore,
     ) -> anyhow::Result<()> {
-        let previous_owner = store.lease_primary_cache()?;
+        let previous_owner = lease_recorded_cache(store);
         let previous = previous_owner
             .as_ref()
             .map(|(path, _)| path.clone())
@@ -1130,89 +1341,16 @@ impl ListManager {
                 !rollback_journal_path(&previous).try_exists()?,
                 "CorpusCacheRecoveryRequired"
             );
+            let lists = self.lists_fallback(&previous);
             for source in &self.sources {
-                let stem = source_to_cache_stem(source);
-                let meta_path = previous.join(format!("{stem}.meta"));
-                let meta = load_meta_file(&meta_path);
                 let Some(url) = self.fetch_urls.get(source) else {
                     continue;
                 };
-                if !cache_identity_matches(source, url, &meta) {
-                    continue;
-                }
-                let Some(manifest) = manifest_from_meta(&stem, &meta) else {
-                    // The live manager still serves a pre-manifest
-                    // `{stem}.cache`; carry it as a generation so the
-                    // candidate and the node corpus keep that body.
-                    // ponytail: reads the legacy body whole, once per host;
-                    // it is a generation after the first publication.
-                    let Some(legacy) = selected_body_path(&previous, &stem, &meta) else {
-                        continue;
-                    };
-                    let Ok(raw) = std::fs::read(&legacy) else {
-                        continue;
-                    };
-                    // Sized on the raw bytes, as `open_body_from_disk` does.
-                    if !validate_selected_body_size(&stem, &meta, raw.len()) {
-                        continue;
+                if !carry_cached_source(&previous, workspace.path(), source, url)? {
+                    if let Some(lists) = lists {
+                        carry_from_lists_dir(lists, workspace.path(), source, url);
                     }
-                    // As the boot load does: a file mtime can be out of
-                    // range, or before 1970, which publication refuses.
-                    let fetched_at = meta.fetched_at.unwrap_or_else(OffsetDateTime::now_utc);
-                    let staged =
-                        stage_cache_body(workspace.path(), source, &String::from_utf8_lossy(&raw))?;
-                    anyhow::ensure!(
-                        commit_staged_cache_manifest(
-                            workspace.path(),
-                            source,
-                            url,
-                            &staged,
-                            meta.etag.as_deref(),
-                            meta.last_modified.as_deref(),
-                            fetched_at,
-                        )? == ManifestCommit::Durable,
-                        "CorpusCacheCopyNotDurable"
-                    );
-                    tracing::info!(%source, "carried legacy list body into node workspace");
-                    continue;
-                };
-                let Some(bytes) = meta.size else {
-                    continue;
-                };
-                let object = crate::cluster::manifest::ObjectRef {
-                    sha256: manifest.sha256.to_owned(),
-                    bytes: bytes as u64,
-                };
-                let Ok(mut file) = std::fs::File::open(previous.join(manifest.body)) else {
-                    continue;
-                };
-                if crate::cluster::corpus::verify_file(&mut file, &object).is_err() {
-                    continue;
                 }
-                let body = previous.join(manifest.body);
-                let copy = workspace.path().join(manifest.body);
-                match std::fs::hard_link(&body, &copy) {
-                    Ok(()) => {}
-                    // A live refresh retired the body; the candidate fetches it again.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        tracing::warn!(%error, body = %body.display(), "cached list body vanished; fetching it again");
-                        continue;
-                    }
-                    // The lists cache is on another filesystem than the corpus.
-                    Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                        std::fs::copy(&body, &copy)?;
-                        let mut copied = std::fs::File::open(&copy)?;
-                        crate::cluster::corpus::verify_file(&mut copied, &object)?;
-                        copied.sync_all()?;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-                let raw = read_small_cache_file(&meta_path)?;
-                anyhow::ensure!(
-                    write_cache_manifest(&workspace.path().join(format!("{stem}.meta")), &raw)?
-                        == ManifestCommit::Durable,
-                    "CorpusCacheCopyNotDurable"
-                );
             }
         }
         self.cache_dir = Some(workspace.path().to_owned());
@@ -1221,6 +1359,62 @@ impl ListManager {
         self.node_cache_lease = Some(lease);
         self.node_cache_unpublished = true;
         Ok(())
+    }
+
+    /// The lists directory when it is another directory than `cache`, this
+    /// daemon owns it, only its owner can write there, and no interrupted
+    /// manifest transaction leaves its selection in doubt. A `.meta` vouches
+    /// only for the files beside it, so this fails closed where
+    /// `load_disk_cache` only warns.
+    fn lists_fallback(&self, cache: &Path) -> Option<&Path> {
+        let lists = self.lists_dir.as_deref().filter(|lists| *lists != cache)?;
+        if let Some(refusal) = lists_dir_refusal(lists) {
+            tracing::warn!(
+                target: "audit",
+                path = %lists.display(),
+                %refusal,
+                "lists directory is not this daemon's own, so it is not used as a fallback \
+                 for lists the node cache lacks"
+            );
+            return None;
+        }
+        if let Some(mode) = cache_dir_lax_mode(lists) {
+            tracing::warn!(
+                target: "audit",
+                path = %lists.display(),
+                mode = format!("{mode:04o}"),
+                "lists directory is group/world-writable, so it is not used as a fallback \
+                 for lists the node cache lacks; tighten to 0750 or stricter"
+            );
+            return None;
+        }
+        let journal = rollback_journal_path(lists);
+        if !matches!(journal.try_exists(), Ok(false)) {
+            tracing::warn!(path = %journal.display(), "cache manifest rollback journal remains; not using the lists directory");
+            return None;
+        }
+        Some(lists)
+    }
+
+    /// Before the boot load: a leased parser cache holds what the last
+    /// publication selected, not necessarily what this config asks for.
+    fn fill_leased_cache(&self, leased: &Path) {
+        let Some(lists) = self.lists_fallback(leased) else {
+            return;
+        };
+        // `load_disk_cache` would undo a write made before this.
+        if let Err(error) = recover_cache_manifest_journal(leased) {
+            tracing::error!(path = %rollback_journal_path(leased).display(), %error, "cannot recover cache manifest transaction; not filling the node list cache");
+            return;
+        }
+        for source in &self.sources {
+            let Some(url) = self.fetch_urls.get(source) else {
+                continue;
+            };
+            if !cache_supplies_source(leased, source, url) {
+                carry_from_lists_dir(lists, leased, source, url);
+            }
+        }
     }
 
     pub(crate) fn set_node_pair_unconfirmed_hook(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
@@ -1239,6 +1433,25 @@ impl ListManager {
         refresh: crate::cluster::corpus::AuxiliaryRefresh,
     ) {
         self.node_auxiliary_refresh = Some(refresh);
+    }
+
+    pub(crate) fn set_node_ip_sources(&mut self, sources: Vec<String>) {
+        self.node_ip_sources = Some(sources);
+    }
+
+    /// A secondary refuses a corpus whose IP list bodies are not exactly the
+    /// configured sources, so a primary must not publish one.
+    fn verify_primary_auxiliary(&self) -> anyhow::Result<()> {
+        if let (Some(NodeCorpusProvider::Primary { auxiliary, .. }), Some(sources)) =
+            (&self.node_corpus, &self.node_ip_sources)
+        {
+            anyhow::ensure!(
+                crate::cluster::corpus::auxiliary_matches(auxiliary, sources),
+                "CorpusAuxiliaryIncomplete: an IP list in [ip_blocklists] sources has no body \
+                 yet; no list corpus is published until it downloads or is removed"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn set_node_corpus_secondary(
@@ -1280,18 +1493,10 @@ impl ListManager {
         artifact.validate()?;
         anyhow::ensure!(self.source_plan.is_some(), "CorpusSourcePlanRequired");
         if self.node_candidate_cache.is_none() && self.installed_corpus_digest.is_none() {
-            // An unusable record must not stop a host that can serve from
-            // its lists directory; the record stays as it is.
-            match store.lease_primary_cache() {
-                Ok(Some((path, lease))) => {
-                    self.cache_dir = Some(path);
-                    self.node_cache_lease = Some(lease);
-                }
-                Ok(None) => {}
-                Err(error) => tracing::error!(
-                    error = %format_args!("{error:#}"),
-                    "recorded node list cache unusable; using the lists directory"
-                ),
+            if let Some((path, lease)) = lease_recorded_cache(&store) {
+                self.fill_leased_cache(&path);
+                self.cache_dir = Some(path);
+                self.node_cache_lease = Some(lease);
             }
         }
         self.node_corpus = Some(NodeCorpusProvider::Primary {
@@ -1328,8 +1533,10 @@ impl ListManager {
                     cycle.served_state,
                     ServedState::Complete | ServedState::IntentionalEmpty
                 ),
-            "CorpusPreparationFailed: parser, quota or complete inventory admission refused"
+            "{}",
+            corpus_refusal(&self.download_failures)
         );
+        self.verify_primary_auxiliary()?;
         if let Some(NodeCorpusProvider::Secondary {
             store, manifest, ..
         }) = &self.node_corpus
@@ -1418,6 +1625,28 @@ impl ListManager {
         Ok(manifest)
     }
 
+    /// The secondary form of a policy rebind: the received manifest replaces
+    /// the live one only when the live corpus still verifies and every parser
+    /// input is the same. The reload marks it active.
+    #[cfg(feature = "cluster")]
+    fn rebind_secondary(
+        &mut self,
+        next: crate::cluster::corpus::CorpusManifest,
+    ) -> anyhow::Result<()> {
+        self.verify_node_corpus()?;
+        let plan = self
+            .source_plan
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("CorpusSourcePlanRequired"))?;
+        next.verify_plan(plan)?;
+        let Some(NodeCorpusProvider::Secondary { manifest, .. }) = &mut self.node_corpus else {
+            anyhow::bail!("CorpusLiveSecondaryRequired");
+        };
+        anyhow::ensure!(manifest.same_bodies(&next), "CorpusSecondaryBodiesChanged");
+        *manifest = next;
+        Ok(())
+    }
+
     #[cfg(feature = "cluster")]
     fn commit_policy_rebind(
         &mut self,
@@ -1444,6 +1673,7 @@ impl ListManager {
 
     fn publish_node_corpus(&mut self) -> anyhow::Result<()> {
         use crate::cluster::corpus::{source_inventory, CorpusManifest, CorpusSource};
+        self.verify_primary_auxiliary()?;
         let Some(NodeCorpusProvider::Primary {
             store,
             artifact,
@@ -1682,6 +1912,8 @@ impl ListManager {
             fetch_urls,
             source_plan,
             #[cfg(feature = "cluster")]
+            lists_dir: cache_dir.clone(),
+            #[cfg(feature = "cluster")]
             node_corpus: None,
             #[cfg(feature = "cluster")]
             node_candidate_cache: None,
@@ -1695,6 +1927,10 @@ impl ListManager {
             node_active_pair_hook: None,
             #[cfg(feature = "cluster")]
             node_pair_unconfirmed_hook: None,
+            #[cfg(feature = "cluster")]
+            download_failures: Vec::new(),
+            #[cfg(feature = "cluster")]
+            node_ip_sources: None,
             refresh_interval,
             source_schedules,
             schedule_state: ListScheduleState::default(),
@@ -2087,7 +2323,7 @@ impl ListManager {
         }
     }
 
-    /// rev-2606 §06 `manager-01`: decide whether a freshly downloaded
+    /// an internal review §06 `manager-01`: decide whether a freshly downloaded
     /// body's unique-domain count is acceptable versus the prior cycle.
     ///
     /// Baseline is the prior `unique_domains` (the dedup- and
@@ -2305,7 +2541,7 @@ impl ListManager {
         self.status_persistence_path = Some(path);
     }
 
-    /// rev-2606 §06 `manager-01`: wire the retention-guard config from
+    /// an internal review §06 `manager-01`: wire the retention-guard config from
     /// `settings.lists`. Matches the existing `set_*` `&mut self`
     /// convention. `max_drop_pct` is validated to 1..=100 at config-load
     /// time (`check_lists`); the manager does not re-validate but a
@@ -2314,7 +2550,7 @@ impl ListManager {
     ///
     /// Built by [`SourceBitMap::project_policy`] from the same `SourceBitMap`
     /// the manager holds, so ids became bits exactly once and against this
-    /// generation's assignment — `_docs/features/profile_list_policy.md`
+    /// generation's assignment — the design notes
     /// §2.4. Opt-in so no existing construction site silently changes
     /// direction semantics.
     pub fn set_list_policy(&mut self, masks: PolicyMasks) {
@@ -2382,7 +2618,7 @@ impl ListManager {
         self.max_total_domains = (max > 0).then_some(max);
     }
 
-    /// rev-2606 §06 `manager-01`: load persisted retention-guard baselines
+    /// an internal review §06 `manager-01`: load persisted retention-guard baselines
     /// WITHOUT wiring the save-back path. Used by the `warden lists refresh`
     /// foreground refresh so its single guarded cycle compares against the
     /// daemon's baselines, while the short-lived CLI process never writes
@@ -2459,7 +2695,7 @@ impl ListManager {
     /// (no live subscribers) are silently ignored — the channel is
     /// fire-and-forget by design.
     ///
-    /// Sprint 43 T2 introduces this. The subscriber endpoint that
+    /// an earlier release introduces this. The subscriber endpoint that
     /// fans events back to TUI / CLI consumers lands in T3; until
     /// then no subscribers exist and the broadcast is a no-op
     /// (cheap — Tokio's broadcast send returns `Err(SendError)`
@@ -2490,7 +2726,8 @@ impl ListManager {
 
     /// §4.7 Phase 2 T1: drop the in-memory cache entry for `source`
     /// and unlink its cache bodies + `<stem>.meta` sidecar from
-    /// the on-disk cache directory.
+    /// the on-disk cache directory, and from the lists directory when a
+    /// primary's cache moved away from it.
     ///
     /// Idempotent. Best-effort on disk: `ErrorKind::NotFound` is
     /// silently absorbed (the file was already gone — desired
@@ -2521,7 +2758,14 @@ impl ListManager {
         }
 
         let mut disk_had_files = false;
-        if let Some(cache_dir) = self.cache_dir.clone() {
+        #[cfg_attr(not(feature = "cluster"), allow(unused_mut))]
+        let mut dirs: Vec<PathBuf> = self.cache_dir.iter().cloned().collect();
+        // Otherwise the next reload or boot brings the body back from there.
+        #[cfg(feature = "cluster")]
+        if let Some(lists) = self.lists_dir.clone().filter(|lists| !dirs.contains(lists)) {
+            dirs.push(lists);
+        }
+        for cache_dir in dirs {
             let stem = source_to_cache_stem(&representative);
             let cache_path = cache_dir.join(format!("{stem}.cache"));
             let meta_path = cache_dir.join(format!("{stem}.meta"));
@@ -2531,7 +2775,7 @@ impl ListManager {
                 match std::fs::remove_file(&path) {
                     Ok(()) => {
                         disk_had_files = true;
-                        // rev-2606 §06 carryover-2: the source string is
+                        // an internal review §06 carryover-2: the source string is
                         // operator-supplied over IPC; Debug-format it so a
                         // newline / ANSI escape can't spoof or corrupt the
                         // log line.
@@ -2552,7 +2796,7 @@ impl ListManager {
             }
         }
 
-        // rev-2606 §06 manager-01: forget is the operator's recovery verb
+        // an internal review §06 manager-01: forget is the operator's recovery verb
         // for a list the retention guard refused. Reset the status
         // baseline (so the next fetch is treated as a first fetch and
         // accepted) and persist immediately — otherwise a restart between
@@ -2792,7 +3036,7 @@ impl ListManager {
     /// fresh generation, skipped an unchanged rebuild, or refused/kept
     /// the previous one.
     ///
-    /// See `_docs/features/boot_list_persistence.md` §2.2.
+    /// See the design notes §2.2.
     pub(crate) async fn refresh_at_with_mode(
         &mut self,
         now: OffsetDateTime,
@@ -2819,6 +3063,8 @@ impl ListManager {
             mode
         };
         cancellation::checkpoint("start")?;
+        #[cfg(feature = "cluster")]
+        self.download_failures.clear();
         #[cfg(feature = "cluster")]
         if matches!(self.node_corpus, Some(NodeCorpusProvider::Primary { .. })) {
             if let Some(hook) = &self.node_pair_unconfirmed_hook {
@@ -3013,7 +3259,7 @@ impl ListManager {
             // form pre-v1 catalog entries) skip the state machine —
             // it only tracks canonical-id blocklists.
             let blocklist_meta = self.source_to_blocklist.get(source.as_str()).cloned();
-            // rev-2606 §06 parser-02: the operator-declared parse format for
+            // an internal review §06 parser-02: the operator-declared parse format for
             // this source, if its `[[blocklists]]` row declared hosts/adguard.
             // `None` (domains / omitted / legacy slash-form) defers to
             // content auto-detection inside `parse_list_into_map`.
@@ -3119,7 +3365,7 @@ impl ListManager {
                             // upstream disarm `max_consecutive_failures`
                             // forever on a box that restarts more often
                             // than a refresh cycle — the same class of
-                            // harm `_docs/features/boot_list_persistence.md`
+                            // harm the design notes
                             // §2.8 prohibits for `fetched_at`, arriving
                             // through the state machine instead.
                             continue;
@@ -3933,6 +4179,18 @@ impl ListManager {
                             "download failed; retained-body fallback unavailable"
                         );
                         digest_valid = false;
+                        #[cfg(feature = "cluster")]
+                        self.download_failures.push((
+                            match &blocklist_meta {
+                                Some((id, _)) => id.as_str().to_owned(),
+                                None => super::http_client::redact_userinfo(source)
+                                    .split(['?', '#'])
+                                    .next()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            },
+                            download_failure_cause(&e),
+                        ));
                     }
                     if !retained_accepted {
                         source_coverage_complete = false;
@@ -4241,7 +4499,7 @@ impl ListManager {
             // `spill` below does not contend with a `self` field read.
             //
             // plp-s1: minted ONCE, here, and cloned into all 16 shards. This
-            // is the single publish point `_docs/features/profile_list_policy.md`
+            // is the single publish point the design notes
             // §2.4 requires — `ListPolicy::publish` is the only way to take a
             // generation id, so a corpus that reaches the engine without
             // passing through this line does not exist.
@@ -4907,7 +5165,7 @@ impl ListManager {
     /// `source` is the catalog id / raw URL the caller used to pick this
     /// download; it keys into `source_tokens` to attach an
     /// `Authorization: Bearer <value>` header when the blocklist declared
-    /// an `auth_token_ref` in the v1 config (Sprint 32 N9).
+    /// an `auth_token_ref` in the v1 config (an earlier release).
     /// A successful download returns an uncommitted candidate. Its validators
     /// describe the body only after parsing and retention checks accept it.
     async fn download_list(&mut self, source: &str, url: &str) -> Result<FetchResult, ListError> {
@@ -4968,7 +5226,7 @@ impl ListManager {
         }
 
         // Pre-flight URL validation (first hop — redirect policy covers the rest).
-        // rev-2606 §06 manager-04b: redact_userinfo on the `url` field so a
+        // an internal review §06 manager-04b: redact_userinfo on the `url` field so a
         // credential embedded in a list URL never lands in the stored failure
         // reason / IPC status / logs. validate_list_url itself refuses
         // userinfo URLs (and its own message is already redacted).
@@ -4979,7 +5237,7 @@ impl ListManager {
 
         let mut req = self.client.get(url);
 
-        // rev-2606 §06 source_key-02: attach the bearer header via the
+        // an internal review §06 source_key-02: attach the bearer header via the
         // URL→v1-id fallback so a pure-v1 `[[blocklists]]` row with an
         // `auth_token_ref` (whose `source` string is the raw URL, which misses
         // the slash-form token key) is not fetched anonymously. The immutable
@@ -5118,13 +5376,15 @@ impl ListManager {
         self,
         mode: RefreshMode,
     ) -> Result<(Self, usize), tokio::task::JoinError> {
-        match spawn_list_refresh_worker(self, mode, RefreshCancellation::default()).await? {
+        let cancellation = RefreshCancellation::default();
+        let _cancel_on_drop = CancelOnDrop(cancellation.clone());
+        match spawn_list_refresh_worker(self, mode, cancellation).await? {
             RefreshWorkerOutcome::Completed {
                 manager,
                 completion,
             } => Ok((manager, completion.domain_count)),
             RefreshWorkerOutcome::Cancelled { .. } => {
-                unreachable!("replacement worker has no cancellation sender")
+                unreachable!("only a dropped waiter cancels this worker, and it reads no outcome")
             }
         }
     }
@@ -5163,7 +5423,7 @@ impl ListManager {
             return;
         }
 
-        // rev-2606 §06 carryover-3: the cache is trusted on read (its body
+        // an internal review §06 carryover-3: the cache is trusted on read (its body
         // is parsed straight into the filter map). If the directory is
         // group- or world-writable, a local non-daemon user could plant a
         // cached body and steer filtering. Warn at startup so the
@@ -5211,7 +5471,7 @@ impl ListManager {
             let entry = self.cache.entry(url.clone()).or_default();
             entry.etag = parsed.etag;
             entry.last_modified = parsed.last_modified;
-            // Legacy meta files (pre-Sprint-24) have no fetched-at line:
+            // Legacy meta files (pre-an earlier release) have no fetched-at line:
             // stamp them as now_utc() on first read so they look fresh and
             // do not trigger an HTTP burst on the next refresh cycle. The
             // real timestamp will become accurate after the first
@@ -5900,7 +6160,7 @@ struct PendingStatus {
     /// `false` only for the `RefreshMode::CacheOnly` cache-hit arm: the
     /// body it read may be an arbitrary age (§2.3), so recording it as a
     /// just-verified refresh would be exactly the freshness lie
-    /// `_docs/features/boot_list_persistence.md` §2.8 prohibits — a dead
+    /// the design notes §2.8 prohibits — a dead
     /// upstream would read green in the TUI. Decided at each push site
     /// rather than read from the enclosing `mode` inside the consumer
     /// loop, so a future push site added under `CacheOnly` must decide
@@ -5927,7 +6187,7 @@ struct PendingCacheRevalidation {
     cache_path: PathBuf,
 }
 
-/// rev-2606 §06 carryover-3: return the permission bits of `cache_dir` when
+/// an internal review §06 carryover-3: return the permission bits of `cache_dir` when
 /// it is group- or world-writable on a Unix host, else `None`.
 ///
 /// The cache is trusted on read — its body is parsed straight into the
@@ -5945,6 +6205,28 @@ fn cache_dir_lax_mode(cache_dir: &Path) -> Option<u32> {
 
 #[cfg(not(unix))]
 fn cache_dir_lax_mode(_cache_dir: &Path) -> Option<u32> {
+    None
+}
+
+/// Why a lists directory is not this daemon's own. Mode bits say nothing here:
+/// a symlink or another owner hands the contents to someone else at any mode.
+#[cfg(all(unix, feature = "cluster"))]
+fn lists_dir_refusal(lists: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = match std::fs::symlink_metadata(lists) {
+        Ok(metadata) => metadata,
+        Err(error) => return Some(format!("it cannot be read: {error}")),
+    };
+    if metadata.file_type().is_symlink() {
+        return Some("it is a symlink".to_owned());
+    }
+    // SAFETY: geteuid() takes no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    (metadata.uid() != euid).then(|| format!("uid {} owns it, not {euid}", metadata.uid()))
+}
+
+#[cfg(all(not(unix), feature = "cluster"))]
+fn lists_dir_refusal(_lists: &Path) -> Option<String> {
     None
 }
 
@@ -5994,7 +6276,7 @@ pub fn source_to_cache_stem(source: &str) -> String {
 
 /// Parsed contents of a `.meta` sidecar file.
 ///
-/// `fetched_at` is `None` when the file predates Sprint 24 Phase 1.1
+/// `fetched_at` is `None` when the file predates an earlier release.1
 /// (no `fetched-at=` line). Callers that need a concrete timestamp
 /// fall back to `OffsetDateTime::now_utc()` so legacy caches behave as
 /// "freshly stamped on first read after upgrade" — this avoids a
@@ -7367,7 +7649,7 @@ fn remove_legacy_body(cache_dir: &Path, stem: &str) {
     }
 }
 
-/// rev-2606 §06 `manager-04a`: strip ASCII control characters from an
+/// an internal review §06 `manager-04a`: strip ASCII control characters from an
 /// upstream-supplied header value before it is written into the
 /// line-oriented `.meta` sidecar.
 ///
@@ -7392,7 +7674,7 @@ fn sanitize_meta_value(value: &str) -> Cow<'_, str> {
 /// `size` is the selected body's byte length. Generation manifests record it
 /// exactly; legacy metadata may omit it and retain compatibility behavior.
 ///
-/// rev-2606 §06 `manager-04a`: `etag` / `last_modified` are
+/// an internal review §06 `manager-04a`: `etag` / `last_modified` are
 /// upstream-supplied and run through [`sanitize_meta_value`] so they
 /// cannot inject extra `.meta` lines.
 /// `resolved_url` remains exact because cache admission compares it byte for
@@ -7766,7 +8048,7 @@ fn not_modified_is_admissible(sent_conditional_validator: bool) -> bool {
     sent_conditional_validator
 }
 
-/// rev-2606 §06 `manager-01`: pure decision core of the retention guard,
+/// an internal review §06 `manager-01`: pure decision core of the retention guard,
 /// split out of [`ListManager::shrink_verdict`] so it is unit-testable
 /// without constructing a manager.
 ///
@@ -7824,7 +8106,7 @@ fn compute_shrink_verdict(
     ShrinkVerdict::Accept { delta_warn }
 }
 
-/// rev-2606 §06 `manager-01`: outcome of the retention-guard check on a
+/// an internal review §06 `manager-01`: outcome of the retention-guard check on a
 /// freshly downloaded body. See [`ListManager::shrink_verdict`].
 #[derive(Debug)]
 enum ShrinkVerdict {
@@ -7884,7 +8166,7 @@ pub(crate) enum LocalBridgeOutcome {
 /// with a synthetic URL placeholder because the URL validator at
 /// `src/config/schema/validator.rs:197` only accepts `http(s)://` and the
 /// validator-loosening was OUT OF SCOPE for T3 (full root-cause +
-/// decision trail in `_docs/features/lists_categories_v1.md` §15.9 and §15.11
+/// decision trail in the design notes §15.9 and §15.11
 /// DECISION OUTSIDE DOC #2). S50 T5.5 closes the loop in the list-manager
 /// rather than the validator: the synthetic host stays put on the wire
 /// and in audit logs, but `download_list` intercepts it before the URL
@@ -7898,7 +8180,7 @@ pub(crate) enum LocalBridgeOutcome {
 ///   depth behind the validator's `base = allow` ⇒ `trust = local` rule
 ///   (S50 T2, then named `ALLOW_LIST_REQUIRES_LOCAL_TRUST`). That rule was
 ///   superseded on 2026-08-01 by per-list consent — see
-///   `_docs/features/lists_categories_v1.md` §15.14 — so a `base = allow`
+///   the design notes §15.14 — so a `base = allow`
 ///   entry with `accept_unsigned_allow = true` now clears the validator on
 ///   `trust = remote-unsigned`, and a `base = deny` entry never went
 ///   through that rule at all. The validator has no `imported.local`
@@ -7935,17 +8217,17 @@ pub(crate) fn try_bridge_imported_local(
 
     if !matches!(trust, BlocklistTrust::Local) {
         return LocalBridgeOutcome::Refused(format!(
-            "imported-local URL {url} requires trust=local, got trust={trust:?}; \
-             refusing for defence-in-depth (W2.1)"
+            "imported-local URL requires trust=local, got trust={trust:?}; \
+             refusing for defence-in-depth"
         ));
     }
 
     let id_with_ext = match imported_local_id_from_path(parsed.path()) {
         Some(id) => id,
         None => {
-            return LocalBridgeOutcome::Refused(format!(
-                "imported-local URL {url} path missing list id segment"
-            ));
+            return LocalBridgeOutcome::Refused(
+                "imported-local URL path missing list id segment".to_owned(),
+            );
         }
     };
 
@@ -8039,7 +8321,7 @@ pub(crate) fn try_bridge_imported_local(
     }
 }
 
-/// rev-2606 §06 `source_key-02`: resolve the bearer token for a fetch
+/// an internal review §06 `source_key-02`: resolve the bearer token for a fetch
 /// `source`. The token map is keyed by the legacy slash-form blocklist id, so
 /// a pure-v1 `[[blocklists]]` row — whose `source` string is the raw URL —
 /// misses [`SourceTokenMap::token_for_url`]. On a miss, fall back through the
@@ -8071,7 +8353,7 @@ fn resolve_bearer_token<'a>(
 /// than reading from `<config_dir>/lists/` itself.
 fn imported_local_id_from_path(path: &str) -> Option<String> {
     let trimmed = path.trim_start_matches('/');
-    // Reject sub-paths — a single segment is the contract. rev-2606 §06
+    // Reject sub-paths — a single segment is the contract. an internal review §06
     // roundup nit: explicitly reject a `..` segment so non-traversal is a
     // property of this function, not merely of "directories aren't readable
     // as files" (a bare `..` resolves to `<config_dir>/lists/..` = the config
@@ -8089,7 +8371,7 @@ fn imported_local_id_from_path(path: &str) -> Option<String> {
 ///
 /// `mtime` + `size` is the prefilter every one of the three external
 /// reviewers this sprint's design doc consulted converged on
-/// (`_docs/features/consult_2608_five_decisions.md` §4): cheap, and a
+/// (the design notes §4): cheap, and a
 /// content hash of an operator-authored allow/deny list buys nothing a
 /// timestamp does not already tell you. `inode` catches the case
 /// `mtime`+`size` cannot: many editors save via write-temp-then-rename,
@@ -8157,6 +8439,11 @@ enum QueuedManagerWork {
         artifact: crate::cluster::dto::ArtifactIdentity,
         prepared: oneshot::Sender<anyhow::Result<()>>,
         commit: oneshot::Receiver<bool>,
+        completed: oneshot::Sender<anyhow::Result<()>>,
+    },
+    #[cfg(feature = "cluster")]
+    RebindSecondary {
+        manifest: crate::cluster::corpus::CorpusManifest,
         completed: oneshot::Sender<anyhow::Result<()>>,
     },
 }
@@ -8266,6 +8553,14 @@ fn accept_while_active(
                 completed,
             });
         }
+        #[cfg(feature = "cluster")]
+        ListManagerCommand::RebindSecondary {
+            manifest,
+            completed,
+        } => queued.push_back(QueuedManagerWork::RebindSecondary {
+            manifest,
+            completed,
+        }),
         ListManagerCommand::ForceRefresh {
             accepted,
             completion,
@@ -8318,6 +8613,14 @@ fn accept_when_idle(
             commit,
             completed,
         }),
+        #[cfg(feature = "cluster")]
+        ListManagerCommand::RebindSecondary {
+            manifest,
+            completed,
+        } => Some(QueuedManagerWork::RebindSecondary {
+            manifest,
+            completed,
+        }),
         ListManagerCommand::ForceRefresh {
             accepted,
             completion,
@@ -8326,6 +8629,34 @@ fn accept_when_idle(
             Some(QueuedManagerWork::Force {
                 completions: vec![completion],
             })
+        }
+    }
+}
+
+/// Run [`ListManager::rebind_secondary`] off the actor; `false` when the
+/// worker lost the manager.
+#[cfg(feature = "cluster")]
+async fn run_secondary_rebind(
+    manager: &mut Option<ListManager>,
+    manifest: crate::cluster::corpus::CorpusManifest,
+    completed: oneshot::Sender<anyhow::Result<()>>,
+) -> bool {
+    let owned = manager.take().expect("idle manager");
+    let work = tokio::task::spawn_blocking(move || {
+        let mut owned = owned;
+        let result = owned.rebind_secondary(manifest);
+        (owned, result)
+    })
+    .await;
+    match work {
+        Ok((returned, result)) => {
+            *manager = Some(returned);
+            let _ = completed.send(result);
+            true
+        }
+        Err(error) => {
+            tracing::error!(%error, "secondary policy rebind worker lost manager");
+            false
         }
     }
 }
@@ -8412,6 +8743,9 @@ async fn run_policy_rebind(
                     }
                     Some(ListManagerCommand::PreparePolicyRebind { artifact, prepared, commit, completed }) => {
                         queued.push_back(QueuedManagerWork::PreparePolicyRebind { artifact, prepared, commit, completed });
+                    }
+                    Some(ListManagerCommand::RebindSecondary { manifest, completed }) => {
+                        queued.push_back(QueuedManagerWork::RebindSecondary { manifest, completed });
                     }
                     None => *cmd_rx = None,
                 }
@@ -8561,6 +8895,15 @@ async fn list_manager_controller(
                         return;
                     }
                 }
+                #[cfg(feature = "cluster")]
+                QueuedManagerWork::RebindSecondary {
+                    manifest,
+                    completed,
+                } => {
+                    if !run_secondary_rebind(&mut manager, manifest, completed).await {
+                        return;
+                    }
+                }
                 QueuedManagerWork::Force { completions } => {
                     let mut worker = start_refresh_worker(
                         manager.take().expect("idle manager"),
@@ -8598,6 +8941,12 @@ async fn list_manager_controller(
                                 QueuedManagerWork::PreparePolicyRebind { artifact, prepared, commit, completed } => {
                                     if !run_policy_rebind(&mut manager, artifact, prepared, commit, completed,
                                         &mut cmd_rx, &mut retire_rx, &mut queued).await {
+                                        return;
+                                    }
+                                }
+                                #[cfg(feature = "cluster")]
+                                QueuedManagerWork::RebindSecondary { manifest, completed } => {
+                                    if !run_secondary_rebind(&mut manager, manifest, completed).await {
                                         return;
                                     }
                                 }
@@ -8640,6 +8989,12 @@ async fn recv_or_pending(
 /// source chain to label the concrete cause up front; the original
 /// `reqwest::Error` text is still appended so nothing is lost.
 pub(crate) fn classify_fetch_error(e: &reqwest::Error) -> String {
+    // The guard's text alone: reqwest's would add a URL the remote server chose.
+    if let Some(refused) = std::iter::successors(std::error::Error::source(e), |c| c.source())
+        .find_map(|c| c.downcast_ref::<super::http_client::RedirectRefused>())
+    {
+        return refused.to_string();
+    }
     if e.is_timeout() {
         // A timeout raised while the body was streaming is a different
         // diagnosis from a peer that never answered, and saying "peer did

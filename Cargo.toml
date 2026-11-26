@@ -1,6 +1,6 @@
 [package]
 name = "purge-warden"
-version = "0.44.5"
+version = "0.45.0"
 edition = "2021"
 # Minimum supported Rust version. cargo enforces this at build time even
 # for a `publish = false` crate, so an outsider on an older toolchain gets a
@@ -22,8 +22,9 @@ path = "src/main.rs"
 
 # Build helper that converts the IEEE OUI registry CSV into the binary
 # layout served by `src/oui/`. Run once at release packaging — the
-# generated `oui.bin` + `oui.strings` are committed under `assets/oui/`
-# and shipped to `/var/lib/purge-warden/data/` at install time.
+# generated `oui.bin` + `oui.strings` are committed under `assets/oui/`,
+# carried in the release bundle, and installed beside the binary in
+# `/usr/local/libexec/purge-warden/assets/oui/`.
 [[bin]]
 name = "oui-pack"
 path = "tools/oui_pack.rs"
@@ -31,6 +32,7 @@ path = "tools/oui_pack.rs"
 [dependencies]
 base64 = "0.22"
 # Core DNS
+futures-util = "0.3"
 hickory-server = "0.26"
 hickory-proto = "0.26"
 hickory-resolver = "0.26"
@@ -97,13 +99,17 @@ toml_edit = { version = "0.22", features = ["serde"] }
 # HTTP API
 axum = "0.8"
 axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"] }
-tower = { version = "0.5", features = ["limit"] }
+# The timer hyper needs to enforce `header_read_timeout` (`api::listener`).
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["limit", "util"] }
 tower-http = { version = "0.6", features = ["timeout", "trace"] }
-# `IP_FREEBIND` on the REST API socket (`api::node_transport`), so an
-# `api.listen` address assigned after the start does not fail the bind.
+# MCP server for agent access (`mcp::server`): Streamable HTTP server only.
+rmcp = { version = "=3.6.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+# `IP_FREEBIND` on the API sockets (`api::listener`, `api::node_transport`),
+# so an `api.listen` address assigned after the start does not fail the bind.
 # Already in Cargo.lock, with `all`, through tokio's `net`: no new crate.
-# Optional, turned on by `cluster` (the only user).
-socket2 = { version = "0.6", features = ["all"], optional = true }
+# Not optional: the API listener binds this way in every build.
+socket2 = { version = "0.6", features = ["all"] }
 
 # Auth / crypto
 sha2 = "0.11"
@@ -129,12 +135,17 @@ async-trait = "0.1"
 regex = "1"
 regex-automata = { version = "0.4.14", default-features = false, features = ["std", "syntax", "dfa-build", "dfa-search", "unicode"] }
 regex-syntax = "0.8.10"
+# IDNA conversion before the Public Suffix List lookup of an agent's rule
+# (`mcp::psl`). Promoted from transitive to direct: idna 1.1 was ALREADY in
+# Cargo.lock through reqwest's `url`, and these are the features `url` and
+# hickory already turn on, so this compiles no new crate and no new feature.
+idna = { version = "1", default-features = false, features = ["alloc", "compiled_data"] }
 
 # Error handling
 thiserror = "2"
 anyhow = "1"
 
-# Zero secret material on drop (rev-2606 secrets-03).
+# Zero secret material on drop (an internal review secrets-03).
 # Promoted from transitive to direct: zeroize was ALREADY in Cargo.lock,
 # pulled by rustls, rustls-pki-types and aws-lc-rs, so this compiles no new
 # code and adds no new supply-chain surface — which is what the original
@@ -145,17 +156,17 @@ zeroize = "1.8"
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# Daily-rotating file appender for daemon mode (Sprint 24 s24-daemon-file-logging).
+# Daily-rotating file appender for daemon mode (an earlier release s24-daemon-file-logging).
 # Background worker thread + WorkerGuard for graceful flush on process exit.
 tracing-appender = "0.2"
 
 # Time (schedule matching)
 libc = "0.2"
-# Time (RFC 3339 / OffsetDateTime — Sprint 23 schedule expires_at).
-# Per CLAUDE.md "Don't use chrono — use time crate (lighter, no unsafe)".
+# Time (RFC 3339 / OffsetDateTime — an earlier release schedule expires_at).
+# Per the project rules "Don't use chrono — use time crate (lighter, no unsafe)".
 time = { version = "0.3", features = ["serde", "parsing", "formatting", "macros"] }
 # Human-friendly duration parsing for `warden client quiet --for 15m`.
-# Sprint 23 design decision: usability trumps lean-deps for user input.
+# an earlier release design decision: usability trumps lean-deps for user input.
 # Parser runs once at CLI startup, zero DNS hot-path cost.
 humantime = "2"
 
@@ -192,7 +203,7 @@ doq = ["dep:quinn"]
 dnssec = ["hickory-proto/dnssec-ring", "dep:data-encoding"]
 
 # Cluster control plane is included in standard builds and inactive until configured.
-cluster = ["dep:rcgen", "dep:socket2", "dep:tokio-util"]
+cluster = ["dep:rcgen", "dep:tokio-util"]
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }

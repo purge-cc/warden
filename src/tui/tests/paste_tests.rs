@@ -42,7 +42,7 @@ fn paste_appends_to_resolver_modal_input() {
     );
 }
 
-/// rev-2607 (#12) — repro from the audit: resolve an IP, then paste
+/// an internal review (#12) — repro from the audit: resolve an IP, then paste
 /// another. Before the fix, `input` picked up the pasted text
 /// (concatenated onto the prior value, same as any text-field
 /// paste) but `last_result` kept describing the FIRST query —

@@ -126,6 +126,17 @@ pub fn generate_self_signed(
     validity_days: u32,
     now: time::OffsetDateTime,
 ) -> anyhow::Result<GeneratedCert> {
+    generate_self_signed_named(sans, validity_days, now, "purge-warden cluster primary")
+}
+
+/// [`generate_self_signed`] with `common_name` as the subject. The rest of
+/// the profile, and the reasons for it, are those of the cluster certificate.
+pub fn generate_self_signed_named(
+    sans: &[San],
+    validity_days: u32,
+    now: time::OffsetDateTime,
+    common_name: &str,
+) -> anyhow::Result<GeneratedCert> {
     if sans.is_empty() {
         anyhow::bail!(
             "a certificate needs at least one subject alternative name: \
@@ -163,7 +174,7 @@ pub fn generate_self_signed(
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     params.distinguished_name = {
         let mut dn = rcgen::DistinguishedName::new();
-        dn.push(rcgen::DnType::CommonName, "purge-warden cluster primary");
+        dn.push(rcgen::DnType::CommonName, common_name);
         dn
     };
     params.subject_alt_names = sans
@@ -173,7 +184,7 @@ pub fn generate_self_signed(
 
     let cert = params
         .self_signed(&key_pair)
-        .context("self-signing the cluster primary certificate")?;
+        .with_context(|| format!("self-signing the {common_name} certificate"))?;
 
     // Over `cert.der()` — the full DER, signature included — because that is
     // what `openssl x509 -fingerprint -sha256` digests. The PEM is base64 of
@@ -212,7 +223,7 @@ mod tests {
     use super::*;
 
     /// `192.0.2.1` is RFC 5737 TEST-NET-1 and `.invalid` is RFC 2606: neither
-    /// belongs to anybody, which is what CLAUDE.md §Neutrality requires of a
+    /// belongs to anybody, which is what the neutrality rule requires of a
     /// literal that lands in `src/`.
     const TEST_IP: &str = "192.0.2.1";
     const TEST_DNS: &str = "primary.invalid";
@@ -401,7 +412,7 @@ mod tests {
     /// **Fails, rather than skipping, when openssl is not runnable.** A skip
     /// would print through `eprintln!`, which libtest swallows on a passing
     /// test — so the cross-check would go dark and still report `ok`, which is
-    /// the detector-death CLAUDE.md documents twice. The claim being tested is
+    /// the detector-death the project rules documents twice. The claim being tested is
     /// *"stock tooling reproduces this"*; an environment without the stock
     /// tool cannot answer it, and saying nothing is the wrong answer.
     /// [`the_fingerprint_is_sha256_over_the_full_der`] is the hermetic gate
@@ -591,6 +602,73 @@ mod tests {
             !der.windows(AKI.len()).any(|w| w == AKI),
             "a self-signed end-entity certificate needs no authority key identifier"
         );
+    }
+
+    /// The value of the subject's commonName attribute.
+    fn common_name(der: &[u8]) -> Vec<u8> {
+        // 06 03 55 04 03 = OBJECT IDENTIFIER 2.5.4.3 (commonName).
+        const CN_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x03];
+        let at = der
+            .windows(CN_OID.len())
+            .position(|w| w == CN_OID)
+            .expect("the subject must carry a commonName");
+        let (_, v, len) = read_tlv(der, at + CN_OID.len());
+        der[v..v + len].to_vec()
+    }
+
+    /// Everything of the profile but the name: basicConstraints, the AKI
+    /// absence, extendedKeyUsage, the SANs and the validity window.
+    #[test]
+    fn a_named_certificate_has_the_cluster_profile_and_its_own_common_name() {
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000);
+        let sans = [
+            San::Ip(TEST_IP.parse().unwrap()),
+            San::Dns(TEST_DNS.to_string()),
+        ];
+        let cluster = generate_self_signed(&sans, 3650, now).expect("mint");
+        let named = generate_self_signed_named(&sans, 3650, now, "purge-warden agent access")
+            .expect("mint");
+        let (cluster_der, named_der) = (der_of(&cluster.cert_pem), der_of(&named.cert_pem));
+
+        assert_eq!(common_name(&cluster_der), b"purge-warden cluster primary");
+        assert_eq!(common_name(&named_der), b"purge-warden agent access");
+
+        // 06 03 55 1D 25 = extendedKeyUsage; its value is
+        // SEQUENCE { 1.3.6.1.5.5.7.3.1 serverAuth }.
+        const EKU: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x25];
+        const SERVER_AUTH: [u8; 12] = [
+            0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+        ];
+        const BASIC_CONSTRAINTS: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x13];
+        const AKI: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x23];
+        for der in [&cluster_der, &named_der] {
+            assert_eq!(
+                extension_value(der, &EKU).as_deref(),
+                Some(&SERVER_AUTH[..])
+            );
+            let bc = extension_value(der, &BASIC_CONSTRAINTS).expect("basicConstraints");
+            assert!(bc == [0x30, 0x00] || bc == [0x30, 0x03, 0x01, 0x01, 0x00]);
+            assert!(!der.windows(AKI.len()).any(|w| w == AKI));
+        }
+        assert_eq!(
+            subject_alt_names(&cluster_der),
+            subject_alt_names(&named_der)
+        );
+        assert_eq!(subject_alt_names(&named_der).len(), 2);
+        assert_eq!(cluster.not_after, named.not_after);
+
+        // Both ends fall before 2050, so both are UTCTime (see
+        // `the_der_carries_the_same_validity_window_as_the_struct`).
+        let fmt = time::macros::format_description!(
+            "[year repr:last_two][month][day][hour][minute][second]Z"
+        );
+        let mut window = vec![0x30, 0x1e, 0x17, 0x0d];
+        window.extend_from_slice((now - CLOCK_SKEW_MARGIN).format(&fmt).unwrap().as_bytes());
+        window.extend_from_slice(&[0x17, 0x0d]);
+        window.extend_from_slice(named.not_after.format(&fmt).unwrap().as_bytes());
+        for der in [&cluster_der, &named_der] {
+            assert!(der.windows(window.len()).any(|w| w == window));
+        }
     }
 
     #[test]

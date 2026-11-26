@@ -153,7 +153,7 @@ pub const LIST_OVERRIDE_IGNORE_ARMED: &str =
 /// the common case this panel creates — an `allow` override on a list that
 /// stays `base = deny` globally — sending the operator to the Lists tab
 /// would send them somewhere that cannot do it, which is the unsatisfiable
-/// refusal CLAUDE.md §Neutrality records this repo already paying for once.
+/// refusal the neutrality rule records this repo already paying for once.
 ///
 /// `run_set_trust` writes the declaration whenever the flag is passed,
 /// whatever the list's `base` (`cli/commands/blocklists.rs`), so re-setting
@@ -1993,7 +1993,7 @@ fn policy_value_kind(effective: ListPolicy) -> ValueKind {
 /// the list being unsigned. `BlocklistTrust` defaults to `RemoteUnsigned`,
 /// and every `[[blocklists]]` row on both live hosts omits the key, so an
 /// unconditional notice would fire on every row of every profile. A hint
-/// that is always on is a hint nobody reads — the failure mode CLAUDE.md
+/// that is always on is a hint nobody reads — the failure mode the project rules
 /// records three separate times for detectors.
 ///
 /// The two fields it reads (`trust`, `accept_unsigned_allow`) are the same
@@ -2176,7 +2176,7 @@ fn remove_notice(rc: &RemoveConfirm) -> modal_form::NoticeSpec {
 /// `RemoteUnsigned` and every `[[blocklists]]` row on both live hosts
 /// omits the key, so the *first* allow override an operator tries is the
 /// one that gets refused. A refusal whose recovery is cut off is the
-/// unsatisfiable-in-its-own-terms defect CLAUDE.md §Neutrality records.
+/// unsatisfiable-in-its-own-terms defect the neutrality rule records.
 ///
 /// `hint_or_error_rows` does mark the cut and name the residual, so
 /// nothing was ever silent — but "run it in the CLI to read it all" is a

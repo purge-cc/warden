@@ -7,8 +7,8 @@
 //! exact composition (insert → lookup → re-check → invalidate_key) through
 //! the public crate surface, mirroring what the hot-path splice does on a
 //! real cache hit. End-to-end DNS handler tests with a live listener live
-//! in the CT smoke matrix on `the lab host` (see `_docs/features/...` handoff
-//! and the kickoff `s44-arch-cache-invalidate-on-block` in TODO.json).
+//! in the CT smoke matrix on `the lab host` (see the design notes...` handoff
+//! and the kickoff `s44-arch-cache-invalidate-on-block` in the project history).
 //!
 //! Two scenarios pin M-12 specifically:
 //! 1. **CNAME race:** cached `D CNAME → C` survives across an operator

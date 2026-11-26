@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod audit;
 pub mod audit_emit;
 pub mod blocklists;
@@ -5,6 +6,7 @@ pub mod cache;
 pub mod cluster;
 pub mod completion;
 pub mod config;
+pub mod credential;
 pub mod custom_list;
 pub mod devices;
 pub mod entity_tags;
@@ -50,12 +52,19 @@ pub mod update;
 /// `warden schedule list` once reported a broken config in different words
 /// than every other read verb, and nobody decided that.
 ///
-/// Decides neither exit codes nor printing; callers own both.
+/// Decides neither exit codes nor printing; callers own both. The text is
+/// cleaned for the terminal line by line, so a parse snippet keeps its breaks.
 pub(crate) fn format_config_errors(errs: Vec<crate::config::error::ConfigError>) -> anyhow::Error {
     let mut msg = format!("cannot load config ({} error(s)):", errs.len());
     for e in &errs {
         msg.push_str("\n  - ");
         msg.push_str(&e.to_string());
     }
-    anyhow::anyhow!(msg)
+    anyhow::anyhow!(crate::tui::text::terminal_safe_lines(&msg))
 }
+
+/// The last check of an IPC failure hint. The daemon serves only its own
+/// user, and `warden token generate` refuses once a token exists.
+pub(crate) const IPC_TOKEN_HINT: &str = "you run it as the daemon user and have a valid token \
+     (`warden token generate` if none exists, `warden token regenerate` if the token file \
+     is lost)";

@@ -21,14 +21,17 @@ use tokio::task::JoinHandle;
 
 use crate::config::audit::{self, AuditEvent, AuditRecord, AuditResult, AuditWriter};
 use crate::config::custom_list::CustomListStore;
+use crate::config::last_good;
 use crate::config::secrets;
 use crate::dns::cache::DnsCache;
 use crate::dns::handler::{ForwardHandler, SecurityLayer};
 use crate::dns::local::LocalRecords;
 use crate::dns::server::DnsServer;
+use crate::dns::udp::QueryLoad;
 use crate::filter::engine::FilterEngine;
 use crate::filter::ip_filter::{parse_ip_blocklist, IpFilter};
 use crate::filter::operator_rules::{CompiledOperatorRules, RuleCompileLimits};
+use crate::ipc::errors::RELOAD_CANCELLED;
 use crate::ipc::socket_server::{spawn_ipc_server, DaemonState, ListManagerEndpoint};
 use crate::lists::catalog::Catalog;
 use crate::lists::manager::{ListManager, ListManagerTask, RefreshMode};
@@ -103,6 +106,7 @@ pub fn safe_mode_config() -> crate::config::schema::ConfigV1 {
                 .expect("hardcoded literal is valid"),
             log_level: "info".to_string(),
             tcp_timeout_secs: 10,
+            max_in_flight_queries: crate::config::schema::default_max_in_flight_queries(),
             enforce_device_mac: false,
             allow_from: vec!["127.0.0.1/32".to_string(), "::1/128".to_string()],
             default_profile: None, // REFUSED at level 5
@@ -204,7 +208,7 @@ type ClusterReloadHandle<'a> = Option<&'a Arc<crate::cluster::ClusterState>>;
 type ClusterReloadHandle<'a> = std::marker::PhantomData<&'a ()>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RestartOnlyRuntimeFingerprint {
+pub(crate) struct RestartOnlyRuntimeFingerprint {
     server: String,
     custom_list_limits: String,
     cache: String,
@@ -221,12 +225,13 @@ struct RestartOnlyRuntimeFingerprint {
 }
 
 impl RestartOnlyRuntimeFingerprint {
-    fn from_config(config: &crate::config::schema::ConfigV1) -> anyhow::Result<Self> {
+    pub(crate) fn from_config(config: &crate::config::schema::ConfigV1) -> anyhow::Result<Self> {
         #[derive(serde::Serialize)]
         struct ServerRuntime<'a> {
             listen: std::net::SocketAddr,
             log_level: &'a str,
             tcp_timeout_secs: u64,
+            max_in_flight_queries: u32,
         }
 
         #[derive(serde::Serialize)]
@@ -243,13 +248,12 @@ impl RestartOnlyRuntimeFingerprint {
             log_mode: &'a crate::config::settings::LogMode,
         }
 
+        // `listen` and the pair apply on reload through the API listener,
+        // and credentials never enter here.
         #[derive(serde::Serialize)]
-        struct ApiRuntime<'a> {
+        struct ApiRuntime {
             enabled: bool,
             metrics_enabled: bool,
-            listen: std::net::SocketAddr,
-            tls_cert: &'a Option<PathBuf>,
-            tls_key: &'a Option<PathBuf>,
             rate_limit_per_minute: u32,
         }
 
@@ -266,6 +270,7 @@ impl RestartOnlyRuntimeFingerprint {
                 listen: config.server.listen,
                 log_level: &config.server.log_level,
                 tcp_timeout_secs: config.server.tcp_timeout_secs,
+                max_in_flight_queries: config.server.max_in_flight_queries,
             })?,
             custom_list_limits: toml::to_string(&config.custom_list_limits)?,
             cache: toml::to_string(&config.cache)?,
@@ -285,9 +290,6 @@ impl RestartOnlyRuntimeFingerprint {
             api: toml::to_string(&ApiRuntime {
                 enabled: config.api.enabled,
                 metrics_enabled: config.api.metrics_enabled,
-                listen: config.api.listen,
-                tls_cert: &config.api.tls_cert,
-                tls_key: &config.api.tls_key,
                 rate_limit_per_minute: config.api.rate_limit_per_minute,
             })?,
             ip_blocklists: if config.cluster.enabled && config.cluster.membership_version == Some(1)
@@ -310,7 +312,7 @@ impl RestartOnlyRuntimeFingerprint {
         })
     }
 
-    fn changed_sections(&self, candidate: &Self) -> Vec<&'static str> {
+    pub(crate) fn changed_sections(&self, candidate: &Self) -> Vec<&'static str> {
         let mut changed = Vec::new();
         if self.node_identity != candidate.node_identity {
             changed.push("node identity");
@@ -371,6 +373,19 @@ struct RuntimeReloadContext<'a> {
     node_observe: Option<&'a Arc<crate::cluster::ClusterObserve>>,
     #[cfg(feature = "cluster")]
     node_pair_provider: &'a Arc<nodes_runtime::RuntimeActivePairProvider>,
+    api_listener: &'a Arc<crate::api::listener::ApiListener>,
+    api_listener_failed: &'a std::sync::atomic::AtomicBool,
+    hub: &'a Arc<crate::mcp::hub::Hub>,
+    /// Bit → label snapshot IPC and HTTP read; a reload stores the labels
+    /// of the bit map it installs.
+    list_labels: &'a Arc<arc_swap::ArcSwap<Vec<Option<String>>>>,
+    /// Set while this process serves the last good copy.
+    serving_last_known_good: &'a std::sync::atomic::AtomicBool,
+    /// Set when this process leaves the copy and still owes a restart.
+    restart_due: &'a std::sync::atomic::AtomicBool,
+    /// This process booted on the copy, so it never started the Nodes runtime.
+    #[cfg(feature = "cluster")]
+    booted_on_copy: bool,
 }
 
 fn modern_primary_auxiliary(config: &crate::config::schema::ConfigV1) -> bool {
@@ -544,11 +559,54 @@ The imported list is filtered for a client whose tags match it, the same as any 
 
 /// Whether DNS readiness attests that the authoritative schema-5 tree was loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeCapabilityAttestation {
+pub enum RuntimeCapabilityAttestation<'a> {
     /// The in-memory config did not come from the authoritative tree.
     Disabled,
     /// The in-memory config is a validated schema-5 load of that tree.
     AuthoritativeSchema5Tree,
+    /// The tree does not load and the in-memory config is the last good copy.
+    /// DNS serves it. REST, agent access and Nodes stay off, because the copy
+    /// can hold a credential revoked after it was taken.
+    LastKnownGoodCopy(&'a LastGoodBoot),
+}
+
+/// Why a boot serves the last good copy, and what the copy is.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LastGoodBoot {
+    first_error: String,
+    revision: String,
+    refreshed_at: i64,
+}
+
+impl LastGoodBoot {
+    /// One line for every surface. The error can quote the broken file, so
+    /// its line breaks and control characters stay out of it.
+    fn degraded_line(&self) -> String {
+        let first_error = self.first_error.split_whitespace().collect::<Vec<_>>();
+        let first_error = crate::tui::text::terminal_safe(&first_error.join(" ")).into_owned();
+        let taken = time::OffsetDateTime::from_unix_timestamp(self.refreshed_at)
+            .ok()
+            .and_then(|at| {
+                at.format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .unwrap_or_else(|| self.refreshed_at.to_string());
+        format!(
+            "degraded: the config on disk does not load ({first_error}); \
+             serving the last good revision {} from {taken}",
+            self.revision
+        )
+    }
+
+    /// Put the degraded state on every surface.
+    fn announce(&self, signals: &crate::health::HealthSignals) {
+        let line = self.degraded_line();
+        tracing::error!("{line}");
+        let _ = signals.last_known_good_line.set(line);
+        signals
+            .serving_last_known_good
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Why the foreground daemon returned after completing graceful cleanup.
@@ -573,7 +631,7 @@ pub async fn run_start(
     pid_file: &Path,
     blocklist_path: Option<&str>,
     runtime_lease: crate::config::runtime_lease::RuntimeLease,
-    runtime_attestation: RuntimeCapabilityAttestation,
+    runtime_attestation: RuntimeCapabilityAttestation<'_>,
     sighup: Signal,
 ) -> anyhow::Result<StartOutcome> {
     // Refuse a DNSSEC mode the binary cannot honor before binding sockets.
@@ -629,7 +687,7 @@ pub async fn run_start(
     pid::remove_pid_file(pid_file);
 
     if result.is_err() {
-        tracing::error!("startup failed, PID file cleaned up");
+        tracing::error!("purge-warden stopped on an error, PID file cleaned up");
     } else {
         tracing::info!("purge-warden stopped");
     }
@@ -663,7 +721,7 @@ async fn run_server(
     config_path: &Path,
     blocklist_path: Option<&str>,
     runtime_lease: &crate::config::runtime_lease::RuntimeLease,
-    runtime_attestation: RuntimeCapabilityAttestation,
+    runtime_attestation: RuntimeCapabilityAttestation<'_>,
     mut sighup: Signal,
 ) -> anyhow::Result<StartOutcome> {
     let started_at = Instant::now();
@@ -718,11 +776,16 @@ async fn run_server(
     // intentionally quiet to avoid reporting the same configuration twice.
     let boot_files = collect_loaded_files(config_path);
     let boot_hash = audit::tree_hash(boot_files.iter());
+    let serving_copy = match runtime_attestation {
+        RuntimeCapabilityAttestation::LastKnownGoodCopy(boot) => Some(boot.degraded_line()),
+        _ => None,
+    };
     let _ = audit_writer.append(
         &AuditRecord::new(AuditEvent::Boot, AuditResult::Ok)
             .with_uid(None)
             .with_files(boot_files.iter())
-            .with_post_hash(boot_hash.clone()),
+            .with_post_hash(boot_hash.clone())
+            .with_errors(serving_copy),
     );
 
     // One-shot migration of the admin token from the legacy XDG-spec path
@@ -880,8 +943,17 @@ async fn run_server(
             &candidate_runtime,
             AuditWarningEmission::Quiet,
         )?),
+        RuntimeCapabilityAttestation::LastKnownGoodCopy(_) => Some(capture_copy_policy(
+            config_path,
+            &daemon_instance_id,
+            &candidate_runtime,
+        )?),
     };
-    let boot_capture = admit_boot_capture(captured, config, runtime_attestation)?;
+    let mut boot_capture = admit_boot_capture(captured, config, runtime_attestation)?;
+    let on_copy = matches!(
+        runtime_attestation,
+        RuntimeCapabilityAttestation::LastKnownGoodCopy(_)
+    );
     let boot_identity = boot_capture
         .as_ref()
         .map(|captured| captured.identity.clone())
@@ -942,16 +1014,21 @@ async fn run_server(
     // list-manager block so the boot manager can arm the map-refresh hook and
     // every replication listener plus the reload path can share it.
     #[cfg(feature = "cluster")]
-    let cluster_state = build_cluster_state(
-        config,
-        config_path,
-        boot_capture
-            .as_ref()
-            .and_then(|captured| captured.cluster_snapshot.clone()),
-        profiles
-            .as_ref()
-            .map(|resolver| resolver.active_policy_identity()),
-    )?;
+    let cluster_state = if on_copy {
+        // A boot on the copy publishes nothing.
+        None
+    } else {
+        build_cluster_state(
+            config,
+            config_path,
+            boot_capture
+                .as_ref()
+                .and_then(|captured| captured.cluster_snapshot.clone()),
+            profiles
+                .as_ref()
+                .map(|resolver| resolver.active_policy_identity()),
+        )?
+    };
 
     #[cfg(feature = "cluster")]
     let enrollment_artifact = match &node_corpus {
@@ -1041,22 +1118,13 @@ async fn run_server(
     // is a `ReadinessGate`, the only place in the whole tree where a
     // `false` can enter it at all. Nothing downstream can close it.
     let filter_ready = ReadinessGate::new(!spawn_lists);
+    let _ = list_status_registry
+        .health()
+        .filter_gate
+        .set(filter_ready.clone());
 
     if spawn_lists {
-        // Build labels from the catalog selected for this source plan.
-        // Bits not present in the catalog (e.g. operator-pinned URLs)
-        // fall back to the URL filename stem.
-        for (url, bit) in source_bits.iter_urls() {
-            if (bit as usize) < 64 {
-                let label = catalog
-                    .entries()
-                    .iter()
-                    .find(|e| e.url == url)
-                    .map(|e| e.id())
-                    .unwrap_or_else(|| url_stem_fallback(url));
-                list_labels_vec[bit as usize] = Some(label);
-            }
-        }
+        list_labels_vec = build_list_labels(&catalog, &source_bits);
         let interval = Duration::from_secs(config.lists.update_interval_secs);
         let bridge_config_dir = config_path
             .parent()
@@ -1218,6 +1286,8 @@ async fn run_server(
             }
         }
     }
+    let query_load = Arc::new(QueryLoad::new(config.server.max_in_flight_queries));
+
     // Build stats engine (if tracking enabled)
     let stats: Option<Arc<StatsEngine>> = if config.tracking.enabled {
         // Wire the prefetch hit-frequency tracker. The tracker is itself
@@ -1342,6 +1412,8 @@ async fn run_server(
     let ip_is_cluster_managed = false;
     let ip_filter: Option<Arc<IpFilter>> = if ip_is_cluster_managed {
         node_ip_filter.clone()
+    } else if on_copy && config.ip_blocklists.enabled {
+        Some(copy_boot_ip_filter(config_path, config, &list_client).await)
     } else if config.ip_blocklists.enabled {
         // ahash-keyed to match `IpFilter`'s hot-path set (filter/ip_filter.rs).
         let mut ips: std::collections::HashSet<std::net::IpAddr, ahash::RandomState> =
@@ -1478,11 +1550,6 @@ async fn run_server(
     // `IpcCommand::LocalRecordsHits`, which clones the same Arc through
     // `DaemonState`.
     let local_records_hits = Arc::new(crate::tracking::LocalRecordsHits::new());
-    // Share the audit writer with the DNS handler so it
-    // can emit `cname_block` records on chain-block events. Same file as
-    // the lifecycle/CLI-mutation entries — `action=cname_block` distinguishes
-    // them in `warden audit tail`.
-    let handler_audit_writer = Arc::new(audit_writer.clone());
     let handler = ForwardHandler::new(
         upstream,
         filter.clone(),
@@ -1499,7 +1566,6 @@ async fn run_server(
         config.cache.cname_max_depth,
     )
     .with_local_records_hits(local_records_hits.clone())
-    .with_audit_writer(handler_audit_writer)
     .with_dynamic_ttl_secs(config.local_dns.dynamic_ttl_secs)
     .with_nodata_for_missing_types_network_name(config.local_dns.nodata_for_missing_types)
     .with_filter_ready(filter_ready.clone());
@@ -1513,7 +1579,13 @@ async fn run_server(
     let local_nodata_network_name = handler.nodata_for_missing_types_network_name_handle();
 
     let tcp_timeout = Duration::from_secs(config.server.tcp_timeout_secs);
-    let server = DnsServer::new(handler, config.server.listen, tcp_timeout).await?;
+    let server = DnsServer::new(
+        handler,
+        config.server.listen,
+        tcp_timeout,
+        Arc::clone(&query_load),
+    )
+    .await?;
     attest_runtime_capability_after_dns_ready(
         runtime_lease,
         runtime_attestation,
@@ -1528,10 +1600,6 @@ async fn run_server(
     // signal_loop reads them.
     let mut sigterm = signal(SignalKind::terminate())?;
 
-    // Shutdown channel: signal loop sends () to stop the DNS server
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let server_handle = tokio::spawn(async move { server.run(shutdown_rx).await });
-
     // IPC channels: allow IPC commands to trigger reload/shutdown. Each
     // payload carries the invoker uid from `SO_PEERCRED` — `Some(uid)` for
     // IPC-originated events (`warden stop`, `warden reload`) and `None`
@@ -1539,10 +1607,32 @@ async fn run_server(
     // audit log writer.
     let (ipc_shutdown_tx, mut ipc_shutdown_rx) = mpsc::channel::<Option<u32>>(1);
     let (ipc_reload_tx, mut ipc_reload_rx) = mpsc::channel::<Option<u32>>(1);
+
+    // Shutdown channel: signal loop sends () to stop the DNS server
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (server_handle, mut server_failed_rx) =
+        spawn_dns_server(server.run(shutdown_rx), ipc_shutdown_tx.clone());
+
+    // The reloads the signal loop runs for IPC. The coalescer sends the
+    // ones with callers waiting for the outcome; the forwarder below wraps
+    // the bare uids of the senders that need no answer.
+    let (reload_batch_tx, mut reload_batch_rx) = mpsc::channel::<crate::ipc::ReloadBatch>(1);
+    let unanswered_tx = reload_batch_tx.clone();
+    tokio::spawn(async move {
+        while let Some(uid) = ipc_reload_rx.recv().await {
+            if unanswered_tx
+                .send(crate::ipc::ReloadBatch::unanswered(uid))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
     let (activation_tx, mut activation_rx) = mpsc::channel::<ActivationRequest>(32);
 
-    // Clone reload sender for API before moving into DaemonState
-    let api_reload_tx = ipc_reload_tx.clone();
+    // Clone the batch sender for the API before it moves into the coalescer
+    let api_reload_tx = reload_batch_tx.clone();
     // Clone a reload sender for the secondary poll loop too, BEFORE
     // `ipc_reload_tx` moves into `DaemonState`. `Some` only for an enabled
     // secondary, so a primary/standalone build never holds an unused sender.
@@ -1567,15 +1657,15 @@ async fn run_server(
     let api_token_hash: Arc<arc_swap::ArcSwap<Option<String>>> =
         Arc::new(arc_swap::ArcSwap::from_pointee(initial_hash));
     let api_token_hash_for_state = api_token_hash.clone();
-    // Wire the IPC-reload coalescer. It owns a clone of `ipc_reload_tx`
-    // and sends ONE batched reload per window. SIGHUP-driven reloads keep
-    // their direct path through `state.reload_tx`.
+    // Wire the IPC-reload coalescer. It owns the batch sender and sends
+    // ONE batch per window. SIGHUP-driven reloads keep their direct path
+    // in the signal loop.
     //
     // The worker JoinHandle is dropped: the worker exits on its own when
     // the underlying mpsc closes at shutdown, and its death is reported
     // to the operator by the coalescer refusing further requests, not by
     // anyone joining the task.
-    let reload_coalescer = Arc::new(crate::ipc::ReloadCoalescer::new(ipc_reload_tx.clone()));
+    let reload_coalescer = Arc::new(crate::ipc::ReloadCoalescer::new(reload_batch_tx));
     let _reload_coalescer_worker = reload_coalescer.clone().spawn_worker();
     // Build the config-write lock once and share it between
     // the IPC daemon state and the REST API state below. Same Arc, so a
@@ -1597,6 +1687,13 @@ async fn run_server(
     // Safe mode does not retry recovery against the real tree in the
     // background; the operator restarts once the cause is fixed.
     let safe_mode = runtime_attestation == RuntimeCapabilityAttestation::Disabled;
+    list_status_registry
+        .health()
+        .safe_mode
+        .store(safe_mode, std::sync::atomic::Ordering::Relaxed);
+    if let RuntimeCapabilityAttestation::LastKnownGoodCopy(boot) = runtime_attestation {
+        boot.announce(list_status_registry.health());
+    }
     let mut operator_rule_job_config =
         crate::api::operator_rule_jobs::OperatorRuleJobConfig::default();
     if safe_mode {
@@ -1634,10 +1731,9 @@ async fn run_server(
     let oui_table: Option<Arc<crate::oui::OuiTable>> = open_oui_table();
 
     // Finalise the bit → label snapshot built inside the lists block
-    // above. Wrapped in `Arc` for cheap
-    // sharing with the IPC handler; replaced wholesale on hot-reload
-    // when `DaemonState` is rebuilt.
-    let list_labels = Arc::new(list_labels_vec);
+    // above. One handle shared by IPC, HTTP and the reload, which stores
+    // the labels of each new bit map.
+    let list_labels = Arc::new(arc_swap::ArcSwap::from_pointee(list_labels_vec));
     // Create the resource-budget store once, share it between
     // `DaemonState` (read by `handle_status`) and the sampler task
     // (writes the latest snapshot via `ArcSwap::store`).
@@ -1650,33 +1746,42 @@ async fn run_server(
     #[cfg(feature = "cluster")]
     let node_runtime_enabled =
         runtime_attestation == RuntimeCapabilityAttestation::AuthoritativeSchema5Tree;
-    // An unreadable API certificate or key must not stop a daemon that
-    // already serves DNS: the REST API stays off and the error is reported
-    // where the API would start. Stored Nodes listeners carry their own
-    // material and are restored as usual.
     #[cfg(feature = "cluster")]
-    let (node_transport, api_transport_error) = {
-        use crate::api::node_transport::NodeTransport;
-        match NodeTransport::new(node_runtime_enabled.then_some(&config.api)) {
-            Ok(transport) => (transport, None),
-            Err(error) => (NodeTransport::new(None)?, Some(error)),
-        }
-    };
+    let node_transport = crate::api::node_transport::NodeTransport::new();
     #[cfg(feature = "cluster")]
     let node_controller = {
         let listener_control: Arc<dyn crate::cluster::node_control::NodeListenerControl> =
             node_transport.clone();
-        crate::cluster::node_control::NodeController::new(
+        let controller = crate::cluster::node_control::NodeController::new(
             config_path.to_path_buf(),
             listener_control,
             managed_restart,
             node_active_provider,
-        )
+        );
+        if let Some(observe) = &cluster_observe {
+            controller.set_observe(observe.clone());
+        }
+        controller
     };
+    let hub = crate::mcp::hub::Hub::new(
+        &config.api,
+        state_dir_for(config_path.parent().unwrap_or_else(|| Path::new("."))),
+    );
+    hub.record_to(audit_writer.clone());
+    // Safe mode persists nothing: its config has no credentials, so a save
+    // would drop every record the state file keeps. The copy can hold fewer
+    // credentials than the file, so a boot on it saves nothing until a reload
+    // applies.
+    if on_copy {
+        hub.hold_saves();
+    } else if !safe_mode {
+        hub.spawn_background();
+    }
     let ipc_state = Arc::new(DaemonState {
         filter: filter.clone(),
         cache: cache.clone(),
         profiles: profiles.clone(),
+        query_load: Arc::clone(&query_load),
         stats: stats.clone(),
         listen_addr: config.server.listen.to_string(),
         upstream_mode: config.upstream.mode.to_string(),
@@ -1724,13 +1829,17 @@ async fn run_server(
         cluster_observe: cluster_observe.clone(),
         #[cfg(feature = "cluster")]
         node_controller: node_runtime_enabled.then(|| node_controller.clone()),
+        mcp: (!safe_mode).then(|| hub.clone()),
+        dns_allow_from: Some(acl_handle.clone()),
+        audit: Some(audit_writer.clone()),
     });
-    let ipc_handle = spawn_ipc_server(socket_path.clone(), ipc_state).await?;
+    let ipc_handle = spawn_ipc_server(socket_path.clone(), Arc::clone(&ipc_state)).await?;
 
     let api_state = Arc::new(crate::api::state::ApiState {
         filter: filter.clone(),
         cache: cache.clone(),
         profiles: profiles.clone(),
+        query_load: Arc::clone(&query_load),
         stats: stats.clone(),
         config_path: config_path.to_path_buf(),
         token_hash: Arc::clone(&api_token_hash),
@@ -1749,6 +1858,7 @@ async fn run_server(
         list_labels: list_labels.clone(),
         config_write_lock: config_write_lock.clone(),
         operator_rule_jobs: Some(operator_rule_jobs.clone()),
+        audit: Some(audit_writer.clone()),
         #[cfg(feature = "cluster")]
         cluster: cluster_state.clone(),
         #[cfg(feature = "cluster")]
@@ -1770,13 +1880,9 @@ async fn run_server(
         }
     }
 
-    // Start REST API server (if enabled)
-    let mut api_handle: Option<JoinHandle<()>> = None;
-    #[cfg(feature = "cluster")]
-    let api_transport_active = config.api.enabled || cluster_state.is_some();
-    #[cfg(not(feature = "cluster"))]
-    let api_transport_active = config.api.enabled;
-    let mut api_cleanup_handle = api_transport_active.then(|| {
+    // Start the API listener: REST, agent access, or both
+    // Kept after a failed start too: a reload can start the listener.
+    let api_cleanup_handle = {
         let rl_state = api_state.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
@@ -1786,8 +1892,45 @@ async fn run_server(
                 rl_state.api_rate_limiter.cleanup();
             }
         })
+    };
+    let mcp_state = Arc::new(crate::mcp::McpState {
+        daemon: ipc_state,
+        api: Arc::clone(&api_state),
+        hub: Arc::clone(&hub),
     });
-    if config.api.enabled {
+    let api_listener =
+        crate::api::listener::ApiListener::new(crate::api::listener::ApiListenerParts {
+            api_state,
+            rest_enabled: config.api.enabled,
+            metrics_enabled: config.api.metrics_enabled,
+            #[cfg(feature = "cluster")]
+            runtime_enabled: node_runtime_enabled,
+            #[cfg(not(feature = "cluster"))]
+            runtime_enabled: false,
+            // Safe mode keeps and saves no agent state, so it serves no
+            // /mcp, even after a reload turns agent access on.
+            mcp: (!safe_mode).then(|| -> crate::api::listener::McpRouterFactory {
+                Arc::new(move |listen, names| mcp_state.router(listen, names))
+            }),
+            #[cfg(feature = "cluster")]
+            transport: node_transport.clone(),
+        });
+    hub.attach_listener(&api_listener);
+
+    // DNS already serves, so a config that never served cannot replace the
+    // good copy, and DNS does not wait for this disk work. No peer can reach
+    // this node before the listeners below. `take` frees the captured bytes,
+    // which would otherwise live as long as this function.
+    last_good::refresh(
+        config_path,
+        boot_capture
+            .as_mut()
+            .and_then(|captured| captured.policy_snapshot.take()),
+        Some(&list_status_registry),
+    )
+    .await;
+
+    if !on_copy && (config.api.enabled || config.api.mcp_enabled) {
         // A deliberate public API bind deserves the same are-you-sure
         // WARN as `server.listen`. The validator already FORCES
         // TLS for a non-loopback `api.listen`, so this fires only for an
@@ -1797,56 +1940,26 @@ async fn run_server(
             let api_addr = config.api.listen;
             tracing::warn!(
                 %api_addr,
-                "api.listen binds a publicly-routable address; the REST API is \
-                 token-authenticated and (validator-enforced) TLS-only off loopback, \
-                 but it is reachable from the internet — confirm this is intended"
+                "api.listen binds a publicly-routable address; the API listener \
+                 (REST, agent access or both) is token-authenticated and \
+                 (validator-enforced) TLS-only off loopback, but it is reachable \
+                 from the internet — confirm this is intended"
             );
         }
-        #[cfg(not(feature = "cluster"))]
-        match crate::api::server::spawn_api_server(&config.api, api_state).await {
-            Ok(h) => api_handle = Some(h),
-            Err(e) => {
-                if let Some(handle) = api_cleanup_handle.take() {
-                    handle.abort();
-                }
-                #[cfg(feature = "cluster")]
-                if config.cluster.enabled
-                    && config.cluster.membership_version == Some(1)
-                    && config.cluster.role == crate::config::schema::ClusterRole::Primary
-                {
-                    return Err(e).context("primary node API failed to become ready");
-                }
-                tracing::error!(error = %format_args!("{e:#}"), "failed to start REST API server");
-            }
-        }
-        #[cfg(feature = "cluster")]
-        {
-            node_transport.install_api_router(crate::api::routes::build_router(
-                api_state,
-                config.api.metrics_enabled,
-            ))?;
-            let started = match api_transport_error {
-                Some(error) => Err(error),
-                None => node_transport.start_api().await,
-            };
-            match started {
-                Ok(()) => {}
-                Err(error) => {
-                    if let Some(handle) = api_cleanup_handle.take() {
-                        handle.abort();
-                    }
-                    if config.cluster.enabled
-                        && config.cluster.membership_version == Some(1)
-                        && config.cluster.role == crate::config::schema::ClusterRole::Primary
-                    {
-                        return Err(error).context("primary node API failed to become ready");
-                    }
-                    tracing::error!(
-                        error = %format_args!("{error:#}"),
-                        "failed to start REST API server"
-                    );
-                }
-            }
+        // The retry starts from this, also when a reload loses the socket.
+        api_listener.remember_accepted(&config.api);
+        // An unreadable API certificate or key must not stop a daemon that
+        // already serves DNS: the API stays off and the error is logged.
+        if let Err(error) = api_listener.start(&config.api).await {
+            tracing::error!(
+                error = %format_args!("{error:#}"),
+                "failed to start the API listener"
+            );
+            // The signal loop retries from here on.
+            list_status_registry
+                .health()
+                .api_listener_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1892,9 +2005,11 @@ async fn run_server(
     if !sigterm_received {
         // Spawn the secondary convergence poll loop — a NEW background
         // task (NOT on `signal_loop`). Fires only for an enabled secondary (the
-        // `Some` from the boot-time clone above); identity (peer/token/interval) is
-        // read once here. An absent/empty token still polls → 401 → logged →
-        // last-good kept; the loop never panics the daemon.
+        // `Some` from the boot-time clone above); the interval and the legacy
+        // peer/token are read once here, and a modern node reads its credential
+        // and peer at the first successful setup tick. An absent/empty token
+        // still polls → 401 → logged → last-good kept; the loop never panics the
+        // daemon.
         #[cfg(feature = "cluster")]
         if let (Some(cluster_reload_tx), Some(observe)) =
             (cluster_reload_tx, cluster_observe.clone())
@@ -1961,6 +2076,12 @@ async fn run_server(
             }));
         }
 
+        // Keeps the MAC snapshot current with no TUI open and no schedule.
+        if let Some(ref resolver) = profiles {
+            let resolver = Arc::clone(resolver);
+            stats_handles.push(crate::profiles::resolver::spawn_arp_refresh(resolver));
+        }
+
         // Resource Budget sampler. Reads `/proc/self/*` once per
         // `tick_secs` and stores the latest snapshot into the shared
         // `resource_budget_store`. On non-Linux targets this spawns an
@@ -2007,6 +2128,14 @@ async fn run_server(
             node_observe: cluster_observe.as_ref(),
             #[cfg(feature = "cluster")]
             node_pair_provider: &node_pair_provider,
+            api_listener: &api_listener,
+            api_listener_failed: &list_status_registry.health().api_listener_failed,
+            hub: &hub,
+            list_labels: &list_labels,
+            serving_last_known_good: &list_status_registry.health().serving_last_known_good,
+            restart_due: &list_status_registry.health().restart_due,
+            #[cfg(feature = "cluster")]
+            booted_on_copy: on_copy,
         }),
         &filter,
         profiles.as_ref(),
@@ -2015,7 +2144,7 @@ async fn run_server(
         &mut lists_fingerprint,
         has_schedules,
         &mut ipc_shutdown_rx,
-        &mut ipc_reload_rx,
+        &mut reload_batch_rx,
         &mut activation_rx,
         &audit_writer,
         &mut current_files,
@@ -2028,7 +2157,6 @@ async fn run_server(
         &list_cmd_tx_swap,
         cluster_reload_handle,
         security.as_ref(),
-        &mut api_handle,
         &mut operator_jobs_handle,
         &mut managed_restart_rx,
         &mut sigterm,
@@ -2047,6 +2175,7 @@ async fn run_server(
             .as_ref()
             .map(|resolver| resolver.active_policy_identity()),
     );
+    retire_reload_queue(&mut reload_batch_rx);
 
     // Audit the shutdown before we tear anything down so a rollover that
     // crashes mid-cleanup still leaves a trail. `shutdown_uid` is
@@ -2074,12 +2203,18 @@ async fn run_server(
         h.abort();
     }
 
+    // Read before the stop: a failure after it belongs to a normal or managed
+    // stop, which keeps its exit.
+    let server_failure = server_failed_rx.try_recv().ok();
     if shutdown_tx.send(()).is_err() {
         tracing::warn!("DNS server already exited before shutdown signal");
     }
     ipc_handle.abort();
-    if let Some(h) = api_handle {
-        h.abort();
+    // Before the transport, which no longer stops the API socket; the flush
+    // after it, so the last requests' use is saved.
+    api_listener.shutdown().await;
+    if !safe_mode {
+        hub.flush_blocking();
     }
     #[cfg(feature = "cluster")]
     {
@@ -2090,9 +2225,7 @@ async fn run_server(
         }
         node_transport.shutdown().await;
     }
-    if let Some(h) = api_cleanup_handle {
-        h.abort();
-    }
+    api_cleanup_handle.abort();
     if let Some(shutdown) = operator_jobs_shutdown_tx.take() {
         let _ = shutdown.send(());
     }
@@ -2145,29 +2278,65 @@ async fn run_server(
     // Wait for server to finish
     match server_handle.await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::error!("server error during shutdown: {e}"),
+        Ok(Err(e)) => tracing::error!("DNS server failed: {e}"),
         Err(e) => tracing::error!("server task panicked: {e}"),
     }
 
-    exit_result.map(|reason| match reason {
-        SignalLoopExit::Stopped(_) => StartOutcome::Stopped,
+    start_outcome(exit_result, server_failure)
+}
+
+/// Run the DNS server in its own task. If it fails, the daemon must not stay
+/// up without DNS: the reason goes out first, so whoever gets the stop can
+/// read it, then a stop on `stop`, which ends a running reload with its audit
+/// record.
+fn spawn_dns_server(
+    run: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    stop: mpsc::Sender<Option<u32>>,
+) -> (JoinHandle<anyhow::Result<()>>, oneshot::Receiver<String>) {
+    let (failed_tx, failed_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let result = run.await;
+        if let Err(error) = &result {
+            tracing::error!(%error, "DNS server stopped, stopping the daemon");
+            let _ = failed_tx.send(error.to_string());
+            // Full means a stop is already queued.
+            let _ = stop.try_send(None);
+        }
+        result
+    });
+    (handle, failed_rx)
+}
+
+/// What the daemon ends with. A failed DNS server turns a stop into an error,
+/// which systemd restarts. A managed restart gets a fresh process anyway and
+/// its exit carries the operation, so it stands.
+fn start_outcome(
+    exit: anyhow::Result<SignalLoopExit>,
+    server_failure: Option<String>,
+) -> anyhow::Result<StartOutcome> {
+    match exit? {
+        SignalLoopExit::Stopped(_) => match server_failure {
+            Some(reason) => Err(anyhow::anyhow!("DNS server stopped: {reason}")),
+            None => Ok(StartOutcome::Stopped),
+        },
         #[cfg(feature = "cluster")]
-        SignalLoopExit::ManagedRestart(request) => {
-            StartOutcome::ManagedRestart(crate::cluster::managed_restart::ManagedRestartRequest {
+        SignalLoopExit::ManagedRestart(request) => Ok(StartOutcome::ManagedRestart(
+            crate::cluster::managed_restart::ManagedRestartRequest {
                 operation_id: request.operation_id,
                 step_id: request.step_id,
-            })
-        }
-    })
+            },
+        )),
+    }
 }
 
 fn attest_runtime_capability_after_dns_ready(
     runtime_lease: &crate::config::runtime_lease::RuntimeLease,
-    attestation: RuntimeCapabilityAttestation,
+    attestation: RuntimeCapabilityAttestation<'_>,
     schema_version: u32,
 ) -> anyhow::Result<()> {
     match attestation {
-        RuntimeCapabilityAttestation::Disabled => Ok(()),
+        RuntimeCapabilityAttestation::Disabled
+        | RuntimeCapabilityAttestation::LastKnownGoodCopy(_) => Ok(()),
         RuntimeCapabilityAttestation::AuthoritativeSchema5Tree => {
             runtime_lease.attest_schema5_runtime(schema_version)
         }
@@ -2377,6 +2546,43 @@ async fn receive_managed_restart(
     std::future::pending().await
 }
 
+/// Run one reload unless a stop comes first. A stop drops the reload where it
+/// waits and returns the exit. The caller then writes the audit record the
+/// dropped reload never reached.
+async fn reload_or_stop(
+    reload: impl std::future::Future<Output = anyhow::Result<ReloadVerdict>>,
+    sigterm: &mut Signal,
+    ipc_shutdown_rx: &mut mpsc::Receiver<Option<u32>>,
+    ipc_shutdown_live: &mut bool,
+) -> Result<anyhow::Result<ReloadVerdict>, SignalLoopExit> {
+    tokio::pin!(reload);
+    loop {
+        tokio::select! {
+            verdict = &mut reload => return Ok(verdict),
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("SIGINT received, cancelling the reload");
+                return Err(SignalLoopExit::Stopped(None));
+            }
+            _ = sigterm.recv() => {
+                tracing::info!("SIGTERM received, cancelling the reload");
+                return Err(SignalLoopExit::Stopped(None));
+            }
+            result = ipc_shutdown_rx.recv(), if *ipc_shutdown_live => {
+                match result {
+                    Some(peer_uid) => {
+                        tracing::info!("shutdown requested via IPC, cancelling the reload");
+                        return Err(SignalLoopExit::Stopped(peer_uid));
+                    }
+                    None => {
+                        tracing::warn!("IPC shutdown channel closed (IPC server may have crashed)");
+                        *ipc_shutdown_live = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn signal_loop(
     config_path: &Path,
@@ -2389,7 +2595,7 @@ async fn signal_loop(
     lists_fingerprint: &mut Option<ListsFingerprint>,
     mut has_schedules: bool,
     ipc_shutdown_rx: &mut mpsc::Receiver<Option<u32>>,
-    ipc_reload_rx: &mut mpsc::Receiver<Option<u32>>,
+    ipc_reload_rx: &mut mpsc::Receiver<crate::ipc::ReloadBatch>,
     activation_rx: &mut mpsc::Receiver<ActivationRequest>,
     audit_writer: &AuditWriter,
     current_files: &mut Vec<PathBuf>,
@@ -2402,7 +2608,6 @@ async fn signal_loop(
     list_cmd_tx_swap: &Arc<arc_swap::ArcSwap<ListManagerEndpoint>>,
     cluster_state: ClusterReloadHandle<'_>,
     security: Option<&Arc<SecurityLayer>>,
-    api_handle: &mut Option<JoinHandle<()>>,
     operator_jobs_handle: &mut Option<JoinHandle<()>>,
     managed_restart_rx: ManagedRestartLoop<'_>,
     sigterm: &mut Signal,
@@ -2433,6 +2638,10 @@ async fn signal_loop(
     schedule_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Skip the first immediate tick — profiles were just built
     schedule_tick.tick().await;
+    let mut api_retry_tick = tokio::time::interval(API_LISTENER_RETRY);
+    api_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    api_retry_tick.tick().await;
+    let mut api_retry_error = None;
 
     // Track whether IPC channels are alive. When a channel closes (sender
     // dropped), we disable that select! branch to prevent an infinite busy loop
@@ -2487,7 +2696,7 @@ async fn signal_loop(
                 tracing::info!("SIGHUP received, reloading config and lists");
                 // Refresh the schedule-tick gate from
                 // the reloaded config. `None` = reload rejected → gate unchanged.
-                if let Some(h) = handle_reload(
+                let reload = handle_reload(
                     config_path,
                     list_client,
                     runtime_reload,
@@ -2508,19 +2717,36 @@ async fn signal_loop(
                     None,
                     cluster_state,
                     security,
-                )
-                .await?
+                );
+                match reload_or_stop(reload, sigterm, ipc_shutdown_rx, &mut ipc_shutdown_live).await
                 {
-                    has_schedules = h;
+                    Ok(verdict) => {
+                        if let Some(h) = verdict?.has_schedules() {
+                            has_schedules = h;
+                        }
+                    }
+                    Err(exit) => {
+                        reject_node_reload(
+                            audit_writer,
+                            None,
+                            current_files,
+                            current_hash.clone(),
+                            list_status_registry,
+                            RELOAD_CANCELLED,
+                        )?;
+                        return Ok(exit);
+                    }
                 }
             }
             result = ipc_reload_rx.recv(), if ipc_reload_live => {
                 match result {
-                    Some(peer_uid) => {
+                    Some(batch) => {
                         tracing::info!("reload requested via IPC");
-                        // Refresh the schedule-tick
-                        // gate from the reloaded config (None = reload rejected).
-                        if let Some(h) = handle_reload(
+                        // Refresh the schedule-tick gate from the reloaded
+                        // config, then tell every caller in the batch what
+                        // happened. A fatal error drops the batch: its
+                        // callers hear that the outcome is unknown.
+                        let reload = handle_reload(
                             config_path,
                             list_client,
                             runtime_reload,
@@ -2538,14 +2764,36 @@ async fn signal_loop(
                             list_status_registry,
                             notification_tx,
                             list_cmd_tx_swap,
-                            peer_uid,
+                            batch.peer_uid,
                             cluster_state,
                             security,
+                        );
+                        let verdict = match reload_or_stop(
+                            reload,
+                            sigterm,
+                            ipc_shutdown_rx,
+                            &mut ipc_shutdown_live,
                         )
-                        .await?
+                        .await
                         {
+                            Ok(verdict) => verdict?,
+                            Err(exit) => {
+                                let verdict = reject_node_reload(
+                                    audit_writer,
+                                    batch.peer_uid,
+                                    current_files,
+                                    current_hash.clone(),
+                                    list_status_registry,
+                                    RELOAD_CANCELLED,
+                                )?;
+                                batch.answer(verdict.reply());
+                                return Ok(exit);
+                            }
+                        };
+                        if let Some(h) = verdict.has_schedules() {
                             has_schedules = h;
                         }
+                        batch.answer(verdict.reply());
                     }
                     None => {
                         tracing::warn!("IPC reload channel closed (IPC server may have crashed)");
@@ -2572,7 +2820,7 @@ async fn signal_loop(
                         && identity.config_revision == request.expected_config_revision
                         && identity.operator_policy_hash == request.expected_policy_hash
                 }) {
-                    let result = classify_activation(&request, active, Ok(true));
+                    let result = classify_activation(&request, active, Ok(None));
                     let _ = request.completion.send(result);
                     continue;
                 }
@@ -2597,31 +2845,42 @@ async fn signal_loop(
                     None,
                     cluster_state,
                     security,
-                ).await;
+                );
+                let reload = match reload_or_stop(
+                    reload,
+                    sigterm,
+                    ipc_shutdown_rx,
+                    &mut ipc_shutdown_live,
+                )
+                .await
+                {
+                    Ok(reload) => reload,
+                    Err(exit) => {
+                        reject_node_reload(
+                            audit_writer,
+                            None,
+                            current_files,
+                            current_hash.clone(),
+                            list_status_registry,
+                            RELOAD_CANCELLED,
+                        )?;
+                        let active = profiles.map(|resolver| resolver.active_policy_identity());
+                        let result =
+                            classify_activation(&request, active, Err(RELOAD_CANCELLED.to_owned()));
+                        let _ = request.completion.send(result);
+                        return Ok(exit);
+                    }
+                };
                 let active = profiles.map(|resolver| resolver.active_policy_identity());
                 let outcome = match &reload {
-                    Ok(Some(_)) => Ok(true),
-                    Ok(None) => Ok(false),
+                    Ok(ReloadVerdict::Rejected(reason)) => Ok(Some(reason.as_str())),
+                    Ok(ReloadVerdict::Applied { .. }) => Ok(None),
                     Err(error) => Err(error.to_string()),
                 };
                 let result = classify_activation(&request, active, outcome);
                 let _ = request.completion.send(result);
-                if let Some(schedules) = reload? {
+                if let Some(schedules) = reload?.has_schedules() {
                     has_schedules = schedules;
-                }
-            }
-            result = api_task_exit(&mut *api_handle), if api_handle.is_some() => {
-                match result {
-                    Ok(()) => tracing::error!(
-                        "REST API task exited on its own; the API is unreachable until \
-                         the daemon restarts. DNS filtering is unaffected"
-                    ),
-                    Err(e) => tracing::error!(
-                        error = %e,
-                        panicked = e.is_panic(),
-                        "REST API task ended abnormally; the API is unreachable until \
-                         the daemon restarts. DNS filtering is unaffected"
-                    ),
                 }
             }
             result = operator_jobs_task_exit(&mut *operator_jobs_handle), if operator_jobs_handle.is_some() => {
@@ -2639,28 +2898,21 @@ async fn signal_loop(
             _ = schedule_tick.tick(), if has_schedules => {
                 handle_schedule_tick(profiles);
             }
+            // By the flag, not the listener status: a config with the API
+            // off serves nothing too. In this loop, so reloads and retries
+            // run one at a time, as `ApiListener::prepare` requires.
+            _ = api_retry_tick.tick(), if runtime_reload.is_some_and(api_listener_down) => {
+                if let Some(context) = runtime_reload {
+                    retry_api_listener(
+                        context.api_listener,
+                        context.api_listener_failed,
+                        &mut api_retry_error,
+                    )
+                    .await;
+                }
+            }
         }
     }
-}
-
-/// Resolve when the supervised REST API task exits, and retire its handle.
-///
-/// Parks forever when the API is disabled: an arm that completed on `None`
-/// would spin the supervisor `select!` at full speed instead of waiting on
-/// signals. Retiring the handle as it reports is what makes the arm safe to
-/// re-enter — a `JoinHandle` panics if polled after it resolves, and the
-/// arm's guard reads the same `Option` cleared here, so guard and future
-/// cannot drift apart.
-///
-/// Cancel-safe: losing the `select!` race drops this future before the
-/// assignment, leaving a still-running task's handle intact.
-async fn api_task_exit(handle: &mut Option<JoinHandle<()>>) -> Result<(), tokio::task::JoinError> {
-    let result = match handle.as_mut() {
-        Some(h) => h.await,
-        None => std::future::pending().await,
-    };
-    *handle = None;
-    result
 }
 
 async fn operator_jobs_task_exit(
@@ -2683,10 +2935,7 @@ async fn operator_jobs_task_exit(
 /// (tests, `warden config lint`), the audit log stays next to the config so
 /// the whole deployment is self-contained in one directory.
 pub(crate) fn audit_log_path(config_path: &Path) -> PathBuf {
-    let dir = config_path.parent().unwrap_or_else(|| Path::new("."));
-    state_dir_for(dir)
-        .join(audit::AUDIT_DIR_NAME)
-        .join(audit::AUDIT_FILE_NAME)
+    audit::audit_log_path_of_master(config_path)
 }
 
 /// Directory `--daemon` writes its logs into.
@@ -2723,31 +2972,13 @@ pub async fn prepare_nodes_before_load(config_path: &Path) -> anyhow::Result<()>
     tokio::task::spawn_blocking(move || crate::cluster::lifecycle::recover_before_load(&master))
         .await
         .context("node recovery worker failed")??;
-    let loaded =
+    // A tree that does not load is for `load_boot_config`, the next step: it
+    // can still boot on the copy. Only a tree that loads names a secondary.
+    let Ok(loaded) =
         crate::config::loader::load_config_v5(config_path, time::OffsetDateTime::now_utc())
-            .map_err(|errors| {
-                let mut fix = String::from(
-                    "Run `warden config lint` to list every error with its file and line, and fix the file.",
-                );
-                // `--latest` is not named: the newest archive can be a snapshot of the broken tree.
-                if !crate::cli::commands::config::list_backups(
-                    &crate::cli::commands::config::resolved_backup_dir(config_path),
-                )
-                .is_empty()
-                {
-                    fix.push_str(
-                        " To go back instead, list the archives with `warden config restore --list` and restore one from before the change with `warden config restore ARCHIVE`.",
-                    );
-                }
-                boot_refusal(
-                    anyhow::anyhow!(
-                        "node bootstrap config rejected: {}",
-                        format_config_errors(&errors)
-                    ),
-                    "the config loads",
-                    &fix,
-                )
-            })?;
+    else {
+        return Ok(());
+    };
     if loaded.config.cluster.enabled
         && loaded.config.cluster.membership_version == Some(1)
         && loaded.config.cluster.role == crate::config::schema::ClusterRole::Secondary
@@ -2771,6 +3002,190 @@ pub async fn prepare_nodes_before_load(config_path: &Path) -> anyhow::Result<()>
             })?;
     }
     Ok(())
+}
+
+/// Load what this boot serves: the tree or, when it does not load, the last
+/// good copy. With neither the boot refuses, and says why no copy was usable.
+pub fn load_boot_config(
+    config_path: &Path,
+    now: time::OffsetDateTime,
+) -> anyhow::Result<(crate::config::loader::LoadedConfigV5, Option<LastGoodBoot>)> {
+    let errors = match crate::config::loader::load_config_v5(config_path, now) {
+        Ok(loaded) => return Ok((loaded, None)),
+        Err(errors) => errors,
+    };
+    let no_copy = match admit_boot_copy(config_path, &errors, now) {
+        Ok((loaded, boot)) => return Ok((loaded, Some(boot))),
+        Err(no_copy) => no_copy,
+    };
+    // CLI/IPC mutations are validated against the merged
+    // tree before the rename (target::write_value_validated),
+    // so a killed mutation can no longer leave a
+    // cross-reference-invalid tree. A start-time load
+    // failure here therefore means a hand-edited or
+    // externally-corrupted config — point the operator at
+    // the recovery tooling regardless.
+    let mut fix = String::from(
+        "Run `warden config lint` to list every error with its file and line, and fix the file.",
+    );
+    // `--latest` is not named: the newest archive can be a snapshot of the broken tree.
+    if !crate::cli::commands::config::list_backups(
+        &crate::cli::commands::config::resolved_backup_dir(config_path),
+    )
+    .is_empty()
+    {
+        fix.push_str(
+            " To go back instead, list the archives with `warden config restore --list` and restore one from before the change with `warden config restore ARCHIVE`.",
+        );
+    }
+    Err(boot_refusal(
+        anyhow::anyhow!(
+            "config rejected: {}; no last good copy was usable: {no_copy}",
+            format_config_errors(&errors)
+        ),
+        "the config loads",
+        &fix,
+    ))
+}
+
+/// The socket of the daemon that serves the last good copy, for a client that
+/// cannot load the tree. `None` when no copy is admitted. The cluster rule does
+/// not run here, so a copy a boot refuses still names a socket nobody serves.
+pub fn copy_socket_path(config_path: &Path, now: time::OffsetDateTime) -> Option<PathBuf> {
+    let copy = last_good::admit_copy(config_path, now).ok()??;
+    Some(copy.loaded.config.socket.path)
+}
+
+/// The copy this boot may serve, or why it may not.
+fn admit_boot_copy(
+    config_path: &Path,
+    errors: &[crate::config::error::ConfigError],
+    now: time::OffsetDateTime,
+) -> Result<(crate::config::loader::LoadedConfigV5, LastGoodBoot), String> {
+    let copy = last_good::admit_copy(config_path, now)
+        .map_err(|error| error.to_string())?
+        .ok_or("no copy exists")?;
+    // The collapse in `degraded_line` joins the quoted config lines onto one
+    // line, where nothing can strip them, so they go here.
+    let first_error = errors.first().map(ToString::to_string).unwrap_or_default();
+    let boot = LastGoodBoot {
+        first_error: crate::ipc::errors::strip_source_excerpts(&first_error).into_owned(),
+        revision: copy.snapshot.revision().to_string(),
+        refreshed_at: copy.refreshed_at,
+    };
+    #[cfg(feature = "cluster")]
+    check_copy_against_cluster(config_path, &copy.loaded.config.cluster, &boot.revision)?;
+    Ok((copy.loaded, boot))
+}
+
+/// Refuse a copy that could run a third policy in the cluster. The copy can
+/// predate a join or a create, so what the node holds on disk counts as well
+/// as the role in the copy.
+///
+/// `shortcut: a primary refuses a good copy when a reload or a crash left the
+/// publication store one revision ahead of it, until a durable record of what
+/// was advertised exists.`
+#[cfg(feature = "cluster")]
+fn check_copy_against_cluster(
+    config_path: &Path,
+    cluster: &crate::config::schema::ClusterConfig,
+    revision: &str,
+) -> Result<(), String> {
+    use crate::cluster::membership::{self, MemberState, MembershipStore};
+    const SECONDARY: &str = "a secondary never boots on a copy";
+
+    if cluster.enabled && cluster.role == crate::config::schema::ClusterRole::Secondary {
+        return Err(SECONDARY.into());
+    }
+    let unproved = |error: anyhow::Error| format!("the cluster state cannot be read: {error:#}");
+    let guard = crate::config::write_lock::acquire_for_migration(config_path).map_err(unproved)?;
+    let credential = membership::holds_secondary_credential(&guard).map_err(unproved)?;
+    // The file of the retired shared-token join. A primary can hold one, as a
+    // secondary promoted by hand does, so it speaks only against a standalone copy.
+    let shared_token = crate::cluster::secret::cluster_token_path(guard.canonical_master())
+        .try_exists()
+        .map_err(|error| unproved(error.into()))?;
+    if credential || (shared_token && !cluster.enabled) {
+        return Err(format!(
+            "{SECONDARY}: this node holds a cluster credential the copy does not account for"
+        ));
+    }
+    // The roster never lists the primary. With no roster nothing proves there
+    // are no peers, so that primary takes the stricter arm below. A standalone
+    // copy with a roster on disk predates a create, so this node is that primary.
+    let roster = if !cluster.enabled || cluster.membership_version == Some(1) {
+        MembershipStore::open_existing(&guard).map_err(unproved)?
+    } else {
+        None
+    };
+    if !cluster.enabled && roster.is_none() {
+        return Ok(());
+    }
+    if let Some(roster) = roster {
+        let now = membership::now().map_err(unproved)?;
+        if roster
+            .views(now)
+            .iter()
+            .all(|member| member.state == MemberState::Revoked)
+        {
+            return Ok(());
+        }
+    }
+    match crate::cluster::publication::committed_revision(&guard).map_err(unproved)? {
+        Some(published) if published == revision => Ok(()),
+        Some(published) => Err(format!(
+            "this primary has peers and the copy, revision {revision}, is not the last published revision {published}"
+        )),
+        None => Err("this primary has peers and no published revision to match the copy".into()),
+    }
+}
+
+/// The IP filter of a boot on the copy. DNS is not up yet and the host may
+/// resolve through itself, so a source takes the body the last manifest kept
+/// and only a source with none is fetched.
+async fn copy_boot_ip_filter(
+    config_path: &Path,
+    config: &crate::config::schema::ConfigV1,
+    client: &reqwest::Client,
+) -> Arc<IpFilter> {
+    #[cfg(feature = "cluster")]
+    let mut retained = nodes_runtime::retained_ip_lists(config_path, config);
+    #[cfg(not(feature = "cluster"))]
+    let _ = config_path;
+    let mut ips: std::collections::HashSet<std::net::IpAddr, ahash::RandomState> = config
+        .ip_blocklists
+        .inline
+        .iter()
+        .filter_map(|ip| ip.parse().ok())
+        .collect();
+    for url in &config.ip_blocklists.sources {
+        #[cfg(feature = "cluster")]
+        if let Some(body) = retained.remove(url) {
+            ips.extend(body);
+            continue;
+        }
+        match fetch_ip_list(client, url, config.lists.max_body_bytes).await {
+            Ok(body) => ips.extend(parse_ip_blocklist(&body)),
+            Err(error) => tracing::error!(
+                %url,
+                error = %format_args!("{error:#}"),
+                "IP list dropped on a boot on the last good copy: no retained body and the fetch failed"
+            ),
+        }
+    }
+    tracing::info!(total = ips.len(), "response IP blocking enabled");
+    Arc::new(IpFilter::with_ips(ips))
+}
+
+async fn fetch_ip_list(
+    client: &reqwest::Client,
+    url: &str,
+    max_body_bytes: usize,
+) -> anyhow::Result<String> {
+    crate::lists::http_client::validate_list_url(url)?;
+    let response = client.get(url).send().await?;
+    anyhow::ensure!(response.status().is_success(), "HTTP {}", response.status());
+    Ok(crate::lists::manager::read_bounded_body(response, url, max_body_bytes).await?)
 }
 
 /// Take the daemon's runtime lease. An interrupted relocate also gets the
@@ -2846,7 +3261,7 @@ fn boot_recovery_error(error: anyhow::Error, fence: Option<&Path>) -> anyhow::Er
         ));
     }
     text.push_str(&format!(
-        " Fix the cause below, then run `systemctl reset-failed purge-warden` and start the service again. See \"{}\" in docs/UPGRADE_RECOVERY.md (in the release bundle).",
+        " Fix the cause below, then run `systemctl reset-failed purge-warden` and start the service again. If it still refuses, stop the service, run `warden config recover` to see the transaction, then `warden config recover --abandon`. See \"{}\" in docs/UPGRADE_RECOVERY.md (in the release bundle).",
         crate::config::migration_journal::POLICY_RECOVERY_SECTION
     ));
     error.context(text)
@@ -2908,6 +3323,7 @@ struct CapturedOperatorPolicy {
     compiled: Arc<CompiledOperatorRules>,
     identity: ActivePolicyIdentity,
     audit_hash: Option<String>,
+    policy_snapshot: Option<crate::config::policy_revision::PolicyRevisionSnapshot>,
     #[cfg(feature = "cluster")]
     cluster_snapshot: Option<Arc<crate::cluster::artifact::PolicySnapshot>>,
 }
@@ -2915,17 +3331,25 @@ struct CapturedOperatorPolicy {
 fn admit_boot_capture(
     captured: Option<CapturedOperatorPolicy>,
     runtime_config: &crate::config::schema::ConfigV1,
-    attestation: RuntimeCapabilityAttestation,
+    attestation: RuntimeCapabilityAttestation<'_>,
 ) -> anyhow::Result<Option<CapturedOperatorPolicy>> {
     match (attestation, captured) {
         (RuntimeCapabilityAttestation::Disabled, None) => Ok(None),
         (RuntimeCapabilityAttestation::Disabled, Some(_)) => {
             anyhow::bail!("safe-mode boot unexpectedly captured an authoritative policy")
         }
-        (RuntimeCapabilityAttestation::AuthoritativeSchema5Tree, None) => {
-            anyhow::bail!("authoritative schema-5 boot has no compiled policy capture")
+        (
+            RuntimeCapabilityAttestation::AuthoritativeSchema5Tree
+            | RuntimeCapabilityAttestation::LastKnownGoodCopy(_),
+            None,
+        ) => {
+            anyhow::bail!("a boot that serves a policy has no compiled policy capture")
         }
-        (RuntimeCapabilityAttestation::AuthoritativeSchema5Tree, Some(captured)) => {
+        (
+            RuntimeCapabilityAttestation::AuthoritativeSchema5Tree
+            | RuntimeCapabilityAttestation::LastKnownGoodCopy(_),
+            Some(captured),
+        ) => {
             let mut effective_projection = captured.projected.clone();
             effective_projection.server.listen = runtime_config.server.listen;
             effective_projection
@@ -2957,9 +3381,6 @@ fn capture_operator_policy(
     candidate_runtime: &crate::operator_rules::PolicyCandidateRuntime,
     audit_warning_emission: AuditWarningEmission,
 ) -> anyhow::Result<CapturedOperatorPolicy> {
-    use crate::config::policy_revision::{PolicyMemberKind, PolicyMemberState};
-    use sha2::{Digest, Sha256};
-
     let guard = crate::config::write_lock::acquire_for_read(config_path)?;
     let now = time::OffsetDateTime::now_utc();
     let loaded = if matches!(audit_warning_emission, AuditWarningEmission::Emit) {
@@ -2984,6 +3405,49 @@ fn capture_operator_policy(
         crate::config::policy_revision::capture_coherent_loaded_v5_under_read_guard(
             &guard, &loaded, now,
         )?;
+    compile_captured_policy(
+        &guard.tree_io().identity.root,
+        snapshot,
+        loaded,
+        daemon_instance_id,
+        candidate_runtime,
+    )
+}
+
+/// The policy a boot on the copy serves. It has no snapshot: the copy is not
+/// refreshed from itself, and nothing here may reach a publication.
+fn capture_copy_policy(
+    config_path: &Path,
+    daemon_instance_id: &str,
+    candidate_runtime: &crate::operator_rules::PolicyCandidateRuntime,
+) -> anyhow::Result<CapturedOperatorPolicy> {
+    let copy = last_good::admit_copy(config_path, time::OffsetDateTime::now_utc())?
+        .context("the last good copy is gone")?;
+    let captured = compile_captured_policy(
+        &copy.root,
+        copy.snapshot,
+        copy.loaded,
+        daemon_instance_id,
+        candidate_runtime,
+    )?;
+    Ok(CapturedOperatorPolicy {
+        policy_snapshot: None,
+        #[cfg(feature = "cluster")]
+        cluster_snapshot: None,
+        ..captured
+    })
+}
+
+fn compile_captured_policy(
+    root: &Path,
+    snapshot: crate::config::policy_revision::PolicyRevisionSnapshot,
+    loaded: crate::config::loader::LoadedConfigV5,
+    daemon_instance_id: &str,
+    candidate_runtime: &crate::operator_rules::PolicyCandidateRuntime,
+) -> anyhow::Result<CapturedOperatorPolicy> {
+    use crate::config::policy_revision::{PolicyMemberKind, PolicyMemberState};
+    use sha2::{Digest, Sha256};
+
     let semantic_packs = loaded
         .pack_bodies
         .iter()
@@ -3023,10 +3487,7 @@ fn capture_operator_policy(
             continue;
         }
         if let PolicyMemberState::Present(bytes) = member.state() {
-            members.insert(
-                guard.tree_io().identity.root.join(member.path()),
-                hex::encode(Sha256::digest(bytes)),
-            );
+            members.insert(root.join(member.path()), hex::encode(Sha256::digest(bytes)));
         }
     }
     let mut digest = Sha256::new();
@@ -3046,6 +3507,7 @@ fn capture_operator_policy(
         compiled: candidate.compiled(),
         identity,
         audit_hash: (!members.is_empty()).then(|| hex::encode(digest.finalize())),
+        policy_snapshot: Some(snapshot),
         #[cfg(feature = "cluster")]
         cluster_snapshot,
     })
@@ -3096,13 +3558,14 @@ async fn install_runtime_reload(
     runtime_reload: Option<RuntimeReloadContext<'_>>,
     prepared_upstream: &mut Option<crate::upstream::PreparedUpstream>,
     prepared_acl: &Option<Arc<Vec<crate::config::cidr::Cidr>>>,
+    prepared_listener: &mut Option<ListenerChange>,
     stats: Option<&Arc<StatsEngine>>,
     security: Option<&Arc<SecurityLayer>>,
     config: &crate::config::schema::ConfigV1,
     config_path: &Path,
     api_token_hash: &Arc<arc_swap::ArcSwap<Option<String>>>,
     acl_handle: &Arc<arc_swap::ArcSwapOption<Vec<crate::config::cidr::Cidr>>>,
-) {
+) -> Option<String> {
     // Install only after the list pipeline has either completed or proved it
     // can be reused. An activation identity published after this function
     // therefore describes every live reloadable consumer, not a candidate
@@ -3158,6 +3621,154 @@ async fn install_runtime_reload(
     acl_handle.store(prepared_acl.clone());
     let acl_count = prepared_acl.as_ref().map_or(0, |cidrs| cidrs.len());
     tracing::info!(count = acl_count, "server.allow_from ACL reloaded");
+    let context = runtime_reload?;
+    let leaving_copy = context
+        .serving_last_known_good
+        .load(std::sync::atomic::Ordering::Relaxed);
+    // Before the commit: from there an agent can record its use.
+    if leaving_copy {
+        context.hub.release_saves();
+    }
+    let refused = commit_and_record_api_listener(
+        prepared_listener.take(),
+        context.api_listener,
+        context.api_listener_failed,
+        &config.api,
+    )
+    .await;
+    if !leaving_copy {
+        return refused;
+    }
+    // SIGHUP and the activation arm have no client for the note below, and
+    // both sections are restart-only, so a later reload cannot change this.
+    tracing::warn!("{}", crate::health::RESTART_DUE_SENTENCE);
+    if config.cluster.enabled || config.ip_blocklists.enabled {
+        context
+            .restart_due
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Each of the four callers answers Applied from here on.
+    context
+        .serving_last_known_good
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!("the config on disk applied: the last good copy no longer serves");
+    #[cfg(feature = "cluster")]
+    let refused = {
+        let note = format!(
+            "{}: this daemon booted on the last good copy. Run \
+             `systemctl restart purge-warden` to bring them up.",
+            crate::ipc::errors::RELOAD_NODES_RESTART
+        );
+        Some(refused.map_or_else(|| note.clone(), |reason| format!("{reason}. {note}")))
+    };
+    refused
+}
+
+/// The listener half of a reload, from its prepare to its commit.
+// One per reload and never stored, so the large variant costs nothing.
+#[allow(clippy::large_enum_variant)]
+enum ListenerChange {
+    Prepared(crate::api::listener::PreparedListener),
+    /// The prepare failed while nothing was served, as after a failed start
+    /// at boot. Rejecting the reload would protect nothing, so the rest of
+    /// it applies, its record carries this error, and it answers success
+    /// with that reason.
+    NotStarted(String),
+}
+
+/// `Err` rejects the reload, so a listener that was serving keeps its last
+/// config. Read before the prepare, which can stop the old socket.
+async fn prepare_api_listener(
+    listener: &crate::api::listener::ApiListener,
+    api: &crate::config::settings::ApiConfig,
+) -> anyhow::Result<ListenerChange> {
+    let serving = listener.status().endpoint.is_some();
+    match listener.prepare(api).await {
+        Ok(prepared) => Ok(ListenerChange::Prepared(prepared)),
+        Err(error) if !serving => Ok(ListenerChange::NotStarted(format!("{error:#}"))),
+        Err(error) => Err(error),
+    }
+}
+
+/// Commit the listener a reload prepared. A refused commit comes after the
+/// rest of the reload is live and applies the gate values, but not the
+/// move or the certificate swap. The refusal is logged once here and
+/// returned for the reload's audit record, and so is a prepare that failed
+/// while nothing was served.
+async fn commit_api_listener(prepared: Option<ListenerChange>) -> Option<String> {
+    use crate::ipc::errors::{RELOAD_API_NOT_STARTED, RELOAD_REST_APPLIED};
+    let refusal = match prepared? {
+        ListenerChange::Prepared(prepared) => {
+            let error = prepared.commit().await.err()?;
+            format!(
+                "API listener change not applied: {error:#}. {RELOAD_REST_APPLIED}, \
+                 [api] mcp_enabled, allow_from and the agent credentials included"
+            )
+        }
+        ListenerChange::NotStarted(error) => format!(
+            "{RELOAD_API_NOT_STARTED}: {error}. {RELOAD_REST_APPLIED}, \
+             the agent credentials included"
+        ),
+    };
+    tracing::error!("{refusal}");
+    Some(refusal)
+}
+
+/// [`commit_api_listener`], then record whether that left nothing served,
+/// for the health model and the retry. A success with nothing served is a
+/// config with the API off. A refused commit with the old socket still
+/// served keeps the old config for the retry: that one runs.
+async fn commit_and_record_api_listener(
+    prepared: Option<ListenerChange>,
+    listener: &crate::api::listener::ApiListener,
+    failed: &std::sync::atomic::AtomicBool,
+    api: &crate::config::settings::ApiConfig,
+) -> Option<String> {
+    let refused = commit_api_listener(prepared).await;
+    let served = listener.status().endpoint.is_some();
+    if refused.is_none() || !served {
+        listener.remember_accepted(api);
+    }
+    failed.store(
+        refused.is_some() && !served,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    refused
+}
+
+/// How often the signal loop retries an API listener that is down.
+const API_LISTENER_RETRY: Duration = Duration::from_secs(30);
+
+fn api_listener_down(context: RuntimeReloadContext<'_>) -> bool {
+    context
+        .api_listener_failed
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One retry from the last accepted config. The first failure is already at
+/// ERROR; at that level the retries would add 2880 lines a day, so only a
+/// reason that differs from `last_error` gets there.
+async fn retry_api_listener(
+    listener: &crate::api::listener::ApiListener,
+    failed: &std::sync::atomic::AtomicBool,
+    last_error: &mut Option<String>,
+) {
+    match listener.retry_start().await {
+        Ok(()) => {
+            failed.store(false, std::sync::atomic::Ordering::Relaxed);
+            *last_error = None;
+            tracing::info!("API listener started on a retry");
+        }
+        Err(error) => {
+            let error = format!("{error:#}");
+            if last_error.as_deref() == Some(error.as_str()) {
+                tracing::debug!(%error, "API listener retry failed");
+            } else {
+                tracing::error!(%error, "API listener retry failed");
+                *last_error = Some(error);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "cluster")]
@@ -3188,21 +3799,26 @@ fn install_cluster_policy(
     }
 }
 
+/// `reload` is `Ok(None)` when the reload applied, `Ok(Some(reason))` when it
+/// refused the config, and `Err` when its outcome is unknown.
 fn classify_activation(
     request: &ActivationRequest,
     active: Option<ActivePolicyIdentity>,
-    reload: Result<bool, String>,
+    reload: Result<Option<&str>, String>,
 ) -> ActivationResult {
     let active = active.filter(ActivePolicyIdentity::is_known);
+    // The reason reaches the receipt, which REST serves as is: clean it the
+    // way the IPC reply does.
     match reload {
-        Err(reason) => ActivationResult::Unknown { active, reason },
-        Ok(false) => ActivationResult::Rejected {
+        Err(reason) => ActivationResult::Unknown {
             active,
-            reason:
-                "policy reload rejected by validation or source admission; see reload diagnostics"
-                    .into(),
+            reason: crate::ipc::errors::reload_wire_reason(&reason),
         },
-        Ok(true) => match active {
+        Ok(Some(reason)) => ActivationResult::Rejected {
+            active,
+            reason: crate::ipc::errors::reload_wire_reason(reason),
+        },
+        Ok(None) => match active {
             Some(identity) if identity.config_revision != request.expected_config_revision => {
                 ActivationResult::Superseded {
                     active: identity,
@@ -3231,6 +3847,16 @@ fn retire_activation_queue(
             active: active.clone(),
             reason: "daemon stopped before processing the activation request".into(),
         });
+    }
+}
+
+/// Answer the reloads still queued: no loop will run them. Closing the
+/// channel also fails the coalescer's pending send, whose exit then
+/// answers the batch it was still filling.
+fn retire_reload_queue(receiver: &mut mpsc::Receiver<crate::ipc::ReloadBatch>) {
+    receiver.close();
+    while let Ok(batch) = receiver.try_recv() {
+        batch.answer(crate::ipc::ReloadReply::Undelivered);
     }
 }
 
@@ -3460,6 +4086,76 @@ impl ListsFingerprint {
         }
     }
 
+    /// The names of the fields that differ from `next`, for the log line of
+    /// a rebuild. Names only: a value can hold a URL.
+    #[cfg(feature = "cluster")]
+    fn changed_fields(&self, next: &Self) -> Vec<&'static str> {
+        // Destructured, so a new field cannot be left out of the line.
+        let Self {
+            sources,
+            canonical_urls,
+            fetch_urls,
+            source_aliases,
+            id_aliases,
+            source_update_interval_secs,
+            max_body_bytes,
+            max_entries,
+            source_max_entries,
+            cache_dir,
+            max_total_domains,
+            ip_blocklists_enabled,
+            shrink_guard_enabled,
+            shrink_guard_max_drop_pct,
+            source_owners,
+            profile_list_policies,
+            token_digest,
+        } = self;
+        [
+            ("sources", *sources != next.sources),
+            ("canonical_urls", *canonical_urls != next.canonical_urls),
+            ("fetch_urls", *fetch_urls != next.fetch_urls),
+            ("source_aliases", *source_aliases != next.source_aliases),
+            ("id_aliases", *id_aliases != next.id_aliases),
+            (
+                "source_update_interval_secs",
+                *source_update_interval_secs != next.source_update_interval_secs,
+            ),
+            ("max_body_bytes", *max_body_bytes != next.max_body_bytes),
+            ("max_entries", *max_entries != next.max_entries),
+            (
+                "source_max_entries",
+                *source_max_entries != next.source_max_entries,
+            ),
+            ("cache_dir", *cache_dir != next.cache_dir),
+            (
+                "max_total_domains",
+                *max_total_domains != next.max_total_domains,
+            ),
+            (
+                "ip_blocklists_enabled",
+                *ip_blocklists_enabled != next.ip_blocklists_enabled,
+            ),
+            (
+                "shrink_guard_enabled",
+                *shrink_guard_enabled != next.shrink_guard_enabled,
+            ),
+            (
+                "shrink_guard_max_drop_pct",
+                *shrink_guard_max_drop_pct != next.shrink_guard_max_drop_pct,
+            ),
+            ("source_owners", *source_owners != next.source_owners),
+            (
+                "profile_list_policies",
+                *profile_list_policies != next.profile_list_policies,
+            ),
+            ("token_digest", *token_digest != next.token_digest),
+        ]
+        .into_iter()
+        .filter(|(_, changed)| *changed)
+        .map(|(field, _)| field)
+        .collect()
+    }
+
     /// Test helper deriving the fallback plan and its tokens from config.
     #[cfg(test)]
     fn from_config(
@@ -3513,19 +4209,71 @@ fn has_live_list_manager(task: Option<&ListManagerTask>) -> bool {
     task.is_some_and(|task| !task.is_finished())
 }
 
+/// The inputs of a node reload's policy rebind, each true when it allows the
+/// rebind. One false input sends the reload to a full rebuild, and the
+/// rebuild log line prints them all.
 #[cfg(feature = "cluster")]
-fn should_rebind_node_policy(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NodeRebindGate {
+    runtime: bool,
+    ip_lists_off: bool,
+    live_manager: bool,
+    live_fingerprint: bool,
+    fingerprint_unchanged: bool,
+    enrollment_artifact: bool,
+    manager_running: bool,
+}
+
+#[cfg(feature = "cluster")]
+impl NodeRebindGate {
+    /// The first false input, or `None` when the rebind may run.
+    fn closed_by(&self) -> Option<&'static str> {
+        let Self {
+            runtime,
+            ip_lists_off,
+            live_manager,
+            live_fingerprint,
+            fingerprint_unchanged,
+            enrollment_artifact,
+            manager_running,
+        } = *self;
+        [
+            ("runtime", runtime),
+            ("ip_lists_off", ip_lists_off),
+            ("live_manager", live_manager),
+            ("live_fingerprint", live_fingerprint),
+            ("fingerprint_unchanged", fingerprint_unchanged),
+            ("enrollment_artifact", enrollment_artifact),
+            ("manager_running", manager_running),
+        ]
+        .into_iter()
+        .find(|(_, allows)| !allows)
+        .map(|(input, _)| input)
+    }
+}
+
+/// Read the gate. This covers primaries, secondaries, legacy cluster configs
+/// and standalone hosts alike. A secondary also needs the live manager to
+/// accept its received manifest, or it rebuilds.
+#[cfg(feature = "cluster")]
+fn node_rebind_gate(
     config: &crate::config::schema::ConfigV1,
     runtime_available: bool,
     live_manager: bool,
     live: Option<&ListsFingerprint>,
     next: &ListsFingerprint,
-) -> bool {
-    // Callers exclude secondaries, so this covers primaries, legacy cluster
-    // configs and standalone hosts alike.
-    runtime_available
-        && !config.ip_blocklists.enabled
-        && should_reuse_live_lists(live_manager, live, next)
+    enrollment_artifact: bool,
+    manager_running: bool,
+) -> NodeRebindGate {
+    NodeRebindGate {
+        runtime: runtime_available,
+        ip_lists_off: !config.ip_blocklists.enabled,
+        live_manager,
+        live_fingerprint: live.is_some(),
+        fingerprint_unchanged: live == Some(next),
+        enrollment_artifact,
+        manager_running,
+    }
 }
 
 /// After a failed rebind commit, show the activation proof again only when
@@ -3535,8 +4283,54 @@ fn rebind_left_pair_unchanged(before: Option<&str>, after: anyhow::Result<Option
     after.is_ok_and(|active| active.as_deref() == before)
 }
 
-/// Reject a reload on a node corpus error: one audit record and a closed
-/// cycle, with the previous policy still active.
+/// What one reload did, for the signal loop and for the caller that asked.
+#[derive(Debug, PartialEq, Eq)]
+enum ReloadVerdict {
+    /// The new config is live. `refused` holds the API listener change that
+    /// did not apply while the rest did.
+    Applied {
+        has_schedules: bool,
+        refused: Option<String>,
+    },
+    /// The config was refused; the text is the one in the audit record.
+    Rejected(String),
+}
+
+impl ReloadVerdict {
+    /// The schedule-tick gate of the accepted config; `None` keeps the gate.
+    fn has_schedules(&self) -> Option<bool> {
+        match self {
+            Self::Applied { has_schedules, .. } => Some(*has_schedules),
+            Self::Rejected(_) => None,
+        }
+    }
+
+    /// The answer for the callers: a listener change that did not apply
+    /// is a rejection, though the rest of the reload is live. A listener
+    /// that serves nothing kept no old config, so that reload applied.
+    /// A note on the restart that is due applied too.
+    fn reply(self) -> crate::ipc::ReloadReply {
+        match self {
+            Self::Applied { refused: None, .. } => crate::ipc::ReloadReply::Applied,
+            Self::Applied {
+                refused: Some(reason),
+                ..
+            } if reason.starts_with(crate::ipc::errors::RELOAD_API_NOT_STARTED)
+                || reason.starts_with(crate::ipc::errors::RELOAD_NODES_RESTART) =>
+            {
+                crate::ipc::ReloadReply::AppliedWithoutApi(reason)
+            }
+            Self::Applied {
+                refused: Some(reason),
+                ..
+            }
+            | Self::Rejected(reason) => crate::ipc::ReloadReply::Rejected(reason),
+        }
+    }
+}
+
+/// Reject a reload on a node corpus error, or one a stop cancelled: one audit
+/// record and a closed cycle, with the previous policy still active.
 fn reject_node_reload(
     audit_writer: &AuditWriter,
     invoker_uid: Option<u32>,
@@ -3544,25 +4338,43 @@ fn reject_node_reload(
     pre_hash: Option<String>,
     registry: Option<&Arc<ListStatusRegistry>>,
     error: impl std::fmt::Display,
-) -> anyhow::Result<Option<bool>> {
+) -> anyhow::Result<ReloadVerdict> {
+    let reason = error.to_string();
     let record = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
         .with_uid(invoker_uid)
         .with_files(current_files.iter())
         .with_pre_hash(pre_hash.clone())
         .with_post_hash(pre_hash)
-        .with_errors([error.to_string()]);
+        .with_errors([reason.clone()]);
     if let Err(write_error) = audit_writer.append(&record) {
         tracing::warn!(error = %write_error, "failed to write audit record");
     }
     if let Some(registry) = registry {
         registry.record_cycle(CycleOutcome::ConfigRejected);
     }
-    Ok(None)
+    Ok(ReloadVerdict::Rejected(reason))
 }
 
 #[cfg(test)]
 tokio::task_local! {
     static PANIC_RELOAD_WORKER: bool;
+    static RELOAD_WORKER_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str) + Send>>>;
+}
+
+/// What the credential block applied, for the reason of a reload rejected
+/// after it: nothing without a runtime, else the credentials, and with them
+/// agent access turned off or a narrower `[api] allow_from` now live. The
+/// marker comes first: the CLI advice finds it, and the wire cut keeps it.
+fn credentials_applied_suffix(runtime: bool, mcp_enabled: bool, narrowed: bool) -> String {
+    use crate::ipc::errors::RELOAD_CREDENTIALS_APPLIED;
+    match (runtime, mcp_enabled) {
+        (false, _) => String::new(),
+        (true, true) if narrowed => {
+            format!("{RELOAD_CREDENTIALS_APPLIED} and the narrower [api] allow_from is live")
+        }
+        (true, true) => RELOAD_CREDENTIALS_APPLIED.to_owned(),
+        (true, false) => format!("{RELOAD_CREDENTIALS_APPLIED} and agent access is off"),
+    }
 }
 
 /// Handle SIGHUP / IPC reload: re-read v1 config, validate, re-download
@@ -3577,6 +4389,15 @@ tokio::task_local! {
 /// (validator errors) still emit a record with `pre_hash == post_hash`
 /// and the errors listed verbatim — so a reader can tell "someone asked
 /// and we refused" from "someone asked and we accepted".
+///
+/// A stop may drop this future at any `.await`. No `.await` follows the
+/// record, so a dropped reload has written none; the signal loop writes it,
+/// rejected, with the old hash on both sides.
+///
+/// shortcut: any wait past the start of the commit, the config copy among them,
+/// can take that stop, so the record says rejected although some or all of the
+/// new policy serves until the daemon exits; move those waits out of this
+/// future if the record must hold for those moments.
 #[allow(clippy::too_many_arguments)]
 async fn handle_reload(
     config_path: &Path,
@@ -3599,7 +4420,7 @@ async fn handle_reload(
     invoker_uid: Option<u32>,
     cluster_state: ClusterReloadHandle<'_>,
     security: Option<&Arc<SecurityLayer>>,
-) -> anyhow::Result<Option<bool>> {
+) -> anyhow::Result<ReloadVerdict> {
     #[cfg(not(feature = "cluster"))]
     let _ = cluster_state;
     let pre_hash = current_hash.clone();
@@ -3623,13 +4444,13 @@ async fn handle_reload(
         Ok(captured) => captured,
         Err(error) => {
             tracing::error!(%error, "config reload failed");
-            let err_strings = vec![error.to_string()];
+            let reason = error.to_string();
             let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
                 .with_uid(invoker_uid)
                 .with_files(current_files.iter())
                 .with_pre_hash(pre_hash.clone())
                 .with_post_hash(pre_hash)
-                .with_errors(err_strings);
+                .with_errors([reason.clone()]);
             if let Err(e) = audit_writer.append(&rec) {
                 tracing::warn!(error = %e, "failed to write audit record");
             }
@@ -3640,7 +4461,7 @@ async fn handle_reload(
             if let Some(reg) = list_status_registry {
                 reg.record_cycle(CycleOutcome::ConfigRejected);
             }
-            return Ok(None);
+            return Ok(ReloadVerdict::Rejected(reason));
         }
     };
     let CapturedOperatorPolicy {
@@ -3649,10 +4470,28 @@ async fn handle_reload(
         compiled,
         identity,
         audit_hash: new_hash,
+        policy_snapshot,
         #[cfg(feature = "cluster")]
         cluster_snapshot,
     } = captured;
     let config = &projected;
+    // The credential block below applies even when a later check rejects
+    // the reload: each such `Rejected` record says so through this helper.
+    let credentials_applied = {
+        use crate::ipc::errors::RELOAD_TOKEN_LIVE;
+        // Read before the credential block applies the narrower list.
+        let narrowed = runtime_reload
+            .is_some_and(|context| context.api_listener.narrows_allow_from(&config.api));
+        let suffix =
+            credentials_applied_suffix(runtime_reload.is_some(), config.api.mcp_enabled, narrowed);
+        let token_changed = **api_token_hash.load() != config.api.token_hash;
+        let token = if runtime_reload.is_some() && token_changed {
+            RELOAD_TOKEN_LIVE
+        } else {
+            ""
+        };
+        move |error: String| format!("{error}{suffix}{token}")
+    };
 
     if let Some(context) = runtime_reload {
         let candidate = match check_cluster_build(config)
@@ -3662,54 +4501,73 @@ async fn handle_reload(
             Ok(candidate) => candidate,
             Err(error) => {
                 tracing::error!(%error, "reload aborted: runtime fingerprint rejected");
+                let reason = error.to_string();
                 let record = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
                     .with_uid(invoker_uid)
                     .with_files(current_files.iter())
                     .with_pre_hash(pre_hash.clone())
                     .with_post_hash(pre_hash)
-                    .with_errors([error.to_string()]);
+                    .with_errors([reason.clone()]);
                 if let Err(write_error) = audit_writer.append(&record) {
                     tracing::warn!(error = %write_error, "failed to write audit record");
                 }
                 if let Some(registry) = list_status_registry {
                     registry.record_cycle(CycleOutcome::ConfigRejected);
                 }
-                return Ok(None);
+                return Ok(ReloadVerdict::Rejected(reason));
             }
         };
+        // Before the restart-only check and the ones below, so a revoked
+        // credential stops working, agent access turned off is off, and a
+        // narrower `allow_from` refuses the old range, even when they reject
+        // the reload. Agent access turned on, and a list that admits anything
+        // new, wait for the listener commit.
+        //
+        // The API token moves here too, because the fetches below can hold
+        // the reload for minutes while a rotated token must be live. A
+        // reload rejected after this point keeps the new token and the
+        // narrower list, and its reason says so. The rest waits for the
+        // commit.
+        context.hub.reload(&config.api);
+        api_token_hash.store(Arc::new(config.api.token_hash.clone()));
+        if config.api.mcp_enabled {
+            context.api_listener.narrow_allow_from(&config.api);
+        } else {
+            context.api_listener.turn_agent_access_off();
+        }
         let changed = context.restart_only.changed_sections(&candidate);
         if !changed.is_empty() {
             let error = format!(
-                "reload requires daemon restart for runtime sections: {}",
+                "{} for runtime sections: {}",
+                crate::ipc::errors::RELOAD_NEEDS_RESTART,
                 changed.join(", ")
             );
             tracing::error!(%error, "config reload rejected");
+            let reason = credentials_applied(error);
             let record = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
                 .with_uid(invoker_uid)
                 .with_files(current_files.iter())
                 .with_pre_hash(pre_hash.clone())
                 .with_post_hash(pre_hash)
-                .with_errors([error]);
+                .with_errors([reason.clone()]);
             if let Err(write_error) = audit_writer.append(&record) {
                 tracing::warn!(error = %write_error, "failed to write audit record");
             }
             if let Some(registry) = list_status_registry {
                 registry.record_cycle(CycleOutcome::ConfigRejected);
             }
-            return Ok(None);
+            return Ok(ReloadVerdict::Rejected(reason));
         }
     }
 
     // Report this accepted config's schedule presence
     // back to the signal loop so it re-arms (or disarms) the 60 s schedule
-    // tick. Every reject below returns `None` (gate unchanged → "a rejected
-    // reload changes nothing"); every success path returns this value.
+    // tick. Every reject below returns `Rejected` (schedule gate unchanged)
+    // and changes nothing beyond what applied above: the agent credentials,
+    // the API token, agent access turned off, and a narrower `[api]
+    // allow_from`. Every success path returns this value.
     let reload_has_schedules = !config.schedules.is_empty();
 
-    // The auth-hash swap is deferred to AFTER the secrets +
-    // source-bitmap gates and the resolver swap (see below), so a reload that
-    // aborts on one of those gates leaves the in-memory admin token untouched
-    // too — "a rejected reload changes nothing".
     log_empty_profile_lists_warning(config);
 
     // Secrets live in a separate file; reload them here so
@@ -3723,12 +4581,13 @@ async fn handle_reload(
         Ok(s) => s,
         Err(e) => {
             tracing::error!(error = %e, "reload aborted: secrets file rejected");
+            let reason = credentials_applied(e.to_string());
             let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
                 .with_uid(invoker_uid)
                 .with_files(current_files.iter())
                 .with_pre_hash(pre_hash.clone())
                 .with_post_hash(pre_hash)
-                .with_errors([e.to_string()]);
+                .with_errors([reason.clone()]);
             if let Err(write_err) = audit_writer.append(&rec) {
                 tracing::warn!(error = %write_err, "failed to write audit record");
             }
@@ -3736,7 +4595,7 @@ async fn handle_reload(
             if let Some(reg) = list_status_registry {
                 reg.record_cycle(CycleOutcome::ConfigRejected);
             }
-            return Ok(None);
+            return Ok(ReloadVerdict::Rejected(reason));
         }
     };
 
@@ -3750,7 +4609,11 @@ async fn handle_reload(
     // path.
 
     #[cfg(feature = "cluster")]
-    let node_corpus = match nodes_runtime::NodeCorpusRuntime::load(config_path, config, true) {
+    let node_corpus = match nodes_runtime::NodeCorpusRuntime::load(
+        config_path,
+        config,
+        !runtime_reload.is_some_and(|context| context.booted_on_copy),
+    ) {
         Ok(context) => context,
         Err(error) => {
             tracing::error!(%error, "reload rejected: node corpus unavailable");
@@ -3760,7 +4623,7 @@ async fn handle_reload(
                 current_files,
                 pre_hash,
                 list_status_registry,
-                error,
+                credentials_applied(error.to_string()),
             );
         }
     };
@@ -3783,7 +4646,7 @@ async fn handle_reload(
                     current_files,
                     pre_hash,
                     list_status_registry,
-                    error,
+                    credentials_applied(error.to_string()),
                 );
             }
         },
@@ -3807,7 +4670,7 @@ async fn handle_reload(
                             current_files,
                             pre_hash,
                             list_status_registry,
-                            error,
+                            credentials_applied(error.to_string()),
                         );
                     }
                 },
@@ -3819,7 +4682,7 @@ async fn handle_reload(
                         current_files,
                         pre_hash,
                         list_status_registry,
-                        "enrollment policy snapshot unavailable",
+                        credentials_applied("enrollment policy snapshot unavailable".into()),
                     );
                 }
             },
@@ -3861,19 +4724,20 @@ async fn handle_reload(
         Ok(plan) => plan,
         Err(e) => {
             tracing::error!(error = %e, "reload aborted: source identity plan failed");
+            let reason = credentials_applied(e.to_string());
             let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
                 .with_uid(invoker_uid)
                 .with_files(current_files.iter())
                 .with_pre_hash(pre_hash.clone())
                 .with_post_hash(pre_hash)
-                .with_errors([e.to_string()]);
+                .with_errors([reason.clone()]);
             if let Err(write_err) = audit_writer.append(&rec) {
                 tracing::warn!(error = %write_err, "failed to write audit record");
             }
             if let Some(reg) = list_status_registry {
                 reg.record_cycle(CycleOutcome::ConfigRejected);
             }
-            return Ok(None);
+            return Ok(ReloadVerdict::Rejected(reason));
         }
     };
     if rejects_declared_empty_plan(config, &source_plan) {
@@ -3882,19 +4746,20 @@ async fn handle_reload(
         // make a declared source set indistinguishable from an operator clear.
         let error = "configured list sources resolved to no usable catalog entries";
         tracing::error!("reload aborted: {error}");
+        let reason = credentials_applied(error.to_string());
         let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
             .with_uid(invoker_uid)
             .with_files(current_files.iter())
             .with_pre_hash(pre_hash.clone())
             .with_post_hash(pre_hash)
-            .with_errors([error.to_string()]);
+            .with_errors([reason.clone()]);
         if let Err(write_err) = audit_writer.append(&rec) {
             tracing::warn!(error = %write_err, "failed to write audit record");
         }
         if let Some(reg) = list_status_registry {
             reg.record_cycle(CycleOutcome::ConfigRejected);
         }
-        return Ok(None);
+        return Ok(ReloadVerdict::Rejected(reason));
     }
     let merged_sources = source_plan.representatives();
 
@@ -3902,12 +4767,13 @@ async fn handle_reload(
         Ok(bits) => bits,
         Err(e) => {
             tracing::error!(error = %e, "reload aborted: source bit map build failed");
+            let reason = credentials_applied(e.to_string());
             let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
                 .with_uid(invoker_uid)
                 .with_files(current_files.iter())
                 .with_pre_hash(pre_hash.clone())
                 .with_post_hash(pre_hash)
-                .with_errors([e.to_string()]);
+                .with_errors([reason.clone()]);
             if let Err(write_err) = audit_writer.append(&rec) {
                 tracing::warn!(error = %write_err, "failed to write audit record");
             }
@@ -3915,7 +4781,7 @@ async fn handle_reload(
             if let Some(reg) = list_status_registry {
                 reg.record_cycle(CycleOutcome::ConfigRejected);
             }
-            return Ok(None);
+            return Ok(ReloadVerdict::Rejected(reason));
         }
     };
 
@@ -3937,19 +4803,20 @@ async fn handle_reload(
                 Ok(prepared) => prepared,
                 Err(error) => {
                     tracing::error!(%error, "reload aborted: upstream generation rejected");
+                    let reason = credentials_applied(error.to_string());
                     let record = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
                         .with_uid(invoker_uid)
                         .with_files(current_files.iter())
                         .with_pre_hash(pre_hash.clone())
                         .with_post_hash(pre_hash)
-                        .with_errors([error.to_string()]);
+                        .with_errors([reason.clone()]);
                     if let Err(write_error) = audit_writer.append(&record) {
                         tracing::warn!(error = %write_error, "failed to write audit record");
                     }
                     if let Some(registry) = list_status_registry {
                         registry.record_cycle(CycleOutcome::ConfigRejected);
                     }
-                    return Ok(None);
+                    return Ok(ReloadVerdict::Rejected(reason));
                 }
             }
         }
@@ -3960,20 +4827,55 @@ async fn handle_reload(
         Ok(acl) => acl,
         Err(error) => {
             tracing::error!(%error, "reload aborted: server.allow_from preparation rejected");
+            let reason = credentials_applied(error.to_string());
             let record = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
                 .with_uid(invoker_uid)
                 .with_files(current_files.iter())
                 .with_pre_hash(pre_hash.clone())
                 .with_post_hash(pre_hash)
-                .with_errors([error.to_string()]);
+                .with_errors([reason.clone()]);
             if let Err(write_error) = audit_writer.append(&record) {
                 tracing::warn!(error = %write_error, "failed to write audit record");
             }
             if let Some(registry) = list_status_registry {
                 registry.record_cycle(CycleOutcome::ConfigRejected);
             }
-            return Ok(None);
+            return Ok(ReloadVerdict::Rejected(reason));
         }
+    };
+
+    // Committed in `install_runtime_reload`. A plain/TLS switch on one
+    // endpoint, or a move between a wildcard and a specific address on one
+    // port, stops the old socket here: the API is down until the commit, up
+    // to 5 s while old connections drain, and longer when this reload also
+    // refreshes the lists.
+    let mut prepared_listener = match runtime_reload {
+        Some(context) => match prepare_api_listener(context.api_listener, &config.api).await {
+            Ok(change) => Some(change),
+            Err(error) => {
+                // A failed move can leave the old socket closed.
+                context.api_listener_failed.store(
+                    context.api_listener.status().endpoint.is_none(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let error = credentials_applied(format!("{error:#}"));
+                tracing::error!(%error, "reload aborted: API listener preparation rejected");
+                let record = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
+                    .with_uid(invoker_uid)
+                    .with_files(current_files.iter())
+                    .with_pre_hash(pre_hash.clone())
+                    .with_post_hash(pre_hash)
+                    .with_errors([error.clone()]);
+                if let Err(write_error) = audit_writer.append(&record) {
+                    tracing::warn!(error = %write_error, "failed to write audit record");
+                }
+                if let Some(registry) = list_status_registry {
+                    registry.record_cycle(CycleOutcome::ConfigRejected);
+                }
+                return Ok(ReloadVerdict::Rejected(error));
+            }
+        },
+        None => None,
     };
 
     #[cfg(feature = "cluster")]
@@ -3982,24 +4884,26 @@ async fn handle_reload(
             Ok(prepared) => prepared,
             Err(error) => {
                 tracing::error!(%error, "reload aborted: cluster artifact preparation rejected");
+                let reason = credentials_applied(error.to_string());
                 let record = AuditRecord::new(AuditEvent::Reload, AuditResult::Rejected)
                     .with_uid(invoker_uid)
                     .with_files(current_files.iter())
                     .with_pre_hash(pre_hash.clone())
                     .with_post_hash(pre_hash)
-                    .with_errors([error.to_string()]);
+                    .with_errors([reason.clone()]);
                 if let Err(write_error) = audit_writer.append(&record) {
                     tracing::warn!(error = %write_error, "failed to write audit record");
                 }
                 if let Some(registry) = list_status_registry {
                     registry.record_cycle(CycleOutcome::ConfigRejected);
                 }
-                return Ok(None);
+                return Ok(ReloadVerdict::Rejected(reason));
             }
         };
 
     // Derived from the map just built — one build, not two.
     let policy_masks = source_bits.project_policy(&config.blocklists, &config.profiles);
+    let new_list_labels = Arc::new(build_list_labels(&catalog, &source_bits));
 
     let new_files = files_loaded;
 
@@ -4023,10 +4927,14 @@ async fn handle_reload(
             );
         }
         filter.swap_blocklist(Default::default());
-        install_runtime_reload(
+        if let Some(runtime) = runtime_reload {
+            runtime.list_labels.store(new_list_labels);
+        }
+        let listener_refused = install_runtime_reload(
             runtime_reload,
             &mut prepared_upstream,
             &prepared_acl,
+            &mut prepared_listener,
             stats,
             security,
             config,
@@ -4036,6 +4944,7 @@ async fn handle_reload(
         )
         .await;
         publish_active_policy(profiles, config, compiled, identity, cluster_state);
+        last_good::refresh(config_path, policy_snapshot, list_status_registry).await;
         #[cfg(feature = "cluster")]
         install_cluster_policy(cluster_state, prepared_cluster);
         #[cfg(feature = "cluster")]
@@ -4064,7 +4973,8 @@ async fn handle_reload(
             .with_uid(invoker_uid)
             .with_files(new_files.iter())
             .with_pre_hash(pre_hash)
-            .with_post_hash(new_hash.clone());
+            .with_post_hash(new_hash.clone())
+            .with_errors(listener_refused.clone());
         if let Err(e) = audit_writer.append(&rec) {
             tracing::warn!(error = %e, "failed to write audit record");
         }
@@ -4084,7 +4994,10 @@ async fn handle_reload(
             reg.record_cycle_with_source_coverage(CycleOutcome::ClearedNoSources, false, 0);
         }
         list_cmd_tx_swap.store(Arc::new(ListManagerEndpoint::EmptyStable));
-        return Ok(Some(reload_has_schedules));
+        return Ok(ReloadVerdict::Applied {
+            has_schedules: reload_has_schedules,
+            refused: listener_refused,
+        });
     }
 
     let source_tokens = SourceTokenMap::from_plan(&source_plan, &secrets_state);
@@ -4122,18 +5035,97 @@ async fn handle_reload(
         &bridge_config_dir_for_fingerprint,
     );
     #[cfg(feature = "cluster")]
-    if let Some(context) = node_corpus.as_ref().filter(|context| {
-        context.secondary.is_none()
-            && should_rebind_node_policy(
-                config,
-                runtime_reload.is_some(),
-                has_live_list_manager(refresh_handle.as_ref()),
-                lists_fingerprint.as_ref(),
-                &fingerprint,
-            )
-    }) {
-        if let (Some(artifact), ListManagerEndpoint::Running { sender, .. }) =
-            (enrollment_artifact.as_ref(), &**list_cmd_tx_swap.load())
+    if let Some(context) = node_corpus.as_ref() {
+        let endpoint = list_cmd_tx_swap.load_full();
+        let gate = node_rebind_gate(
+            config,
+            runtime_reload.is_some(),
+            has_live_list_manager(refresh_handle.as_ref()),
+            lists_fingerprint.as_ref(),
+            &fingerprint,
+            enrollment_artifact.is_some(),
+            matches!(*endpoint, ListManagerEndpoint::Running { .. }),
+        );
+        if let Some(input) = gate.closed_by() {
+            let fingerprint_changes = lists_fingerprint
+                .as_ref()
+                .map(|live| live.changed_fields(&fingerprint));
+            tracing::info!(
+                false_input = input,
+                ?gate,
+                ?fingerprint_changes,
+                "node reload: policy rebind gate closed; rebuilding lists"
+            );
+        } else if let (Some(manifest), ListManagerEndpoint::Running { sender, .. }) =
+            (context.secondary.as_ref(), &*endpoint)
+        {
+            // A secondary's received policy with the same bodies: the live
+            // manager takes the manifest, and no shard changes.
+            let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+            sender
+                .send(crate::lists::manager::ListManagerCommand::RebindSecondary {
+                    manifest: manifest.clone(),
+                    completed: completed_tx,
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("live list manager lost before secondary rebind"))?;
+            match completed_rx.await {
+                Ok(Ok(())) => {
+                    let observe = runtime_reload.and_then(|runtime| runtime.node_observe);
+                    nodes_runtime::clear_active(observe, cluster_state);
+                    let listener_refused = install_runtime_reload(
+                        runtime_reload,
+                        &mut prepared_upstream,
+                        &prepared_acl,
+                        &mut prepared_listener,
+                        stats,
+                        security,
+                        config,
+                        config_path,
+                        api_token_hash,
+                        acl_handle,
+                    )
+                    .await;
+                    publish_active_policy(profiles, config, compiled, identity, cluster_state);
+                    last_good::refresh(config_path, policy_snapshot, list_status_registry).await;
+                    install_cluster_policy(cluster_state, prepared_cluster);
+                    if let Err(error) = context.finish_activation(
+                        None,
+                        observe,
+                        cluster_state,
+                        enrollment_artifact.as_ref(),
+                        node_auxiliary.clone(),
+                    ) {
+                        nodes_runtime::clear_active(observe, cluster_state);
+                        tracing::error!(%error, "node corpus activation proof unavailable; DNS continues with installed policy");
+                    }
+                    if let Some(reg) = list_status_registry {
+                        reg.sync_plan(&source_plan);
+                        reg.record_cycle(CycleOutcome::SkippedUnchanged);
+                    }
+                    let rec = AuditRecord::new(AuditEvent::Reload, AuditResult::Ok)
+                        .with_uid(invoker_uid)
+                        .with_files(new_files.iter())
+                        .with_pre_hash(pre_hash)
+                        .with_post_hash(new_hash.clone())
+                        .with_errors(listener_refused.clone());
+                    if let Err(error) = audit_writer.append(&rec) {
+                        tracing::warn!(%error, "failed to write audit record");
+                    }
+                    *current_files = new_files;
+                    *current_hash = new_hash;
+                    return Ok(ReloadVerdict::Applied {
+                        has_schedules: reload_has_schedules,
+                        refused: listener_refused,
+                    });
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "secondary policy rebind refused; rebuilding lists");
+                }
+                Err(_) => anyhow::bail!("live list manager lost during secondary rebind"),
+            }
+        } else if let (Some(artifact), ListManagerEndpoint::Running { sender, .. }) =
+            (enrollment_artifact.as_ref(), &*endpoint)
         {
             let (prepared_tx, prepared_rx) = tokio::sync::oneshot::channel();
             let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
@@ -4163,7 +5155,7 @@ async fn handle_reload(
                                 current_files,
                                 pre_hash,
                                 list_status_registry,
-                                error,
+                                credentials_applied(error.to_string()),
                             );
                         }
                     };
@@ -4186,10 +5178,11 @@ async fn handle_reload(
                     // Commit before the runtime swap, so a failed commit is a
                     // plain rejection while the previous policy still serves.
                     // ponytail: the actor resumes once the commit completes, so
-                    // a queued refresh that publishes before the swap below
-                    // ends shows and claims the new pair early; a refresh
-                    // cycle takes seconds, the swap milliseconds. Hold the
-                    // actor until activate() if that window ever matters.
+                    // a queued refresh that publishes before the swap and the
+                    // config copy below end shows and claims the new pair
+                    // early. The pair is not the policy: peers get that only
+                    // at install_cluster_policy. Hold the actor until
+                    // activate() if that window ever matters.
                     commit_tx.send(true).map_err(|_| {
                         anyhow::anyhow!("fatal policy rebind: manager barrier lost before commit")
                     })?;
@@ -4212,13 +5205,14 @@ async fn handle_reload(
                             current_files,
                             pre_hash,
                             list_status_registry,
-                            error,
+                            credentials_applied(error.to_string()),
                         );
                     }
-                    install_runtime_reload(
+                    let listener_refused = install_runtime_reload(
                         runtime_reload,
                         &mut prepared_upstream,
                         &prepared_acl,
+                        &mut prepared_listener,
                         stats,
                         security,
                         config,
@@ -4228,6 +5222,7 @@ async fn handle_reload(
                     )
                     .await;
                     publish_active_policy(profiles, config, compiled, identity, cluster_state);
+                    last_good::refresh(config_path, policy_snapshot, list_status_registry).await;
                     install_cluster_policy(cluster_state, prepared_cluster);
                     activate();
                     if let Some(reg) = list_status_registry {
@@ -4238,13 +5233,17 @@ async fn handle_reload(
                         .with_uid(invoker_uid)
                         .with_files(new_files.iter())
                         .with_pre_hash(pre_hash)
-                        .with_post_hash(new_hash.clone());
+                        .with_post_hash(new_hash.clone())
+                        .with_errors(listener_refused.clone());
                     if let Err(error) = audit_writer.append(&rec) {
                         tracing::warn!(%error, "failed to write audit record");
                     }
                     *current_files = new_files;
                     *current_hash = new_hash;
-                    return Ok(Some(reload_has_schedules));
+                    return Ok(ReloadVerdict::Applied {
+                        has_schedules: reload_has_schedules,
+                        refused: listener_refused,
+                    });
                 }
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "policy rebind preparation failed; rebuilding lists");
@@ -4289,10 +5288,11 @@ async fn handle_reload(
             "reload: list pipeline inputs unchanged, reusing live blocklist (no rebuild)"
         );
 
-        install_runtime_reload(
+        let listener_refused = install_runtime_reload(
             runtime_reload,
             &mut prepared_upstream,
             &prepared_acl,
+            &mut prepared_listener,
             stats,
             security,
             config,
@@ -4302,6 +5302,7 @@ async fn handle_reload(
         )
         .await;
         publish_active_policy(profiles, config, compiled, identity, cluster_state);
+        last_good::refresh(config_path, policy_snapshot, list_status_registry).await;
         #[cfg(feature = "cluster")]
         install_cluster_policy(cluster_state, prepared_cluster);
 
@@ -4313,13 +5314,17 @@ async fn handle_reload(
             .with_uid(invoker_uid)
             .with_files(new_files.iter())
             .with_pre_hash(pre_hash)
-            .with_post_hash(new_hash.clone());
+            .with_post_hash(new_hash.clone())
+            .with_errors(listener_refused.clone());
         if let Err(e) = audit_writer.append(&rec) {
             tracing::warn!(error = %e, "failed to write audit record");
         }
         *current_files = new_files;
         *current_hash = new_hash;
-        return Ok(Some(reload_has_schedules));
+        return Ok(ReloadVerdict::Applied {
+            has_schedules: reload_has_schedules,
+            refused: listener_refused,
+        });
     }
 
     // Past the gate: this reload genuinely retires the live manager, so
@@ -4392,7 +5397,7 @@ async fn handle_reload(
                 current_files,
                 pre_hash,
                 list_status_registry,
-                error,
+                credentials_applied(error.to_string()),
             );
         }
     }
@@ -4440,6 +5445,10 @@ async fn handle_reload(
             }
         });
     }
+    #[cfg(test)]
+    if let Ok(Some(hook)) = RELOAD_WORKER_HOOK.try_with(|hook| hook.borrow_mut().take()) {
+        mgr.set_worker_hook_for_test(hook);
+    }
     // Keep the tight client for this foreground reload refresh. It runs via
     // the same owned blocking worker as controller refreshes, so parsing and
     // shard work never monopolize the signal-loop runtime thread.
@@ -4454,7 +5463,7 @@ async fn handle_reload(
                     current_files,
                     pre_hash,
                     list_status_registry,
-                    error,
+                    credentials_applied(error.to_string()),
                 );
             }
             // Config consumers have changed and the old manager is gone.
@@ -4466,9 +5475,9 @@ async fn handle_reload(
                 .with_files(new_files.iter())
                 .with_pre_hash(pre_hash)
                 .with_post_hash(None)
-                .with_errors([format!(
+                .with_errors([credentials_applied(format!(
                     "replacement list worker failed; config partially applied, daemon stopping; attempted config hash {new_hash:?}: {error}"
-                )]);
+                ))]);
             if let Err(write_error) = audit_writer.append(&rec) {
                 tracing::error!(%write_error, "failed to append fatal reload audit");
             }
@@ -4500,7 +5509,7 @@ async fn handle_reload(
                 current_files,
                 pre_hash,
                 list_status_registry,
-                error,
+                credentials_applied(error.to_string()),
             );
         }
         list_cmd_tx_swap.store(Arc::new(ListManagerEndpoint::Transitioning));
@@ -4525,6 +5534,11 @@ async fn handle_reload(
         }
         mgr.set_notification_channel(notification_tx.clone());
         mgr.set_status_persistence_path(list_stats_path(config_path));
+    }
+    // The new bits are live on both paths: a prepared node corpus was just
+    // installed, and a plain rebuild published into the live filter.
+    if let Some(runtime) = runtime_reload {
+        runtime.list_labels.store(new_list_labels);
     }
     // The previous controller is retired on both paths, so this generation
     // now owns the retry state IPC reads and the ledgers on disk.
@@ -4551,10 +5565,11 @@ async fn handle_reload(
     // above cannot pair new bits with masks from ProfileResolver. The resolver
     // swap below changes client-to-profile selection only after all other
     // reloadable consumers are ready.
-    install_runtime_reload(
+    let listener_refused = install_runtime_reload(
         runtime_reload,
         &mut prepared_upstream,
         &prepared_acl,
+        &mut prepared_listener,
         stats,
         security,
         config,
@@ -4564,6 +5579,7 @@ async fn handle_reload(
     )
     .await;
     publish_active_policy(profiles, config, compiled, identity, cluster_state);
+    last_good::refresh(config_path, policy_snapshot, list_status_registry).await;
     #[cfg(feature = "cluster")]
     install_cluster_policy(cluster_state, prepared_cluster);
     #[cfg(feature = "cluster")]
@@ -4604,13 +5620,17 @@ async fn handle_reload(
         .with_uid(invoker_uid)
         .with_files(new_files.iter())
         .with_pre_hash(pre_hash)
-        .with_post_hash(new_hash.clone());
+        .with_post_hash(new_hash.clone())
+        .with_errors(listener_refused.clone());
     if let Err(e) = audit_writer.append(&rec) {
         tracing::warn!(error = %e, "failed to write audit record");
     }
     *current_files = new_files;
     *current_hash = new_hash;
-    Ok(Some(reload_has_schedules))
+    Ok(ReloadVerdict::Applied {
+        has_schedules: reload_has_schedules,
+        refused: listener_refused,
+    })
 }
 
 /// Start a `QueryLog` writer task and attach it to the
@@ -4890,6 +5910,26 @@ fn log_empty_profile_lists_warning(config: &crate::config::schema::ConfigV1) {
             );
         }
     }
+}
+
+/// Bit → label for each source bit: its catalog id, else the URL stem.
+/// Built at boot and by each reload, since a removed list shifts every
+/// later bit.
+fn build_list_labels(catalog: &Catalog, bits: &SourceBitMap) -> Vec<Option<String>> {
+    let mut labels = vec![None; 64];
+    for (url, bit) in bits.iter_urls() {
+        if let Some(slot) = labels.get_mut(bit as usize) {
+            *slot = Some(
+                catalog
+                    .entries()
+                    .iter()
+                    .find(|e| e.url == url)
+                    .map(|e| e.id())
+                    .unwrap_or_else(|| url_stem_fallback(url)),
+            );
+        }
+    }
+    labels
 }
 
 /// Last-chance label for a Tier 1 source bit
@@ -5282,12 +6322,12 @@ mod activation_tests {
         let request = request();
         let expected = identity("revision-a", "hash-a");
         assert_eq!(
-            classify_activation(&request, Some(expected.clone()), Ok(true)),
+            classify_activation(&request, Some(expected.clone()), Ok(None)),
             ActivationResult::Applied(expected.clone())
         );
         let newer = identity("revision-b", "hash-a");
         assert_eq!(
-            classify_activation(&request, Some(newer.clone()), Ok(true)),
+            classify_activation(&request, Some(newer.clone()), Ok(None)),
             ActivationResult::Superseded {
                 active: newer,
                 superseding_operation_id: None,
@@ -5299,18 +6339,50 @@ mod activation_tests {
             Some(identity("revision-a", "different-hash")),
         ] {
             assert!(matches!(
-                classify_activation(&request, active, Ok(true)),
+                classify_activation(&request, active, Ok(None)),
                 ActivationResult::Unknown { .. }
             ));
         }
-        assert!(matches!(
-            classify_activation(&request, Some(expected.clone()), Ok(false)),
-            ActivationResult::Rejected { .. }
-        ));
+        assert_eq!(
+            classify_activation(
+                &request,
+                Some(expected.clone()),
+                Ok(Some("cannot read /etc/purge-warden/x.toml: denied\x1b[2J")),
+            ),
+            ActivationResult::Rejected {
+                active: Some(expected.clone()),
+                reason: "cannot read (path) denied\u{FFFD}[2J".into(),
+            }
+        );
         assert!(matches!(
             classify_activation(&request, Some(expected), Err("worker failed".into())),
             ActivationResult::Unknown { .. }
         ));
+    }
+
+    /// A refused activation carries the reload's own reason, cut and
+    /// without paths, as the IPC reply does; so does an unknown outcome.
+    #[test]
+    fn a_refused_activation_carries_the_cut_reload_reason() {
+        let request = request();
+        let long = "x".repeat(600);
+        let ActivationResult::Rejected { reason, .. } =
+            classify_activation(&request, None, Ok(Some(long.as_str())))
+        else {
+            panic!("a refused reload must be Rejected");
+        };
+        assert_eq!(reason.chars().count(), 512);
+        assert_eq!(
+            classify_activation(
+                &request,
+                None,
+                Err("worker failed at /var/lib/purge-warden/x: denied".into()),
+            ),
+            ActivationResult::Unknown {
+                active: None,
+                reason: "worker failed at (path) denied".into(),
+            }
+        );
     }
 
     #[tokio::test]
@@ -5396,6 +6468,561 @@ mod activation_tests {
             count, 2,
             "boot emits once, its quiet capture does not duplicate it, and reload emits once"
         );
+    }
+
+    /// A tree that serves, and a copy taken from it.
+    async fn policy_with_copy(root: &Path) -> (PathBuf, PathBuf) {
+        let (master, pack) = disk_policy(root);
+        let mut captured = capture_operator_policy(
+            &master,
+            "daemon-test",
+            &candidate_runtime(),
+            AuditWarningEmission::Quiet,
+        )
+        .unwrap();
+        last_good::refresh(&master, captured.policy_snapshot.take(), None).await;
+        (master, pack)
+    }
+
+    fn now() -> time::OffsetDateTime {
+        time::OffsetDateTime::now_utc()
+    }
+
+    #[tokio::test]
+    async fn a_tree_that_does_not_load_boots_on_the_copy() {
+        for damage in [
+            "missing pack",
+            "syntax error",
+            "unreadable pack",
+            "no master",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (master, pack) = policy_with_copy(root.path()).await;
+            let revision = last_good::read_copy(&master).unwrap().unwrap().revision;
+            match damage {
+                "missing pack" => std::fs::remove_file(&pack).unwrap(),
+                "syntax error" => std::fs::write(&master, "[server\n").unwrap(),
+                "unreadable pack" => {
+                    std::fs::remove_file(&pack).unwrap();
+                    std::fs::create_dir(&pack).unwrap();
+                }
+                _ => std::fs::remove_file(&master).unwrap(),
+            }
+            let (loaded, boot) = load_boot_config(&master, now()).expect(damage);
+            let boot = boot.expect(damage);
+            assert_eq!(boot.revision, revision.to_string(), "{damage}");
+            assert!(!boot.first_error.is_empty(), "{damage}");
+            assert!(!loaded.pack_bodies.is_empty(), "{damage}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tree_that_loads_never_reads_the_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let (master, _pack) = policy_with_copy(root.path()).await;
+        // A copy that would refuse the boot if anything read it.
+        let members = last_good::read_copy(&master).unwrap().unwrap();
+        let state = crate::config::state_dir::for_config_parent(root.path());
+        std::fs::write(state.join("last-good/current/manifest.json"), "not json").unwrap();
+        drop(members);
+        let (_, boot) = load_boot_config(&master, now()).unwrap();
+        assert!(boot.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_fails_its_digest_keeps_the_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        let (master, pack) = policy_with_copy(root.path()).await;
+        let state = crate::config::state_dir::for_config_parent(root.path());
+        let relative = pack.strip_prefix(root.path()).unwrap();
+        std::fs::write(
+            state.join("last-good/current/members").join(relative),
+            "||tampered.example.test^\n",
+        )
+        .unwrap();
+        std::fs::remove_file(&pack).unwrap();
+        let message = format!("{:#}", load_boot_config(&master, now()).unwrap_err());
+        assert!(
+            message.contains("the daemon does not start until the config loads"),
+            "{message}"
+        );
+        assert!(
+            message.contains("no last good copy was usable: "),
+            "{message}"
+        );
+        assert!(!message.contains("no copy exists"), "{message}");
+        assert!(message.contains("`warden config lint`"), "{message}");
+    }
+
+    #[test]
+    fn with_no_copy_the_refusal_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        let (master, pack) = disk_policy(root.path());
+        std::fs::remove_file(&pack).unwrap();
+        let message = format!("{:#}", load_boot_config(&master, now()).unwrap_err());
+        assert!(
+            message.contains("no last good copy was usable: no copy exists"),
+            "{message}"
+        );
+        assert!(message.contains("serves no DNS"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn the_capture_of_a_copy_boot_cannot_refresh_or_publish() {
+        let root = tempfile::tempdir().unwrap();
+        let (master, pack) = policy_with_copy(root.path()).await;
+        let revision = last_good::read_copy(&master).unwrap().unwrap().revision;
+        std::fs::remove_file(&pack).unwrap();
+        let captured = capture_copy_policy(&master, "daemon-test", &candidate_runtime()).unwrap();
+        assert!(captured.policy_snapshot.is_none());
+        #[cfg(feature = "cluster")]
+        assert!(captured.cluster_snapshot.is_none());
+        assert_eq!(captured.identity.config_revision, revision.to_string());
+        assert!(captured.audit_hash.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_admission_of_a_copy_boot_keeps_the_overrides_and_nothing_else() {
+        let root = tempfile::tempdir().unwrap();
+        let (master, pack) = policy_with_copy(root.path()).await;
+        std::fs::remove_file(&pack).unwrap();
+        let (loaded, boot) = load_boot_config(&master, now()).unwrap();
+        let boot = boot.unwrap();
+        let attestation = RuntimeCapabilityAttestation::LastKnownGoodCopy(&boot);
+        let capture = || capture_copy_policy(&master, "daemon-test", &candidate_runtime()).unwrap();
+
+        let mut config = loaded.config.validation_projection().unwrap();
+        config.server.listen = "127.0.0.1:15399".parse().unwrap();
+        assert!(admit_boot_capture(Some(capture()), &config, attestation)
+            .unwrap()
+            .is_some());
+
+        config.server.tcp_timeout_secs += 1;
+        assert!(admit_boot_capture(Some(capture()), &config, attestation).is_err());
+        assert!(admit_boot_capture(None, &config, attestation).is_err());
+    }
+
+    #[test]
+    fn the_writer_of_the_degraded_state_says_what_the_surfaces_show() {
+        let boot = LastGoodBoot {
+            first_error: "parse error:\n  | [server\x1b]0;x\x07\n".into(),
+            revision: "abc".into(),
+            refreshed_at: 1_700_000_000,
+        };
+        let registry = ListStatusRegistry::new(&[]);
+        boot.announce(registry.health());
+
+        let inputs = crate::health::read_inputs(
+            Some(&registry),
+            &FilterEngine::new(),
+            None,
+            None,
+            #[cfg(feature = "cluster")]
+            None,
+        );
+        assert!(inputs.serving_last_known_good);
+        let health = crate::health::evaluate(inputs).naming_the_copy(Some(&registry));
+        assert_eq!(
+            health.last_known_good().unwrap(),
+            format!(
+                "degraded: the config on disk does not load (parse error: | [server{}); \
+                 serving the last good revision abc from 2023-11-14T22:13:20Z",
+                crate::tui::text::terminal_safe("\x1b]0;x\x07")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_degraded_line_keeps_the_position_of_a_syntax_error_and_not_the_quoted_line() {
+        let root = tempfile::tempdir().unwrap();
+        let (master, _pack) = policy_with_copy(root.path()).await;
+        std::fs::write(
+            &master,
+            "schema_version = 5\nnote = \"marker-value\" oops\n",
+        )
+        .unwrap();
+        let (_, boot) = load_boot_config(&master, now()).unwrap();
+        let boot = boot.unwrap();
+
+        // The audit Boot record and the journal take this line as it is.
+        let line = boot.degraded_line();
+        assert!(line.contains("at line 2, column"), "{line}");
+        assert!(!line.contains("marker-value"), "{line}");
+
+        let registry = ListStatusRegistry::new(&[]);
+        boot.announce(registry.health());
+        let inputs = crate::health::read_inputs(
+            Some(&registry),
+            &FilterEngine::new(),
+            None,
+            None,
+            #[cfg(feature = "cluster")]
+            None,
+        );
+        let health = crate::health::evaluate(inputs).naming_the_copy(Some(&registry));
+        assert_eq!(health.last_known_good().unwrap(), line);
+    }
+
+    #[cfg(feature = "cluster")]
+    const PRIMARY_NODE: &str = "22222222-2222-4222-8222-222222222222";
+    #[cfg(feature = "cluster")]
+    const LEGACY_PRIMARY: &str = "enabled = true\ntoken_hash = \"fixture-token-hash\"\n";
+
+    #[cfg(feature = "cluster")]
+    fn modern_cluster(role_lines: &str) -> String {
+        format!(
+            "enabled = true\n{role_lines}membership_version = 1\n\
+             cluster_id = \"11111111-1111-4111-8111-111111111111\"\n\
+             primary_node_id = \"{PRIMARY_NODE}\"\n\
+             primary_cert_fingerprint = \"{}\"\n",
+            "a".repeat(64)
+        )
+    }
+
+    /// A tree with this `[cluster]` section and a copy of it, whose pack is
+    /// then deleted so that only the copy admits. Returns the copy's revision.
+    #[cfg(feature = "cluster")]
+    async fn clustered_tree(root: &Path, node: &str, cluster: &str) -> (PathBuf, String) {
+        let (master, pack) = disk_policy(root);
+        let mut tree: toml::Table = std::fs::read_to_string(&master).unwrap().parse().unwrap();
+        tree.insert(
+            "node".into(),
+            format!("id = \"{node}\"")
+                .parse::<toml::Table>()
+                .unwrap()
+                .into(),
+        );
+        tree.insert(
+            "cluster".into(),
+            cluster.parse::<toml::Table>().unwrap().into(),
+        );
+        std::fs::write(&master, toml::to_string(&tree).unwrap()).unwrap();
+        let mut captured = capture_operator_policy(
+            &master,
+            "daemon-test",
+            &candidate_runtime(),
+            AuditWarningEmission::Quiet,
+        )
+        .unwrap();
+        last_good::refresh(&master, captured.policy_snapshot.take(), None).await;
+        let revision = last_good::read_copy(&master).unwrap().unwrap().revision;
+        std::fs::remove_file(&pack).unwrap();
+        (master, revision.to_string())
+    }
+
+    #[cfg(feature = "cluster")]
+    fn roster_with_peer(master: &Path, revoked: bool) {
+        use crate::cluster::membership::{self, MembershipStore, SecretString};
+
+        let guard = crate::config::write_lock::acquire_for_migration(master).unwrap();
+        let mut roster = MembershipStore::initialize(
+            &guard,
+            &membership::random_id(),
+            PRIMARY_NODE,
+            &"a".repeat(64),
+        )
+        .unwrap();
+        let now = membership::now().unwrap();
+        let invite = roster.invite(now).unwrap();
+        let peer = membership::random_id();
+        let credential = SecretString(crate::auth::token::generate_token().0);
+        roster
+            .enroll(&invite.secret, &peer, "peer", &credential, now)
+            .unwrap();
+        if revoked {
+            roster.revoke(&peer).unwrap();
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    fn publish(master: &Path, revision: &str) {
+        use crate::cluster::publication::{PublicationCandidate, PublicationStore};
+        use sha2::{Digest, Sha256};
+
+        let guard = crate::config::write_lock::acquire_for_migration(master).unwrap();
+        let mut store = PublicationStore::open(&guard).unwrap();
+        let manifest = revision.as_bytes().to_vec();
+        let reservation = store
+            .reserve(|_, _| {
+                Ok(PublicationCandidate {
+                    artifact_hash: hex::encode(Sha256::digest(&manifest)),
+                    config_revision: revision.to_owned(),
+                    manifest: manifest.clone(),
+                    objects: BTreeMap::from([(
+                        hex::encode(Sha256::digest(b"object")),
+                        Arc::from(&b"object"[..]),
+                    )]),
+                })
+            })
+            .unwrap();
+        store.commit(&reservation, "receipt").unwrap();
+    }
+
+    #[cfg(feature = "cluster")]
+    fn boots_on_the_copy(master: &Path) -> Result<(), String> {
+        load_boot_config(master, now())
+            .map(|(_, boot)| assert!(boot.is_some()))
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn a_secondary_never_boots_on_the_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let cluster = modern_cluster("role = \"secondary\"\npeer = \"https://192.0.2.1\"\n");
+        let node = "33333333-3333-4333-8333-333333333333";
+        let (master, revision) = clustered_tree(root.path(), node, &cluster).await;
+        publish(&master, &revision);
+        let refusal = boots_on_the_copy(&master).unwrap_err();
+        assert!(
+            refusal.contains("no last good copy was usable: a secondary never boots on a copy"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("serves no DNS"), "{refusal}");
+    }
+
+    /// A copy older than the join shows no secondary, so the marks a join
+    /// leaves on disk decide.
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn a_node_that_joined_after_the_copy_never_boots_on_it() {
+        use crate::cluster::{membership, secret};
+
+        const STANDALONE: &str = "enabled = false\n";
+        let primary = modern_cluster("");
+        for (cluster, shared_token) in [
+            (STANDALONE, false),
+            (STANDALONE, true),
+            (primary.as_str(), false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (master, revision) = clustered_tree(root.path(), PRIMARY_NODE, cluster).await;
+            if shared_token {
+                secret::save_cluster_token(&master, "shared-token").unwrap();
+            } else {
+                let guard = crate::config::write_lock::acquire_for_migration(&master).unwrap();
+                crate::private_store::PrivateStore::open(&guard, membership::STORE)
+                    .unwrap()
+                    .write("secondary.json", b"{}")
+                    .unwrap();
+            }
+            publish(&master, &revision);
+            let refusal = boots_on_the_copy(&master).unwrap_err();
+            assert!(
+                refusal.contains("a secondary never boots on a copy"),
+                "{cluster}: {refusal}"
+            );
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn a_primary_that_holds_the_shared_token_still_boots_on_the_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let (master, revision) =
+            clustered_tree(root.path(), PRIMARY_NODE, &modern_cluster("")).await;
+        crate::cluster::secret::save_cluster_token(&master, "shared-token").unwrap();
+        roster_with_peer(&master, false);
+        publish(&master, &revision);
+        boots_on_the_copy(&master).unwrap();
+    }
+
+    /// A copy older than `cluster create` shows no cluster, and the roster on
+    /// disk makes this node a primary all the same.
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn a_standalone_copy_takes_the_primary_rule_when_a_roster_exists() {
+        for revoked in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (master, _) = clustered_tree(root.path(), PRIMARY_NODE, "enabled = false\n").await;
+            roster_with_peer(&master, revoked);
+            match boots_on_the_copy(&master) {
+                Ok(()) => assert!(revoked, "a peer stands behind this roster"),
+                Err(refusal) => {
+                    assert!(!revoked, "{refusal}");
+                    assert!(refusal.contains("no published revision"), "{refusal}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn a_primary_without_peers_boots_with_nothing_published() {
+        for (revoked, why) in [(false, "empty roster"), (true, "revoked peer")] {
+            let root = tempfile::tempdir().unwrap();
+            let (master, _) = clustered_tree(root.path(), PRIMARY_NODE, &modern_cluster("")).await;
+            if revoked {
+                roster_with_peer(&master, true);
+            } else {
+                let guard = crate::config::write_lock::acquire_for_migration(&master).unwrap();
+                crate::cluster::membership::MembershipStore::initialize(
+                    &guard,
+                    &crate::cluster::membership::random_id(),
+                    PRIMARY_NODE,
+                    &"a".repeat(64),
+                )
+                .unwrap();
+            }
+            boots_on_the_copy(&master).expect(why);
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn a_primary_with_peers_boots_only_on_the_last_published_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let (master, revision) =
+            clustered_tree(root.path(), PRIMARY_NODE, &modern_cluster("")).await;
+        roster_with_peer(&master, false);
+
+        let refusal = boots_on_the_copy(&master).unwrap_err();
+        assert!(refusal.contains("no published revision"), "{refusal}");
+
+        publish(&master, &"b".repeat(64));
+        let refusal = boots_on_the_copy(&master).unwrap_err();
+        assert!(
+            refusal.contains("is not the last published revision"),
+            "{refusal}"
+        );
+
+        publish(&master, &revision);
+        boots_on_the_copy(&master).unwrap();
+    }
+
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn a_primary_that_cannot_show_a_roster_counts_as_one_with_peers() {
+        for cluster in [modern_cluster(""), LEGACY_PRIMARY.to_owned()] {
+            let root = tempfile::tempdir().unwrap();
+            let (master, revision) = clustered_tree(root.path(), PRIMARY_NODE, &cluster).await;
+            let refusal = boots_on_the_copy(&master).unwrap_err();
+            assert!(refusal.contains("no published revision"), "{refusal}");
+            publish(&master, &revision);
+            boots_on_the_copy(&master).unwrap();
+        }
+    }
+
+    /// The cluster rule compares the copy's revision with a published
+    /// `config_revision`: the two must be one value for one tree.
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn the_copy_revision_is_the_revision_a_publication_records() {
+        let root = tempfile::tempdir().unwrap();
+        let (master, _pack) = disk_policy(root.path());
+        let mut captured = capture_operator_policy(
+            &master,
+            "daemon-test",
+            &candidate_runtime(),
+            AuditWarningEmission::Quiet,
+        )
+        .unwrap();
+        let published = captured.cluster_snapshot.take().unwrap();
+        last_good::refresh(&master, captured.policy_snapshot.take(), None).await;
+        let copy = last_good::read_copy(&master).unwrap().unwrap();
+        assert_eq!(copy.revision.to_string(), published.config_revision());
+    }
+
+    #[tokio::test]
+    async fn the_copy_holds_the_captured_members_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let (master, pack) = disk_policy(root.path());
+        let secrets = root.path().join("secrets.toml");
+        std::fs::write(&secrets, "").unwrap();
+        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let packs = pack.parent().unwrap();
+        std::fs::write(packs.join("orphan.txt"), "||orphan.example.test^\n").unwrap();
+        std::fs::write(packs.join("notes.bak"), "ignored name").unwrap();
+
+        let mut captured = capture_operator_policy(
+            &master,
+            "daemon-test",
+            &candidate_runtime(),
+            AuditWarningEmission::Quiet,
+        )
+        .unwrap();
+        let captured_pack = std::fs::read(&pack).unwrap();
+        std::fs::write(&pack, "||later.example.test^\n").unwrap();
+        last_good::refresh(&master, captured.policy_snapshot.take(), None).await;
+
+        let copy = last_good::read_copy(&master).unwrap().unwrap();
+        let members: BTreeMap<_, _> = copy
+            .inventory
+            .members()
+            .iter()
+            .map(|member| (member.path().to_path_buf(), member.state().clone()))
+            .collect();
+        assert_eq!(
+            members.keys().collect::<Vec<_>>(),
+            [
+                Path::new("config.toml"),
+                pack.strip_prefix(root.path()).unwrap()
+            ]
+        );
+        assert_eq!(
+            members[pack.strip_prefix(root.path()).unwrap()],
+            crate::config::policy_revision::PolicyMemberState::Present(captured_pack)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_includes_the_secrets_file_never_reaches_the_copy() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        for include in [secrets::SECRETS_FILENAME, "conf.d/linked.toml"] {
+            let root = tempfile::tempdir().unwrap();
+            let (master, _) = disk_policy(root.path());
+            let secrets_path = root.path().join(secrets::SECRETS_FILENAME);
+            std::fs::write(&secrets_path, "").unwrap();
+            std::fs::set_permissions(&secrets_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            std::fs::create_dir(root.path().join("conf.d")).unwrap();
+            symlink("../secrets.toml", root.path().join("conf.d/linked.toml")).unwrap();
+            let mut config: toml::Table =
+                std::fs::read_to_string(&master).unwrap().parse().unwrap();
+            config.insert("includes".into(), vec![include.to_owned()].into());
+            hardened_atomic_write(
+                &master,
+                config.to_string().as_bytes(),
+                AtomicWriteOpts::default(),
+            )
+            .unwrap();
+
+            let mut captured = capture_operator_policy(
+                &master,
+                "daemon-test",
+                &candidate_runtime(),
+                AuditWarningEmission::Quiet,
+            )
+            .unwrap();
+            let snapshot = captured.policy_snapshot.take().unwrap();
+            let members: Vec<_> = snapshot
+                .inventory()
+                .members()
+                .iter()
+                .map(|member| member.path().to_path_buf())
+                .collect();
+            assert!(
+                members.contains(&PathBuf::from(secrets::SECRETS_FILENAME)),
+                "{include}: {members:?}"
+            );
+
+            let registry = Arc::new(ListStatusRegistry::new(&[]));
+            last_good::refresh(&master, Some(snapshot), Some(&registry)).await;
+            assert!(
+                registry
+                    .health()
+                    .copy_refresh_failed
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "{include}"
+            );
+            assert!(
+                last_good::read_copy(&master).unwrap().is_none(),
+                "{include}"
+            );
+        }
     }
 
     #[test]

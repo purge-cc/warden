@@ -9,14 +9,13 @@
 use std::path::Path;
 
 use anyhow::{bail, Context};
-use toml::Value;
 
 use super::audit_emit::{current_uid, persist_cli_mutation_audit};
 use super::format_config_errors;
 use super::ipc_reload;
 use super::target::{
-    read_or_empty_locked, remove_id_keyed, resolve_existing_target_file_locked,
-    resolve_target_file_locked, upsert_id_keyed, write_value_validated_locked, EntityClass,
+    read_or_empty_locked, resolve_existing_target_file_locked, resolve_target_file_locked,
+    write_value_validated_locked, EntityClass,
 };
 use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
 #[cfg(test)]
@@ -25,6 +24,8 @@ use crate::config::loader::{load_config_for_schema_under_guard, load_current_con
 use crate::config::schema::ScheduleTargetType;
 use crate::config::schema::{Group, Id, TARGET_SCHEMA_VERSION_V5};
 use crate::config::write_lock::{acquire_for_write, ConfigWriteLock};
+use crate::policy_write::{GroupOp, PolicyOp};
+use crate::tui::text::terminal_safe;
 
 pub fn run_list(config_path: &Path) -> anyhow::Result<()> {
     let now = time::OffsetDateTime::now_utc();
@@ -48,7 +49,7 @@ pub fn run_list(config_path: &Path) -> anyhow::Result<()> {
         println!(
             "  {id} \"{name}\" profile={prof} priority={pri} devices={devs}",
             id = g.id.as_str(),
-            name = g.display_name,
+            name = terminal_safe(&g.display_name),
             prof = g.profile.as_str(),
             pri = g.priority,
         );
@@ -76,7 +77,7 @@ fn render_group_detail(g: &Group) -> String {
     let mut out = String::new();
 
     let _ = writeln!(out, "id:           {}", g.id.as_str());
-    let _ = writeln!(out, "display_name: {}", g.display_name);
+    let _ = writeln!(out, "display_name: {}", terminal_safe(&g.display_name));
     let _ = writeln!(out, "profile:      {}", g.profile.as_str());
     let _ = writeln!(out, "priority:     {}", g.priority);
     if g.devices.is_empty() {
@@ -146,17 +147,11 @@ fn validate_group_refs(
         );
     }
     if !loaded.config.profiles.contains_key(profile) {
-        bail!(
-            "profile \"{profile}\" is not defined. Create it first with `warden profile add \
-             {profile} ...`."
-        );
+        bail!("{}", profile_not_defined(profile));
     }
     for d in devices {
         if !loaded.config.devices.iter().any(|x| x.id.as_str() == d) {
-            bail!(
-                "device \"{d}\" is not defined. Add it first with `warden device add {d} \
-                 --ip <ip>` (or drop it from --devices)."
-            );
+            bail!("{}", device_not_defined(d));
         }
     }
     Ok(())
@@ -213,26 +208,18 @@ pub(crate) fn add_inner_locked(
             .map_err(format_config_errors)?;
     validate_group_refs(&loaded, id, profile, devices)?;
 
-    let mut tbl = toml::map::Map::new();
-    tbl.insert("id".into(), Value::String(id.to_string()));
-    tbl.insert(
-        "display_name".into(),
-        Value::String(display_name.unwrap_or(id).to_string()),
-    );
-    tbl.insert("profile".into(), Value::String(profile.to_string()));
-    if let Some(p) = priority {
-        tbl.insert("priority".into(), Value::Integer(p as i64));
-    }
-    if !devices.is_empty() {
-        tbl.insert(
-            "devices".into(),
-            Value::Array(devices.iter().map(|d| Value::String(d.clone())).collect()),
-        );
-    }
-    // `tags` is deliberately NOT written here: it is a delta primitive owned
-    // by `entity_tags::TagEntity::Group`, and `apply_group_field` refuses it
-    // too. A new group starts with no tags; the caller adds them as a second
-    // write.
+    let op = GroupOp::Add {
+        id: id.to_string(),
+        display_name: display_name.map(str::to_string),
+        profile: profile.to_string(),
+        priority,
+        devices: devices.to_vec(),
+    };
+
+    // The checks a plan runs, so the CLI refuses the same text.
+    PolicyOp::Group(op.clone())
+        .validate()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
 
     let target_path = resolve_target_file_locked(guard, config_path, EntityClass::Groups, into)?;
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
@@ -241,12 +228,7 @@ pub(crate) fn add_inner_locked(
     // the day this verb stops refusing an existing id the replace would reset
     // every field the builder omits. Refusing here means nothing reaches disk.
     anyhow::ensure!(
-        upsert_id_keyed(
-            &mut doc,
-            EntityClass::Groups.toml_key(),
-            id,
-            Value::Table(tbl),
-        )?,
+        op.stage(&mut doc)?,
         "group \"{id}\" appeared in {} between the duplicate check and the write; \
          nothing was changed",
         target_path.display()
@@ -299,16 +281,21 @@ pub(crate) fn set_fields_inner_locked(
     let target_path =
         resolve_existing_target_file_locked(guard, config_path, EntityClass::Groups, id, into)?;
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
-    let entry =
-        find_id_entry_mut(&mut doc, EntityClass::Groups.toml_key(), id)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "group \"{id}\" not found in {}. Use `--into <file>` to target a different \
-                 include.",
-                target_path.display()
-            )
-        })?;
     for (field, value) in fields {
-        apply_group_field(entry, field, value)?;
+        let op = GroupOp::Set {
+            id: id.to_string(),
+            field: (*field).to_string(),
+            value: (*value).to_string(),
+        };
+        PolicyOp::Group(op.clone())
+            .validate()
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        anyhow::ensure!(
+            op.stage(&mut doc)?,
+            "group \"{id}\" not found in {}. Use `--into <file>` to target a different \
+             include.",
+            target_path.display()
+        );
     }
     write_value_validated_locked(guard, config_path, &target_path, &doc)?;
 
@@ -333,6 +320,42 @@ pub(crate) fn set_fields_inner_locked(
         fields: fields.iter().map(|(f, _)| (*f).to_string()).collect(),
         target_path,
     })
+}
+
+/// The refusal of a group add on a profile that is not defined. A plan
+/// gives the same words, so they name no CLI verb.
+pub(crate) fn profile_not_defined(profile: &str) -> String {
+    format!("profile \"{profile}\" is not defined. Create it first.")
+}
+
+/// The refusal of a group add that lists a device that is not defined.
+pub(crate) fn device_not_defined(device: &str) -> String {
+    format!(
+        "device \"{device}\" is not defined. Add the device first, or leave it out of the \
+         group's devices."
+    )
+}
+
+/// The refusal of a group remove while devices name the group in their own
+/// groups field. A plan gives the same words, so they name no CLI verb.
+pub(crate) fn named_by_devices(id: &str, devices: &[impl AsRef<str>]) -> String {
+    let devices: Vec<&str> = devices.iter().map(AsRef::as_ref).collect();
+    format!(
+        "group \"{id}\" still appears in the groups field of device(s): {}. Remove the group \
+         from each of those devices first (a device update that leaves it).",
+        devices.join(", ")
+    )
+}
+
+/// The refusal of a group remove while schedules target the group. An
+/// agent cannot change a schedule, so the words say who can.
+pub(crate) fn target_of_schedules(id: &str, schedules: &[impl AsRef<str>]) -> String {
+    let schedules: Vec<&str> = schedules.iter().map(AsRef::as_ref).collect();
+    format!(
+        "group \"{id}\" is still the target of schedule(s): {}. Those schedules must be removed \
+         or retargeted first, which only the operator can do.",
+        schedules.join(", ")
+    )
 }
 
 /// Remove a group. **Sync** — caller owns the post-write reload.
@@ -368,11 +391,7 @@ pub(crate) fn remove_inner_locked(
         .map(|d| d.id.as_str())
         .collect();
     if !refs.is_empty() {
-        bail!(
-            "group \"{id}\" still appears in the groups field of device(s): {}. Remove the \
-             reference first with `warden device set <device> groups <remaining-list>`.",
-            refs.join(", ")
-        );
+        bail!("{}", named_by_devices(id, &refs));
     }
     let sched_refs: Vec<&str> = loaded
         .config
@@ -382,17 +401,14 @@ pub(crate) fn remove_inner_locked(
         .map(|s| s.id.as_str())
         .collect();
     if !sched_refs.is_empty() {
-        bail!(
-            "group \"{id}\" is still the target of schedule(s): {}. Remove them first with \
-             `warden schedule remove <schedule-id>`.",
-            sched_refs.join(", ")
-        );
+        bail!("{}", target_of_schedules(id, &sched_refs));
     }
 
     let target_path =
         resolve_existing_target_file_locked(guard, config_path, EntityClass::Groups, id, into)?;
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
-    if !remove_id_keyed(&mut doc, EntityClass::Groups.toml_key(), id)? {
+    let op = GroupOp::Remove { id: id.to_string() };
+    if !op.stage(&mut doc)? {
         return Ok(None);
     }
     write_value_validated_locked(guard, config_path, &target_path, &doc)?;
@@ -481,68 +497,6 @@ pub async fn run_remove(
     let outcome = ipc_reload::attempt_reload(socket_path).await;
     ipc_reload::report_reload_outcome(&outcome);
     Ok(())
-}
-
-fn apply_group_field(entry: &mut Value, field: &str, value: &str) -> anyhow::Result<()> {
-    let tbl = entry
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("group entry is not a TOML table"))?;
-    match field {
-        "display_name" => {
-            if value.is_empty() {
-                bail!("display_name cannot be empty");
-            }
-            tbl.insert("display_name".into(), Value::String(value.to_string()));
-        }
-        "profile" => {
-            tbl.insert("profile".into(), Value::String(value.to_string()));
-        }
-        "priority" => {
-            let n: i32 = value.parse().map_err(|_| {
-                anyhow::anyhow!("priority must be a signed integer, got \"{value}\"")
-            })?;
-            tbl.insert("priority".into(), Value::Integer(n as i64));
-        }
-        "devices" => {
-            let parts: Vec<Value> = value
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(|s| Value::String(s.to_string()))
-                .collect();
-            if parts.is_empty() {
-                tbl.remove("devices");
-            } else {
-                tbl.insert("devices".into(), Value::Array(parts));
-            }
-        }
-        other => bail!("unknown field: {other}. Valid: display_name, profile, priority, devices"),
-    }
-    Ok(())
-}
-
-fn find_id_entry_mut<'a>(
-    doc: &'a mut Value,
-    key: &str,
-    find_value: &str,
-) -> anyhow::Result<Option<&'a mut Value>> {
-    let table = doc
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("config root is not a TOML table"))?;
-    let Some(array) = table.get_mut(key) else {
-        return Ok(None);
-    };
-    let arr = array
-        .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("`{key}` must be an array of tables"))?;
-    for item in arr.iter_mut() {
-        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-            if id == find_value {
-                return Ok(Some(item));
-            }
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -643,6 +597,35 @@ servers = ["192.0.2.1:53"]
             devices.iter().map(|d| d.as_str()).collect::<Vec<_>>(),
             vec!["hue-1", "hue-2"]
         );
+    }
+
+    /// The CLI refuses a group name that would act on the terminal, as a
+    /// plan does, and writes nothing.
+    #[test]
+    fn a_group_name_with_a_bidi_mark_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = mk_master(&dir);
+        let name = "IoT\u{202e}";
+        let Err(error) = add_inner(&master, "iot", Some(name), "iot", None, &[], None) else {
+            panic!("a bidi name was added");
+        };
+        assert_eq!(
+            error.to_string(),
+            "display_name must be non-empty text without control or bidi characters"
+        );
+        // The refused add wrote nothing, so the same id adds.
+        add_inner(&master, "iot", Some("IoT"), "iot", None, &[], None).expect("add");
+        let Err(error) = set_fields_inner(&master, "iot", &[("display_name", name)], None) else {
+            panic!("a bidi name was set");
+        };
+        assert_eq!(
+            error.to_string(),
+            "value must be text without control or bidi characters"
+        );
+        let now = time::OffsetDateTime::now_utc();
+        let loaded = load_config(&master, now).expect("reload");
+        let group = loaded.config.groups.iter().find(|g| g.id.as_str() == "iot");
+        assert_eq!(group.map(|g| g.display_name.as_str()), Some("IoT"));
     }
 
     /// A `set` must not disturb fields it was not asked about.

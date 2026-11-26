@@ -8,20 +8,22 @@ use std::time::{Duration, Instant};
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA, PTR};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
-use purge_warden::config::schema::{ConfigV5, DeviceV5, Id, ProfileV5};
+use purge_warden::config::schema::{ConfigV5, CustomList, DeviceV5, Id, ProfileV5};
 use purge_warden::operator_rules::{
     BatchRequest, Operation, PageRequest, RuleAction, TransportLimits, CONTRACT_VERSION,
 };
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 
 const TOKEN: &str = "ps_uor8_real_process_test_token";
 const CLI_DOMAIN: &str = "cli-policy.example";
 const REST_DOMAIN: &str = "rest-policy.example";
 const UPSTREAM_A: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 71);
 const UPSTREAM_AAAA: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 71);
+const QUERY_BOUND: u32 = 64;
 
 struct Daemon {
     child: Option<Child>,
@@ -30,6 +32,17 @@ struct Daemon {
 
 impl Daemon {
     fn spawn(fixture: &Fixture) -> Self {
+        // A proxy that hangs up at once fails every HTTPS fetch fast, the
+        // reload's catalog fetch among them, so no test needs the internet.
+        let proxy = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+        let addr = proxy.local_addr().unwrap();
+        std::thread::spawn(move || proxy.incoming().for_each(drop));
+        Self::spawn_with_proxy(fixture, Some(addr))
+    }
+
+    /// `proxy` carries the daemon's HTTPS fetches, the list catalog among
+    /// them.
+    fn spawn_with_proxy(fixture: &Fixture, proxy: Option<SocketAddr>) -> Self {
         let log_path = fixture.root.path().join("daemon.log");
         let log = OpenOptions::new()
             .create(true)
@@ -37,7 +50,14 @@ impl Daemon {
             .open(&log_path)
             .expect("open daemon log");
         let stderr = log.try_clone().expect("clone daemon log");
-        let child = Command::new(env!("CARGO_BIN_EXE_warden"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_warden"));
+        if let Some(proxy) = proxy {
+            command
+                .env("HTTPS_PROXY", format!("http://{proxy}"))
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy");
+        }
+        let child = command
             .arg("--config")
             .arg(&fixture.config)
             .arg("--pid-file")
@@ -166,6 +186,7 @@ impl Fixture {
         target.server.log_level = "warn".into();
         target.server.default_profile = Some(household.clone());
         target.server.enforce_device_mac = false;
+        target.server.max_in_flight_queries = QUERY_BOUND;
         target.upstream.servers = vec![upstream_addr.to_string()];
         target.upstream.timeout_ms = 1_000;
         target.socket.path = socket.clone();
@@ -216,21 +237,42 @@ impl Fixture {
 }
 
 fn free_tcp_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("reserve TCP port")
-        .local_addr()
-        .unwrap()
+    pick_port(false)
+}
+
+// Test ports sit below the ephemeral range: a port inside it can be taken by any
+// socket bound to port 0 between this check and the daemon's own bind. DNS and API
+// ports share one counter, so one binary never hands out a port twice.
+fn pick_port(udp_too: bool) -> SocketAddr {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const LOW: u32 = 20_000;
+    // shortcut: a range that starts at or below LOW falls back to LOW..32768, which
+    // overlaps it; choose another span if a test host ever has such a range.
+    let high = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse::<u32>().ok())
+        .filter(|start| *start > LOW)
+        .unwrap_or(32_768);
+    let span = high - LOW;
+    for _ in 0..span {
+        // Spread by pid so binaries that run at the same time start apart.
+        let slot = std::process::id()
+            .wrapping_mul(101)
+            .wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let addr = SocketAddr::from(([127, 0, 0, 1], (LOW + slot % span) as u16));
+        if let Ok(tcp) = TcpListener::bind(addr) {
+            if !udp_too || std::net::UdpSocket::bind(addr).is_ok() {
+                drop(tcp);
+                return addr;
+            }
+        }
+    }
+    panic!("no free test port")
 }
 
 fn free_dns_addr() -> SocketAddr {
-    for _ in 0..32 {
-        let tcp = TcpListener::bind("127.0.0.1:0").expect("reserve DNS TCP port");
-        let addr = tcp.local_addr().unwrap();
-        if std::net::UdpSocket::bind(addr).is_ok() {
-            return addr;
-        }
-    }
-    panic!("could not find a port free for both UDP and TCP");
+    pick_port(true)
 }
 
 fn assert_cli_receipt(output: &Output) -> Value {
@@ -285,18 +327,22 @@ async fn spawn_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     (addr, task)
 }
 
-async fn dns_query(addr: SocketAddr, domain: &str, record_type: RecordType) -> Message {
-    let socket = UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("bind DNS client");
+fn dns_request(domain: &str, record_type: RecordType) -> Vec<u8> {
     let mut request = Message::new(0x8a17, MessageType::Query, OpCode::Query);
     request.metadata.recursion_desired = true;
     request.add_query(hickory_proto::op::Query::query(
         Name::from_ascii(domain).unwrap(),
         record_type,
     ));
+    request.to_vec().unwrap()
+}
+
+async fn dns_query(addr: SocketAddr, domain: &str, record_type: RecordType) -> Message {
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind DNS client");
     socket
-        .send_to(&request.to_vec().unwrap(), addr)
+        .send_to(&dns_request(domain, record_type), addr)
         .await
         .expect("send DNS query");
     let mut buf = [0_u8; 4096];
@@ -305,6 +351,27 @@ async fn dns_query(addr: SocketAddr, domain: &str, record_type: RecordType) -> M
         .expect("DNS response timeout")
         .expect("receive DNS response");
     Message::from_vec(&buf[..length]).expect("parse DNS response")
+}
+
+/// One DNS message over TCP: a two-byte length, then the message.
+async fn dns_query_over_tcp(addr: SocketAddr, domain: &str, record_type: RecordType) -> Message {
+    let exchange = async {
+        let mut stream = TcpStream::connect(addr).await.expect("connect over TCP");
+        let request = dns_request(domain, record_type);
+        let length = u16::try_from(request.len()).unwrap().to_be_bytes();
+        stream.write_all(&length).await.expect("send length");
+        stream.write_all(&request).await.expect("send DNS query");
+
+        let mut length = [0_u8; 2];
+        stream.read_exact(&mut length).await.expect("read length");
+        let mut reply = vec![0_u8; usize::from(u16::from_be_bytes(length))];
+        stream.read_exact(&mut reply).await.expect("read answer");
+        reply
+    };
+    let reply = tokio::time::timeout(Duration::from_secs(2), exchange)
+        .await
+        .expect("DNS response timeout");
+    Message::from_vec(&reply).expect("parse DNS response")
 }
 
 fn assert_answer(message: &Message, expected: RData) {
@@ -366,6 +433,58 @@ async fn wait_for_active(client: &reqwest::Client, base: &str, location: &str) -
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_list_daemon_answers_healthz_200_once_ready() {
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let mut daemon = Daemon::spawn(&fixture);
+    daemon.wait_ready(&fixture).await;
+
+    let response = reqwest::get(format!("http://{}/healthz", fixture.api_addr))
+        .await
+        .expect("query /healthz");
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::OK,
+        "log:\n{}",
+        daemon.log()
+    );
+
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_over_tcp_is_answered_through_the_daemon() {
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let mut daemon = Daemon::spawn(&fixture);
+    daemon.wait_ready(&fixture).await;
+
+    let reply = dns_query_over_tcp(fixture.dns_addr, "tcp-path.example", RecordType::A).await;
+    assert_answer(&reply, RData::A(A(UPSTREAM_A)));
+
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_configured_query_bound_reaches_the_running_daemon() {
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let mut daemon = Daemon::spawn(&fixture);
+    daemon.wait_ready(&fixture).await;
+
+    let output = fixture.cli(&["status", "--json"]);
+    let status: Value = serde_json::from_slice(&output.stdout).expect("parse status JSON");
+    assert_eq!(status["dns_load"]["in_flight_limit"], QUERY_BOUND);
+    assert_eq!(status["dns_load"]["upstream_limit"], QUERY_BOUND / 2);
+    assert_eq!(status["dns_load"]["dropped_at_socket"], 0);
+
+    daemon.stop().await;
+    upstream_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -509,6 +628,35 @@ async fn real_daemon_cli_rest_reload_dns_and_restart_round_trip() {
     upstream_task.abort();
 }
 
+/// `warden reload` reports the daemon's verdict: a change the running
+/// daemon refuses fails with the daemon's reason, and the next reload of
+/// the boot config succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_reports_a_refused_config_and_the_next_reload_applies() {
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let mut daemon = Daemon::spawn(&fixture);
+    daemon.wait_ready(&fixture).await;
+
+    let boot = std::fs::read(&fixture.config).unwrap();
+    let mut config: ConfigV5 = toml::from_str(std::str::from_utf8(&boot).unwrap()).unwrap();
+    config.cache.max_entries += 1;
+    std::fs::write(&fixture.config, toml::to_string_pretty(&config).unwrap()).unwrap();
+    let refused = fixture.cli(&["reload"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "stderr={stderr}");
+    assert!(
+        stderr.contains("reload requires daemon restart for runtime sections: cache"),
+        "stderr={stderr}"
+    );
+
+    std::fs::write(&fixture.config, &boot).unwrap();
+    assert_cli_ok(&fixture.cli(&["reload"]));
+
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
 fn import_local_while_stopped(fixture: &Fixture, id: &str, domain: &str) {
     let source = fixture.root.path().join(format!("{id}.source.txt"));
     std::fs::write(&source, format!("{domain}\n")).unwrap();
@@ -621,19 +769,577 @@ async fn token_regenerate_rotates_rest_auth_without_restart() {
         .unwrap();
     assert_ne!(new_token, TOKEN);
 
-    // The reload goes through the IPC coalescer. Poll with the old token:
-    // it keeps succeeding until the swap lands, so the failure count stays
-    // at one, far from the auth lockout.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while status(TOKEN.into()).await != StatusCode::UNAUTHORIZED {
-        assert!(
-            Instant::now() < deadline,
-            "REST still accepts the old token after regenerate; log:\n{}",
-            daemon.log()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // The CLI returns once the daemon answers the reload, and the new hash
+    // is live before that answer.
+    assert_eq!(
+        status(TOKEN.into()).await,
+        StatusCode::UNAUTHORIZED,
+        "REST still accepts the old token after regenerate; log:\n{}",
+        daemon.log()
+    );
     assert_eq!(status(new_token).await, StatusCode::OK);
+
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+/// Rewrites the fixture's config with a new API token and returns it.
+fn rotate_token_in_config(fixture: &Fixture, change: impl FnOnce(&mut ConfigV5)) -> String {
+    let token = purge_warden::auth::token::generate_token().0;
+    let mut config: ConfigV5 =
+        toml::from_str(&std::fs::read_to_string(&fixture.config).unwrap()).unwrap();
+    config.api.token_hash = Some(purge_warden::auth::token::hash_token(&token));
+    change(&mut config);
+    std::fs::write(&fixture.config, toml::to_string_pretty(&config).unwrap()).unwrap();
+    token
+}
+
+async fn status_with(fixture: &Fixture, token: &str) -> StatusCode {
+    reqwest::Client::new()
+        .get(format!("http://{}/api/status", fixture.api_addr))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(1))
+        .send()
+        .await
+        .expect("GET /api/status")
+        .status()
+}
+
+/// A rotated token goes live before the catalog fetch, which here never
+/// answers, so the reload is still running while both tokens are probed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotated_token_is_live_while_the_catalog_fetch_holds_the_reload() {
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut daemon = Daemon::spawn_with_proxy(&fixture, Some(proxy.local_addr().unwrap()));
+    daemon.wait_ready(&fixture).await;
+    assert_eq!(status_with(&fixture, TOKEN).await, StatusCode::OK);
+
+    // No source at boot means no fetch before this one.
+    let token = rotate_token_in_config(&fixture, |config| {
+        config.blocklists.push(
+            toml::from_str(
+                "id=\"held\"\ndisplay_name=\"Held\"\nurl=\"https://imported.local/held.txt\"\ntrust=\"local\"\n",
+            )
+            .unwrap(),
+        );
+    });
+    let pid = daemon.child.as_ref().unwrap().id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    let (held, _) = tokio::time::timeout(Duration::from_secs(10), proxy.accept())
+        .await
+        .unwrap_or_else(|_| panic!("no catalog fetch; log:\n{}", daemon.log()))
+        .unwrap();
+
+    let probed = Instant::now();
+    assert_eq!(status_with(&fixture, TOKEN).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status_with(&fixture, &token).await, StatusCode::OK);
+    assert!(probed.elapsed() < Duration::from_secs(1));
+
+    drop((held, proxy));
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+/// A reload refused for a restart-only change keeps the rotated token, says
+/// so, and leaves the refused section alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_refused_after_a_token_change_keeps_the_new_token_and_says_so() {
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let mut daemon = Daemon::spawn(&fixture);
+    daemon.wait_ready(&fixture).await;
+
+    let token = rotate_token_in_config(&fixture, |config| {
+        config.server.log_level = "error".into();
+    });
+    let refused = fixture.cli(&["reload"]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(purge_warden::ipc::errors::RELOAD_NEEDS_RESTART),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(purge_warden::ipc::errors::RELOAD_TOKEN_LIVE),
+        "{stderr}"
+    );
+    assert_eq!(status_with(&fixture, TOKEN).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status_with(&fixture, &token).await, StatusCode::OK);
+
+    // Nothing moves this time, so the next refusal does not claim it.
+    purge_warden::ipc::auth_token::save_token_at(&fixture.xdg.join("purge-warden/token"), &token)
+        .unwrap();
+    let refused = fixture.cli(&["reload"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(purge_warden::ipc::errors::RELOAD_NEEDS_RESTART),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(purge_warden::ipc::errors::RELOAD_TOKEN_LIVE),
+        "{stderr}"
+    );
+
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+async fn wait_socket(fixture: &Fixture, daemon: &Daemon) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !fixture.socket.exists() {
+        assert!(Instant::now() < deadline, "no socket:\n{}", daemon.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// With no reload in between, the retry starts from the config of the boot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_retry_starts_the_api_from_the_config_of_the_boot() {
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let held = TcpListener::bind(fixture.api_addr).unwrap();
+    let mut daemon = Daemon::spawn(&fixture);
+    // The socket comes up before the API, so wait for the failure itself.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !daemon.log().contains("failed to start the API listener") {
+        assert!(Instant::now() < deadline, "no failure:\n{}", daemon.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(35);
+    while std::net::TcpStream::connect(fixture.api_addr).is_err() {
+        assert!(Instant::now() < deadline, "no API:\n{}", daemon.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+/// Mounts one custom list on the default profile and returns its pack. The
+/// socket moves off `./control.sock`, the path of a client with no config.
+fn mount_pack(fixture: &mut Fixture, domain: &str) -> PathBuf {
+    let id = Id::new("local").unwrap();
+    let mut config: ConfigV5 =
+        toml::from_str(&std::fs::read_to_string(&fixture.config).unwrap()).unwrap();
+    config.custom_lists.push(CustomList {
+        id: id.clone(),
+        display_name: String::new(),
+        description: String::new(),
+    });
+    let profile = config.profiles.get_mut("household").unwrap();
+    profile.custom_lists.push(id.clone());
+    config.api.mcp_enabled = true;
+    fixture.socket = fixture.root.path().join("run/control.sock");
+    std::fs::create_dir_all(fixture.socket.parent().unwrap()).unwrap();
+    config.socket.path = fixture.socket.clone();
+    std::fs::write(&fixture.config, toml::to_string_pretty(&config).unwrap()).unwrap();
+    let pack = purge_warden::config::custom_list::pack_path(fixture.root.path(), &id);
+    std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    std::fs::write(&pack, format!("||{domain}^\n")).unwrap();
+    pack
+}
+
+async fn wait_port(addr: SocketAddr, daemon: &Daemon) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while std::net::TcpStream::connect(addr).is_err() {
+        assert!(Instant::now() < deadline, "no {addr}:\n{}", daemon.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Every file below `dir`, with its length.
+fn files_below(dir: &std::path::Path) -> Vec<(PathBuf, u64)> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.map(Result::unwrap) {
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else {
+                files.push((entry.path(), meta.len()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+async fn boot_on_copy(fixture: &Fixture, domain: &str) -> Daemon {
+    let daemon = Daemon::spawn(fixture);
+    wait_port(fixture.dns_addr, &daemon).await;
+    wait_socket(fixture, &daemon).await;
+    wait_blocked(fixture, domain, &daemon).await;
+    daemon
+}
+
+fn assert_serving_the_copy(fixture: &Fixture) {
+    const LINE: &str = "degraded: the config on disk does not load (";
+    let status = fixture.cli(&["status"]);
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert_eq!(status.status.code(), Some(7), "stdout={stdout}");
+    assert!(
+        stdout.contains(&format!("serving_last_known_good: {LINE}"))
+            && stdout.contains("serving the last good revision "),
+        "stdout={stdout}"
+    );
+    if cfg!(feature = "cluster") {
+        let cluster = fixture.cli(&["cluster", "status"]);
+        let stderr = String::from_utf8_lossy(&cluster.stderr);
+        assert_eq!(cluster.status.code(), Some(7), "stderr={stderr}");
+        assert!(stderr.contains(LINE), "stderr={stderr}");
+        let state: Value = serde_json::from_slice(&cluster.stdout).expect("one JSON document");
+        assert_eq!(state["state"], "serving_last_known_good");
+        assert!(state["detail"].as_str().unwrap().contains(LINE));
+    }
+    assert!(
+        std::net::TcpStream::connect(fixture.api_addr).is_err(),
+        "the API must stay closed on the copy"
+    );
+}
+
+/// The config applied, and this process still owes a restart.
+fn assert_restart_due(fixture: &Fixture) {
+    let status = fixture.cli(&["status"]);
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert_eq!(status.status.code(), Some(7), "stdout={stdout}");
+    assert!(
+        stdout.contains("restart_due: ") && stdout.contains("systemctl restart purge-warden"),
+        "stdout={stdout}"
+    );
+    assert!(
+        !stdout.contains("serving_last_known_good"),
+        "stdout={stdout}"
+    );
+}
+
+/// One wrong file must not take DNS down at the next boot. The daemon serves
+/// the last good copy, loudly, with its port closed to a token revoked after
+/// the copy was taken. Rejected reloads leave that as it is, and the reload
+/// of the fixed tree ends it without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_boot_on_the_copy_serves_dns_only_until_a_reload_of_the_fix_applies() {
+    const DOMAIN: &str = "pack-policy.example";
+    const LIST_DOMAIN: &str = "list-policy.example";
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let mut fixture = Fixture::new(upstream_addr);
+    let pack = mount_pack(&mut fixture, DOMAIN);
+    // A list too, so the reload that ends this state has a list manager.
+    purge_warden::lists::catalog::Catalog::fallback()
+        .save_to_disk(&fixture.root.path().join("lists"))
+        .unwrap();
+    import_local_while_stopped(&fixture, "e2e-list", LIST_DOMAIN);
+    let mut daemon = Daemon::spawn(&fixture);
+    daemon.wait_ready(&fixture).await;
+    wait_blocked(&fixture, LIST_DOMAIN, &daemon).await;
+    assert_blocked(&fixture, DOMAIN, RecordType::A).await;
+    daemon.stop().await;
+
+    let new_token = rotate_token_in_config(&fixture, |_| {});
+    let pack_text = std::fs::read(&pack).unwrap();
+    std::fs::remove_file(&pack).unwrap();
+    // The record of a credential the copy does not know survives that boot.
+    let agent_state = fixture
+        .root
+        .path()
+        .join(".warden-agent-state/credentials_state.json");
+    std::fs::create_dir_all(agent_state.parent().unwrap()).unwrap();
+    let saved = r#"{"version":1,"credentials":{"aaaaaaaaaaaa":{}}}"#;
+    std::fs::write(&agent_state, saved).unwrap();
+
+    let mut daemon = boot_on_copy(&fixture, DOMAIN).await;
+    wait_blocked(&fixture, LIST_DOMAIN, &daemon).await;
+    assert_serving_the_copy(&fixture);
+    assert!(daemon.log().contains("degraded: the config on disk"));
+    let audit = std::fs::read_to_string(fixture.root.path().join("audit/audit.log")).unwrap();
+    let boot = audit.lines().last().unwrap();
+    assert!(boot.contains("degraded: the config on disk"), "{boot}");
+    daemon.stop().await;
+    assert_eq!(std::fs::read_to_string(&agent_state).unwrap(), saved);
+
+    // A syntax error quotes its line. The boot says where it is, not what it
+    // holds: the quoted value can be one the operator never meant to log.
+    let good = std::fs::read(&fixture.config).unwrap();
+    let mut broken = b"note = \"quoted-marker\" oops\n".to_vec();
+    broken.extend_from_slice(&good);
+    std::fs::write(&fixture.config, broken).unwrap();
+    let mut daemon = boot_on_copy(&fixture, DOMAIN).await;
+    let status = fixture.cli(&["status"]);
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(stdout.contains("at line 1, column"), "stdout={stdout}");
+    assert!(!stdout.contains("quoted-marker"), "stdout={stdout}");
+    assert!(!daemon.log().contains("quoted-marker"));
+    let audit = std::fs::read_to_string(fixture.root.path().join("audit/audit.log")).unwrap();
+    let boot = audit.lines().last().unwrap();
+    assert!(boot.contains("at line 1, column"), "{boot}");
+    assert!(!audit.contains("quoted-marker"));
+    daemon.stop().await;
+    std::fs::write(&fixture.config, good).unwrap();
+
+    let mut daemon = boot_on_copy(&fixture, DOMAIN).await;
+
+    // The tree still does not load, so nothing reaches the daemon.
+    assert_ne!(fixture.cli(&["reload"]).status.code(), Some(0));
+    assert_serving_the_copy(&fixture);
+
+    // The daemon takes this one and rejects it. Its token stays, as any
+    // reload rejected at this check keeps a rotated token.
+    std::fs::write(&pack, &pack_text).unwrap();
+    let repaired = std::fs::read(&fixture.config).unwrap();
+    let mut config: ConfigV5 = toml::from_str(std::str::from_utf8(&repaired).unwrap()).unwrap();
+    config.cache.max_entries += 1;
+    std::fs::write(&fixture.config, toml::to_string_pretty(&config).unwrap()).unwrap();
+    let refused = fixture.cli(&["reload"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "stderr={stderr}");
+    assert!(
+        stderr.contains("restart for runtime sections: cache"),
+        "{stderr}"
+    );
+    assert_serving_the_copy(&fixture);
+
+    // Nodes stays off for this process, so its reload writes no corpus.
+    let corpus = fixture.root.path().join(".warden-node-corpus");
+    let corpus_files = files_below(&corpus);
+    std::fs::write(&fixture.config, &repaired).unwrap();
+    let applied = fixture.cli(&["reload"]);
+    let stderr = String::from_utf8_lossy(&applied.stderr);
+    assert_eq!(applied.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(
+        stderr.contains("Nodes stay off until a restart"),
+        cfg!(feature = "cluster"),
+        "stderr={stderr}"
+    );
+
+    let status = fixture.cli(&["status"]);
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert_eq!(status.status.code(), Some(0), "stdout={stdout}");
+    assert!(
+        !stdout.contains("serving_last_known_good"),
+        "stdout={stdout}"
+    );
+    assert_eq!(status_with(&fixture, &new_token).await, StatusCode::OK);
+    assert_eq!(status_with(&fixture, TOKEN).await, StatusCode::UNAUTHORIZED);
+    let agent = reqwest::Client::new()
+        .post(format!("http://{}/mcp", fixture.api_addr))
+        .timeout(Duration::from_secs(1))
+        .send()
+        .await
+        .expect("POST /mcp");
+    assert_eq!(agent.status(), StatusCode::UNAUTHORIZED);
+    assert_blocked(&fixture, DOMAIN, RecordType::A).await;
+    wait_blocked(&fixture, LIST_DOMAIN, &daemon).await;
+    assert_eq!(files_below(&corpus), corpus_files);
+
+    // Saves run again, on the credentials of the config that applied.
+    daemon.stop().await;
+    assert_ne!(std::fs::read_to_string(&agent_state).unwrap(), saved);
+    let mut restarted = Daemon::spawn(&fixture);
+    restarted.wait_ready(&fixture).await;
+    assert_eq!(fixture.cli(&["status"]).status.code(), Some(0));
+    restarted.stop().await;
+    upstream_task.abort();
+}
+
+/// The copy of a primary with no peers serves, with no cluster state built
+/// from it: such a boot has no policy snapshot to build one from.
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_primary_without_peers_boots_on_the_copy_with_no_cluster_state() {
+    const DOMAIN: &str = "pack-policy.example";
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let mut fixture = Fixture::new(upstream_addr);
+    let pack = mount_pack(&mut fixture, DOMAIN);
+    let listen = fixture.api_addr.to_string();
+    let args = [
+        "cluster",
+        "create",
+        "--san",
+        "127.0.0.1",
+        "--api-listen",
+        &listen,
+    ];
+    let created = fixture.cli(&args);
+    assert_cli_ok(&created);
+    // The preview comes first; a line with the next step follows it.
+    let mut stdout = serde_json::Deserializer::from_slice(&created.stdout).into_iter::<Value>();
+    let preview = stdout.next().unwrap().unwrap();
+    let preview = preview["id"].as_str().unwrap();
+    assert_cli_ok(&fixture.cli(&["cluster", "apply", "--preview-id", preview]));
+
+    let mut daemon = Daemon::spawn(&fixture);
+    wait_port(fixture.api_addr, &daemon).await;
+    daemon.stop().await;
+
+    let pack_text = std::fs::read(&pack).unwrap();
+    std::fs::remove_file(&pack).unwrap();
+    let mut daemon = boot_on_copy(&fixture, DOMAIN).await;
+    assert_serving_the_copy(&fixture);
+
+    // A SIGHUP has no client to tell. This primary publishes nothing until a
+    // restart, whatever applied the fix and however many reloads follow.
+    std::fs::write(&pack, &pack_text).unwrap();
+    let pid = daemon.child.as_ref().unwrap().id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while String::from_utf8_lossy(&fixture.cli(&["status"]).stdout)
+        .contains("serving_last_known_good")
+    {
+        assert!(Instant::now() < deadline, "no reload:\n{}", daemon.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_restart_due(&fixture);
+    assert!(daemon
+        .log()
+        .contains("Run `systemctl restart purge-warden`"));
+    assert_cli_ok(&fixture.cli(&["reload"]));
+    assert_restart_due(&fixture);
+    daemon.stop().await;
+
+    let mut restarted = Daemon::spawn(&fixture);
+    wait_port(fixture.api_addr, &restarted).await;
+    assert_eq!(fixture.cli(&["status"]).status.code(), Some(0));
+    restarted.stop().await;
+    upstream_task.abort();
+}
+
+/// IP lists do not refresh until a boot on the tree, so a standalone host with
+/// them owes a restart too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_with_ip_lists_owes_a_restart_after_the_copy() {
+    const DOMAIN: &str = "pack-policy.example";
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let mut fixture = Fixture::new(upstream_addr);
+    let pack = mount_pack(&mut fixture, DOMAIN);
+    let text = std::fs::read_to_string(&fixture.config).unwrap();
+    let mut config: ConfigV5 = toml::from_str(&text).unwrap();
+    config.ip_blocklists.enabled = true;
+    std::fs::write(&fixture.config, toml::to_string_pretty(&config).unwrap()).unwrap();
+    let mut daemon = Daemon::spawn(&fixture);
+    daemon.wait_ready(&fixture).await;
+    daemon.stop().await;
+
+    let pack_text = std::fs::read(&pack).unwrap();
+    std::fs::remove_file(&pack).unwrap();
+    let mut daemon = boot_on_copy(&fixture, DOMAIN).await;
+    std::fs::write(&pack, &pack_text).unwrap();
+    assert_cli_ok(&fixture.cli(&["reload"]));
+    assert_restart_due(&fixture);
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+async fn api_not_started(fixture: &Fixture) -> bool {
+    let status = purge_warden::ipc::socket_client::send_command(
+        &fixture.socket,
+        &purge_warden::ipc::protocol::IpcCommand::Status,
+    )
+    .await
+    .unwrap();
+    match status {
+        purge_warden::ipc::protocol::IpcResponse::Status { health, .. } => health
+            .unwrap()
+            .reasons
+            .iter()
+            .any(|reason| reason.code == "api_listener_not_started"),
+        other => panic!("unexpected status: {other:?}"),
+    }
+}
+
+/// A plain/TLS switch on one endpoint stops the old socket before it binds
+/// the new one. With another process on the port by then, neither comes up:
+/// the reload is rejected, the health model says so, and the retry serves the
+/// config of the boot. The request in flight keeps the old listener in its
+/// stop grace after its socket closed; the test takes the port in that window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejected_reload_that_lost_the_socket_says_so_and_the_retry_restores_the_api() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let mut daemon = Daemon::spawn(&fixture);
+    daemon.wait_ready(&fixture).await;
+
+    let mut busy = tokio::net::TcpStream::connect(fixture.api_addr)
+        .await
+        .unwrap();
+    let request = format!(
+        "POST /api/lists/add HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\n\
+         Content-Type: application/json\r\nContent-Length: 64\r\n\r\n",
+        fixture.api_addr
+    );
+    busy.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = [0; 64];
+    let waited = Duration::from_millis(200);
+    let answered = tokio::time::timeout(waited, busy.read(&mut answer)).await;
+    assert!(answered.is_err(), "the body never came, so no answer yet");
+
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert = fixture.root.path().join("api.crt");
+    let key = fixture.root.path().join("api.key");
+    std::fs::write(&cert, certified.cert.pem()).unwrap();
+    std::fs::write(&key, certified.key_pair.serialize_pem()).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut config: ConfigV5 =
+        toml::from_str(&std::fs::read_to_string(&fixture.config).unwrap()).unwrap();
+    config.api.tls_cert = Some(cert);
+    config.api.tls_key = Some(key);
+    std::fs::write(&fixture.config, toml::to_string_pretty(&config).unwrap()).unwrap();
+
+    let pid = daemon.child.as_ref().unwrap().id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let foreign = loop {
+        if let Ok(foreign) = TcpListener::bind(fixture.api_addr) {
+            break foreign;
+        }
+        assert!(Instant::now() < deadline, "no stop:\n{}", daemon.log());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !api_not_started(&fixture).await {
+        assert!(Instant::now() < deadline, "no flag:\n{}", daemon.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    drop(foreign);
+    let deadline = Instant::now() + Duration::from_secs(35);
+    while api_not_started(&fixture).await {
+        assert!(Instant::now() < deadline, "no retry:\n{}", daemon.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Plain HTTP: the old config, not the one the reload was refused.
+    assert_eq!(status_with(&fixture, TOKEN).await, StatusCode::OK);
+
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+/// A reload while the API cannot start applied: `warden reload` exits 0 and
+/// says the API is down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_with_the_api_port_held_succeeds_and_says_so() {
+    let (upstream_addr, upstream_task) = spawn_upstream().await;
+    let fixture = Fixture::new(upstream_addr);
+    let _held = TcpListener::bind(fixture.api_addr).unwrap();
+    let mut daemon = Daemon::spawn(&fixture);
+    wait_socket(&fixture, &daemon).await;
+
+    let reloaded = fixture.cli(&["reload"]);
+    assert_cli_ok(&reloaded);
+    let stderr = String::from_utf8_lossy(&reloaded.stderr);
+    assert!(
+        stderr.contains(purge_warden::ipc::errors::RELOAD_API_NOT_STARTED),
+        "{stderr}"
+    );
 
     daemon.stop().await;
     upstream_task.abort();

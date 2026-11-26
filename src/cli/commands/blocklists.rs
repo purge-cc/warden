@@ -43,6 +43,7 @@ use crate::config::loader::{
 use crate::config::schema::blocklist::{Blocklist, BlocklistBase, BlocklistFormat, BlocklistTrust};
 use crate::config::schema::{Id, TARGET_SCHEMA_VERSION_V5};
 use crate::config::secrets::secrets_path_for;
+use crate::lists::catalog::Catalog;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -59,6 +60,7 @@ use crate::lists::source_key::{
     canonical_url_key, is_url_source, ResolvedSourcePlan, SourceBitMap,
 };
 use crate::lists::status::BlocklistStatusDto;
+use crate::policy_write::ListSubscriptionOp;
 
 fn effective_show_update_interval_secs(
     row_update_interval_hours: Option<u32>,
@@ -95,7 +97,7 @@ fn effective_show_update_interval_secs(
 // later it will need its own wording, pinned when it has a caller.
 //
 // Left as a comment, not silence, so the next reader who greps the old
-// name in `DONE.md` or the review archive finds out where it went.
+// name in `the project history` or the review archive finds out where it went.
 
 // ── Is this list actually filtering anything? ───────────────────────
 //
@@ -1098,31 +1100,7 @@ pub(crate) fn run_add_silent_with_direction_locked(
         }
     }
 
-    let mut tbl = toml::map::Map::new();
-    tbl.insert("id".into(), Value::String(id.to_string()));
-    tbl.insert(
-        "display_name".into(),
-        Value::String(display_name.unwrap_or(id).to_string()),
-    );
-    tbl.insert("url".into(), Value::String(url.to_string()));
-    // Written explicitly, never left to the serde defaults. A
-    // `[[blocklists]]` row with no `kind` and no `trust` reads as a
-    // deny-list only if you happen to know what the defaults are — and
-    // the field that decides whether a list blocks or unblocks is not
-    // one to leave implicit in the operator's own file. The TUI reads
-    // these keys too.
-    tbl.insert("base".into(), Value::String(kind_label(kind).to_string()));
-    tbl.insert(
-        "trust".into(),
-        Value::String(trust_label(trust).to_string()),
-    );
-    // Consent, on the other hand, is written only when declared: a
-    // `accept_unsigned_allow = false` on every deny-list is noise that
-    // teaches the operator to skip the line on the one list where it
-    // carries a decision. Absent means the schema default, false.
-    if direction.accept_unsigned_allow {
-        tbl.insert("accept_unsigned_allow".into(), Value::Boolean(true));
-    }
+    let mut tbl = subscription_row(id, display_name, url, kind, direction.accept_unsigned_allow);
     if let Some(f) = parsed_format {
         tbl.insert("format".into(), Value::String(format_label(f).to_string()));
     }
@@ -1163,6 +1141,388 @@ pub(crate) fn run_add_silent_with_direction_locked(
         target_path,
         warnings,
     })
+}
+
+/// The `[[blocklists]]` row every subscription writes: `lists add`,
+/// `blocklist add` and [`ListSubscriptionOp`] start from it, so a list is
+/// the same object whichever of them added it. Trust is always
+/// remote-unsigned; optional knobs are the caller's to add.
+fn subscription_row(
+    id: &str,
+    display_name: Option<&str>,
+    url: &str,
+    kind: BlocklistBase,
+    accept_unsigned_allow: bool,
+) -> toml::map::Map<String, Value> {
+    let mut tbl = toml::map::Map::new();
+    tbl.insert("id".into(), Value::String(id.to_string()));
+    tbl.insert(
+        "display_name".into(),
+        Value::String(display_name.unwrap_or(id).to_string()),
+    );
+    tbl.insert("url".into(), Value::String(url.to_string()));
+    // Written explicitly, never left to the serde defaults. A
+    // `[[blocklists]]` row with no `kind` and no `trust` reads as a
+    // deny-list only if you happen to know what the defaults are — and
+    // the field that decides whether a list blocks or unblocks is not
+    // one to leave implicit in the operator's own file. The TUI reads
+    // these keys too.
+    tbl.insert("base".into(), Value::String(kind_label(kind).to_string()));
+    tbl.insert(
+        "trust".into(),
+        Value::String(trust_label(BlocklistTrust::RemoteUnsigned).to_string()),
+    );
+    // Consent, on the other hand, is written only when declared: a
+    // `accept_unsigned_allow = false` on every deny-list is noise that
+    // teaches the operator to skip the line on the one list where it
+    // carries a decision. Absent means the schema default, false.
+    if accept_unsigned_allow {
+        tbl.insert("accept_unsigned_allow".into(), Value::Boolean(true));
+    }
+    tbl
+}
+
+/// The words of the refusal of a subscription whose derived id another
+/// list holds, which an agent reads in its own words.
+pub(crate) const ID_TAKEN: &str = "which is already taken by a different list";
+
+/// What already holds a subscription `lists add` is asked for.
+pub(crate) enum Existing<'a> {
+    /// A `[[blocklists]]` row with the list's URL.
+    Row(&'a Blocklist),
+    /// A `[lists].sources` entry, the older form.
+    Sources,
+}
+
+impl ListSubscriptionOp {
+    /// Applies the subscription to `doc`, the file that holds or receives
+    /// the `[[blocklists]]` row, with the checks `lists add` and `lists
+    /// remove` run on the `blocklists` rows and `[lists].sources` entries
+    /// of the tree. The source resolves as `derive_subscription` says.
+    /// `false` means the list is already subscribed, as a row or in
+    /// `[lists].sources`, or is not subscribed. Checks that need the whole
+    /// candidate are [`Self::preflight`]'s.
+    pub fn stage(
+        &self,
+        doc: &mut Value,
+        blocklists: &[Blocklist],
+        sources: &[String],
+        catalog: &Catalog,
+    ) -> anyhow::Result<bool> {
+        let key = EntityClass::Blocklists.toml_key();
+        match self {
+            Self::Subscribe { source } => {
+                let Some((id, row)) = Self::new_subscription(source, blocklists, sources, catalog)?
+                else {
+                    return Ok(false);
+                };
+                upsert_id_keyed(doc, key, &id, Value::Table(row))?;
+                Ok(true)
+            }
+            Self::Unsubscribe { source } => match Self::subscribed(source, blocklists, catalog) {
+                Some(row) => remove_id_keyed(doc, key, row.id.as_str()),
+                None => Ok(false),
+            },
+        }
+    }
+
+    /// The row id and `[[blocklists]]` row a subscription to `source`
+    /// writes, after the checks `lists add` runs on the `blocklists` rows
+    /// and `[lists].sources` entries of the tree before it picks a target
+    /// file. `None` means the list is already subscribed.
+    pub(crate) fn new_subscription(
+        source: &str,
+        blocklists: &[Blocklist],
+        sources: &[String],
+        catalog: &Catalog,
+    ) -> anyhow::Result<Option<(String, toml::map::Map<String, Value>)>> {
+        let (id, url) = derive_subscription(source, catalog)?;
+        if Self::existing(source, &id, &url, blocklists, sources)?.is_some() {
+            return Ok(None);
+        }
+        Id::new(id.as_str()).map_err(|e| anyhow::anyhow!("invalid id: {e}"))?;
+        ensure_fetchable_list_url(&url)?;
+        // A URL as the display name would repeat the `url` field.
+        let display_name = (!is_url_source(source)).then_some(source);
+        let row = subscription_row(&id, display_name, &url, BlocklistBase::Deny, false);
+        Ok(Some((id, row)))
+    }
+
+    /// What already holds the subscription to `source`, whose derived `id`
+    /// and `url` are given, checked in the order `lists add` checks the
+    /// tree: a row with the URL, then a different list that holds `id`,
+    /// which is refused, then a `[lists].sources` entry that names the
+    /// source as typed or by its URL. `None` means nothing holds it.
+    pub(crate) fn existing<'a>(
+        source: &str,
+        id: &str,
+        url: &str,
+        blocklists: &'a [Blocklist],
+        sources: &[String],
+    ) -> anyhow::Result<Option<Existing<'a>>> {
+        let canonical = canonical_url_key(url);
+        if let Some(row) = blocklists
+            .iter()
+            .find(|b| canonical_url_key(&b.url) == canonical)
+        {
+            return Ok(Some(Existing::Row(row)));
+        }
+        // Same derived id, different URL. Two lists can genuinely reduce
+        // to one id — `/ads/list.txt` and `/trackers/list.txt` on one
+        // host both derive `<host>-list`. Treating that as "already
+        // subscribed" would report success and leave the second list
+        // never added, which is the failure this verb exists to end. So
+        // it is refused, and the operator is given the way to name it.
+        if let Some(existing) = blocklists.iter().find(|b| b.id.as_str() == id) {
+            bail!(
+                "\"{source}\" would be named \"{id}\", {ID_TAKEN} ({}). Add it with a name \
+                 of your own:\n  warden blocklist add <name> --url {url}",
+                existing.url
+            );
+        }
+        if sources
+            .iter()
+            .any(|s| s == source || canonical_url_key(s) == canonical)
+        {
+            return Ok(Some(Existing::Sources));
+        }
+        Ok(None)
+    }
+
+    /// Removes from `doc`, the master, every `[lists].sources` entry that
+    /// names `source` as `lists remove` matches it: as typed, or by the URL
+    /// the source derives, else by the source itself as a URL, so a
+    /// trailing slash cannot strand one. `true` means an entry went.
+    pub(crate) fn remove_from_sources(
+        doc: &mut Value,
+        source: &str,
+        catalog: &Catalog,
+    ) -> anyhow::Result<bool> {
+        let canonical = derive_subscription(source, catalog)
+            .map(|(_, url)| canonical_url_key(&url))
+            .unwrap_or_else(|_| canonical_url_key(source));
+        let table = doc
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("config root is not a TOML table"))?;
+        let Some(sources) = table
+            .get_mut("lists")
+            .and_then(|l| l.as_table_mut())
+            .and_then(|t| t.get_mut("sources"))
+        else {
+            return Ok(false);
+        };
+        let arr = sources
+            .as_array_mut()
+            .ok_or_else(|| anyhow::anyhow!("`lists.sources` must be an array"))?;
+        let before = arr.len();
+        arr.retain(|v| match v.as_str() {
+            Some(s) => s != source && canonical_url_key(s) != canonical,
+            None => true,
+        });
+        Ok(arr.len() != before)
+    }
+
+    /// The row an unsubscription of `source` removes, as `lists remove`
+    /// matches it: by row id, by the id or URL its source derives, or by URL.
+    pub(crate) fn subscribed<'a>(
+        source: &str,
+        blocklists: &'a [Blocklist],
+        catalog: &Catalog,
+    ) -> Option<&'a Blocklist> {
+        let derived = derive_subscription(source, catalog).ok();
+        let canonical = derived
+            .as_ref()
+            .map(|(_, url)| canonical_url_key(url))
+            .unwrap_or_else(|| canonical_url_key(source));
+        blocklists.iter().find(|b| {
+            b.id.as_str() == source
+                || derived.as_ref().is_some_and(|(id, _)| id == b.id.as_str())
+                || canonical_url_key(&b.url) == canonical
+        })
+    }
+
+    /// Whether a `[lists].sources` entry names `source` or the list of
+    /// `row`: as typed, or by its URL, a catalog id resolved through
+    /// `catalog`.
+    pub(crate) fn in_sources(
+        source: &str,
+        row: Option<&Blocklist>,
+        sources: &[String],
+        catalog: &Catalog,
+    ) -> bool {
+        let url = |s: &str| canonical_url_key(&catalog.resolve(s).unwrap_or_else(|| s.to_owned()));
+        let named = url(source);
+        let held = row.map(|row| canonical_url_key(&row.url));
+        sources.iter().any(|s| {
+            let entry = url(s);
+            s == source || entry == named || held.as_ref() == Some(&entry)
+        })
+    }
+
+    /// The list URL the source names: a URL as typed, a catalog id through
+    /// the built-in catalog, as `lists add` resolves it. `None` for a source
+    /// that names no URL, such as a row id. A classify hook reads it, since
+    /// the tier of a subscription is per URL.
+    pub fn url(&self) -> Option<String> {
+        let (Self::Subscribe { source } | Self::Unsubscribe { source }) = self;
+        if is_url_source(source) {
+            return Some(source.clone());
+        }
+        Catalog::fallback().resolve(source)
+    }
+
+    /// The source preflight boot and reload run, on `candidate`: the
+    /// projected config with every staged subscription in it. It refuses
+    /// what no single row shows, such as too many sources or an alias
+    /// conflict. The CLI target writer runs it on every write that changes
+    /// the source set; a plan must run it on its candidate before commit.
+    pub fn preflight(
+        config_path: &Path,
+        candidate: &crate::config::schema::ConfigV1,
+    ) -> anyhow::Result<()> {
+        let (result, warnings) =
+            super::config::lint::preflight_source_plan_collect(config_path, candidate);
+        result.map_err(|errs| {
+            let mut msg = errs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            msg.push_str(" — nothing written");
+            for warning in warnings {
+                msg.push_str("\n  note: ");
+                msg.push_str(&warning);
+            }
+            anyhow::anyhow!(msg)
+        })
+    }
+}
+
+/// Turn one operator-typed argument into the `(id, url)` pair a
+/// subscription entry needs.
+///
+/// A list can only ever filter as a `[[blocklists]]` entry, and an entry
+/// needs both a stable id and a fetch URL. The operator types one of two
+/// things, so this resolves both into the same shape:
+///
+/// * a catalog slug (`privacy/ads`) — the id is the slug with its slash
+///   turned into a dash, the URL comes from the catalog. This is exactly
+///   what `warden init` writes for its bundled lists, so a list added
+///   later is indistinguishable from one that shipped with the config.
+/// * a URL — the id is derived from the host and the file name, which is
+///   the closest thing to a name the operator has given us.
+///
+/// The catalog consulted is the built-in one, so this stays offline and
+/// gives the same answer on every run. A slug that is not in it is an
+/// error rather than a warning: without a URL there is nothing to
+/// subscribe to, and the old behaviour of recording the slug anyway
+/// produced an entry that could never download or filter.
+///
+/// **The cost of that choice, recorded.** `warden lists catalog`
+/// renders the *live* index, so the two verbs consult different sources
+/// and the built-in table can fall behind — it did, by
+/// `services/resolvers`, and the operator's report was "the catalog
+/// shows it and `add` says it does not exist". Staying offline is still
+/// right: `add` mutates the config, so a live fetch would let a
+/// purge.cc outage change what the operator can do and a poisoned index
+/// write a URL into their config. The obligations that follow are (a)
+/// `FALLBACK_ENTRIES` tracks the published index — detector:
+/// `lists::catalog::tests::fallback_entries_track_the_live_catalog` —
+/// (b) the catalog display marks rows this binary cannot resolve, and
+/// (c) the error below says which catalog it means. None of those is a
+/// reason to reach for the network here.
+pub(crate) fn derive_subscription(
+    source: &str,
+    catalog: &Catalog,
+) -> anyhow::Result<(String, String)> {
+    if is_url_source(source) {
+        let id = id_from_url(source)?;
+        return Ok((id, source.to_string()));
+    }
+    let url = catalog.resolve(source).ok_or_else(|| {
+        anyhow::anyhow!(
+            "\"{source}\" is not in this binary's built-in catalog. `warden lists add` \
+             resolves slugs offline, so a list published after this build is unknown here \
+             even when `warden lists catalog` — which fetches the live index — shows it. \
+             Those rows are marked [newer than this build] and print the URL to use; \
+             passing a URL directly works for any list."
+        )
+    })?;
+    let id = sanitize_id(&source.replace('/', "-")).ok_or_else(|| {
+        anyhow::anyhow!("cannot build a list id from \"{source}\" — pass the URL instead")
+    })?;
+    Ok((id, url))
+}
+
+/// Build an id for a URL subscription from its host and file name, e.g.
+/// `https://lists.example.org/ads.txt` becomes `lists-example-org-ads`.
+///
+/// Both parts are kept because either alone collides too easily — one
+/// host serves many lists, and `ads.txt` is the file name on half the
+/// list providers in existence.
+fn id_from_url(url: &str) -> anyhow::Result<String> {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let (authority, path) = match after_scheme.split_once('/') {
+        Some((a, p)) => (a, p),
+        None => (after_scheme, ""),
+    };
+    // Drop any port and userinfo — neither names the list.
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+
+    let file = path
+        .rsplit('/')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let stem = file.split('.').next().unwrap_or(file);
+
+    let candidate = if stem.is_empty() {
+        host.to_string()
+    } else {
+        format!("{host}-{stem}")
+    };
+    sanitize_id(&candidate).ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot build a list id from \"{url}\" — add it with `warden blocklist add \
+             <id> --url {url}` and choose the id yourself"
+        )
+    })
+}
+
+/// Coerce a string into the id charset (lowercase letters, digits and
+/// dashes), or `None` if nothing usable survives.
+///
+/// Runs of rejected characters collapse into one dash so
+/// `127.0.0.1:18080` reads as `127-0-0-1` rather than `127-0-0-1-`.
+fn sanitize_id(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    // Ids are capped at 64 bytes; truncating can re-expose a trailing
+    // dash, so trim again after the cut.
+    let capped = if trimmed.len() > 64 {
+        trimmed[..64].trim_end_matches('-')
+    } else {
+        trimmed
+    };
+    if capped.is_empty() {
+        None
+    } else {
+        Some(capped.to_string())
+    }
 }
 
 /// Keep the optimistic preflight and locked write check byte-for-byte aligned.
@@ -1388,6 +1748,74 @@ pub(crate) fn run_remove_silent_locked(
     // override names something that will not exist a moment later. Removing a
     // dead name is cleanup, not a change of intent — and the trace lines below
     // keep it visible rather than silent.
+    let prepared = prepare_remove_locked(guard, config_path, id, into)?;
+    prepared.write_locked(guard, config_path)?;
+    let PreparedRemove {
+        target: target_path,
+        staged:
+            StagedRemove {
+                cascade_log,
+                cascaded,
+                removed_url,
+            },
+        ..
+    } = prepared;
+    // **`cascade` is the parameter; `cascade_refs` is what happened.** Emitting
+    // the parameter here would now be a lie: the CLI passes `false` and
+    // cascades anyway, so every CLI removal that dropped an override would be
+    // recorded as `cascade = false`. An audit field that reports an argument
+    // rather than an outcome is worse than an absent one — it is read as
+    // evidence. Both are emitted: the caller's intent, and the measured count.
+    tracing::info!(
+        target: "audit",
+        action = "blocklists.remove",
+        source = %id,
+        cascade_requested = cascade,
+        cascade_refs = cascade_log.len(),
+        "CLI mutation"
+    );
+    let id_for_audit = id.to_string();
+    let target_for_audit = target_path.clone();
+    let cascade_refs = cascade_log.len();
+    persist_cli_mutation_audit(config_path, move || {
+        // Every file the removal rewrote, the profiles of the cascade included.
+        let files = [config_path, target_for_audit.as_path()]
+            .into_iter()
+            .chain(cascaded.iter().map(PathBuf::as_path));
+        let mut rec = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+            .with_uid(current_uid())
+            .with_action("blocklist.remove")
+            .with_scope("blocklist")
+            .with_target_id(id_for_audit)
+            .with_files(files)
+            .with_fields_after(format!("cascade_refs={cascade_refs}"));
+        if let Some(url) = removed_url {
+            rec = rec.with_fields_before(url);
+        }
+        rec
+    });
+
+    Ok(cascade_log)
+}
+
+/// A `blocklist remove <id>` staged on every document it touches, before the
+/// write: the row's file, each overriding profile's file, and the order of
+/// the renames.
+pub(crate) struct PreparedRemove {
+    pub(crate) target: PathBuf,
+    pub(crate) docs: BTreeMap<PathBuf, (Value, Option<String>)>,
+    pub(crate) order: Vec<PathBuf>,
+    pub(crate) staged: StagedRemove,
+}
+
+/// Stage `blocklist remove <id>`: the row leaves its file, and `lists.<id>`
+/// leaves each profile that overrides it. Nothing is written.
+pub(crate) fn prepare_remove_locked(
+    guard: &crate::config::write_lock::ConfigWriteLock,
+    config_path: &Path,
+    id: &str,
+    into: Option<&Path>,
+) -> anyhow::Result<PreparedRemove> {
     let target_path =
         resolve_existing_target_file_locked(guard, config_path, EntityClass::Blocklists, id, into)?;
 
@@ -1420,7 +1848,7 @@ pub(crate) fn run_remove_silent_locked(
     // first edit.
     let mut docs: BTreeMap<PathBuf, (Value, Option<String>)> = BTreeMap::new();
     let mut order: Vec<PathBuf> = Vec::new();
-    let mut cascade_log: Vec<String> = Vec::new();
+    let mut overrides: Vec<(String, PathBuf)> = Vec::new();
 
     for profile_id in &overriding_profiles {
         let p_path = resolve_existing_target_file_locked(
@@ -1437,24 +1865,7 @@ pub(crate) fn run_remove_silent_locked(
             );
             order.push(p_path.clone());
         }
-        let (doc, _) = docs.get_mut(&p_path).expect("doc just staged");
-        if !drop_profile_list_override(doc, profile_id, id)? {
-            // The loaded (merged) config says this profile overrides the list,
-            // but the file that owns the profile id carries no such key — a
-            // profile whose table is split across two includes would do it.
-            // Refuse loudly instead of removing the row and leaving behind a
-            // reference this verb cannot reach.
-            bail!(
-                "profile \"{profile_id}\" overrides blocklist \"{id}\" in the loaded config, \
-                 but no `lists.{id}` key was found in {} — refusing to remove the list and leave \
-                 a reference behind. Drop the override by hand, then retry.",
-                p_path.display()
-            );
-        }
-        cascade_log.push(format!(
-            "  cascade: removed \"{id}\" from profile \"{profile_id}\" → {}",
-            p_path.display()
-        ));
+        overrides.push((profile_id.clone(), p_path));
     }
 
     if !docs.contains_key(&target_path) {
@@ -1472,7 +1883,99 @@ pub(crate) fn run_remove_silent_locked(
     order.retain(|p| p != &target_path);
     order.push(target_path.clone());
 
-    let (doc, _) = docs.get_mut(&target_path).expect("doc just staged");
+    let mut staged_docs: BTreeMap<&Path, &mut Value> = docs
+        .iter_mut()
+        .map(|(path, (doc, _))| (path.as_path(), doc))
+        .collect();
+    let staged = stage_remove(&mut staged_docs, id, &target_path, &overrides)?;
+    Ok(PreparedRemove {
+        target: target_path,
+        docs,
+        order,
+        staged,
+    })
+}
+
+impl PreparedRemove {
+    /// Write every staged document, in `order`.
+    pub(crate) fn write_locked(
+        &self,
+        guard: &crate::config::write_lock::ConfigWriteLock,
+        config_path: &Path,
+    ) -> anyhow::Result<()> {
+        let writes: Vec<StagedWrite> = self
+            .order
+            .iter()
+            .map(|path| {
+                let (doc, raw) = &self.docs[path];
+                Ok(StagedWrite {
+                    final_path: path.clone(),
+                    content: super::toml_write::render_preserving(
+                        raw.as_deref().unwrap_or(""),
+                        doc,
+                    )
+                    .with_context(|| format!("serialise {}", path.display()))?,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // One validation of the COMBINED final state, then the renames. A tree the
+        // loader would reject is never promoted, so the on-disk state only ever
+        // moves valid → valid.
+        write_values_validated_locked(guard, config_path, &writes)?;
+        Ok(())
+    }
+}
+
+/// What [`stage_remove`] changed: a trace line and a file per dropped
+/// profile override, and the URL of the removed row.
+pub(crate) struct StagedRemove {
+    pub(crate) cascade_log: Vec<String>,
+    pub(crate) cascaded: Vec<PathBuf>,
+    pub(crate) removed_url: Option<String>,
+}
+
+/// The document edits of `blocklist remove <id>`, shared by the verb and a
+/// policy plan: `lists.<id>` leaves each profile of `overrides`, a profile
+/// id with the file that holds it, then the row leaves `target`. Every path
+/// is a key of `docs`.
+pub(crate) fn stage_remove(
+    docs: &mut BTreeMap<&Path, &mut Value>,
+    id: &str,
+    target: &Path,
+    overrides: &[(String, PathBuf)],
+) -> anyhow::Result<StagedRemove> {
+    fn doc<'a>(
+        docs: &'a mut BTreeMap<&Path, &mut Value>,
+        path: &Path,
+    ) -> anyhow::Result<&'a mut Value> {
+        docs.get_mut(path)
+            .map(|doc| &mut **doc)
+            .with_context(|| format!("{} is not staged", path.display()))
+    }
+    let mut cascade_log = Vec::new();
+    let mut cascaded = Vec::new();
+    for (profile_id, p_path) in overrides {
+        if !drop_profile_list_override(doc(docs, p_path)?, profile_id, id)? {
+            // The loaded (merged) config says this profile overrides the list,
+            // but the file that owns the profile id carries no such key — a
+            // profile whose table is split across two includes would do it.
+            // Refuse loudly instead of removing the row and leaving behind a
+            // reference this verb cannot reach.
+            bail!(
+                "profile \"{profile_id}\" overrides blocklist \"{id}\" in the loaded config, \
+                 but no `lists.{id}` key was found in {} — refusing to remove the list and leave \
+                 a reference behind. Drop the override by hand, then retry.",
+                p_path.display()
+            );
+        }
+        cascade_log.push(format!(
+            "  cascade: removed \"{id}\" from profile \"{profile_id}\" → {}",
+            p_path.display()
+        ));
+        cascaded.push(p_path.clone());
+    }
+
+    let doc = doc(docs, target)?;
     // Snapshot the removed list's URL before dropping it so the
     // persistent record carries the source that stopped filtering.
     let removed_url = find_id_entry_mut(doc, EntityClass::Blocklists.toml_key(), id)?
@@ -1480,56 +1983,17 @@ pub(crate) fn run_remove_silent_locked(
         .and_then(|t| t.get("url"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    // The exact row id only: `lists remove` matches a catalog id or a URL,
+    // this verb names a row.
     let removed = remove_id_keyed(doc, EntityClass::Blocklists.toml_key(), id)?;
     if !removed {
-        bail!("blocklist \"{id}\" not found in {}", target_path.display());
+        bail!("blocklist \"{id}\" not found in {}", target.display());
     }
-
-    let writes: Vec<StagedWrite> = order
-        .iter()
-        .map(|path| {
-            let (doc, raw) = &docs[path];
-            Ok(StagedWrite {
-                final_path: path.clone(),
-                content: super::toml_write::render_preserving(raw.as_deref().unwrap_or(""), doc)
-                    .with_context(|| format!("serialise {}", path.display()))?,
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    // One validation of the COMBINED final state, then the renames. A tree the
-    // loader would reject is never promoted, so the on-disk state only ever
-    // moves valid → valid.
-    write_values_validated_locked(guard, config_path, &writes)?;
-    // **`cascade` is the parameter; `cascade_refs` is what happened.** Emitting
-    // the parameter here would now be a lie: the CLI passes `false` and
-    // cascades anyway, so every CLI removal that dropped an override would be
-    // recorded as `cascade = false`. An audit field that reports an argument
-    // rather than an outcome is worse than an absent one — it is read as
-    // evidence. Both are emitted: the caller's intent, and the measured count.
-    tracing::info!(
-        target: "audit",
-        action = "blocklists.remove",
-        source = %id,
-        cascade_requested = cascade,
-        cascade_refs = cascade_log.len(),
-        "CLI mutation"
-    );
-    let id_for_audit = id.to_string();
-    let target_for_audit = target_path.clone();
-    persist_cli_mutation_audit(config_path, move || {
-        let mut rec = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
-            .with_uid(current_uid())
-            .with_action("blocklist.remove")
-            .with_scope("blocklist")
-            .with_target_id(id_for_audit)
-            .with_files([config_path, target_for_audit.as_path()]);
-        if let Some(url) = removed_url {
-            rec = rec.with_fields_before(url);
-        }
-        rec
-    });
-
-    Ok(cascade_log)
+    Ok(StagedRemove {
+        cascade_log,
+        cascaded,
+        removed_url,
+    })
 }
 
 /// Drop `lists.<list_id>` from the `[profiles.<profile_id>]` table in `doc`.

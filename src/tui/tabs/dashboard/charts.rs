@@ -220,6 +220,7 @@ pub(super) fn render_qtypes(buf: &mut Buffer, area: Rect, app: &App) {
 /// Render rolling block rates estimated from fixed UTC hourly buckets. The
 /// oldest overlapping bucket is weighted by its overlap with the window;
 /// the current bucket contributes the observations collected so far.
+/// Security refusals are left out of both the blocked count and the total.
 pub(super) fn render_block_rate(buf: &mut Buffer, area: Rect, app: &App, anchor: u64) {
     let inner = theme::filled_card_with_subtitle(
         buf,
@@ -262,6 +263,16 @@ pub(super) fn render_block_rate(buf: &mut Buffer, area: Rect, app: &App, anchor:
             render_line(buf, body, header_row + 1, block_rate_bar(window, bar_width));
         }
     }
+    let refused = refused_in_24h(&app.tracking.hourly, anchor);
+    if refused > 0 && body.height > 8 {
+        let line = format!("refused 24h: {} (security)", format::count(refused));
+        render_at(
+            buf,
+            Rect::new(body.x, body.y + 8, body.width, 1),
+            &fit(&line, body.width as usize),
+            T.warning,
+        );
+    }
     if body.height > 9 {
         render_at(
             buf,
@@ -270,6 +281,15 @@ pub(super) fn render_block_rate(buf: &mut Buffer, area: Rect, app: &App, anchor:
             T.text_disabled,
         );
     }
+}
+
+/// The windows above leave security refusals out, so a refusal storm shows
+/// only here.
+fn refused_in_24h(buckets: &[TimeBucketDto], anchor: u64) -> u64 {
+    buckets
+        .iter()
+        .filter(|bucket| hour_in_24h_window(bucket.timestamp, anchor))
+        .fold(0, |sum, bucket| sum.saturating_add(bucket.refused))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,8 +328,9 @@ fn rolling_block_window(
         }
         let index = ((timestamp - oldest_hour) / HOUR_SECS) as usize;
         if let Some(slot) = slots.get_mut(index) {
-            slot.queries = slot.queries.saturating_add(bucket.queries);
-            slot.blocked = slot.blocked.saturating_add(bucket.blocked);
+            let net = |count: u64| count.saturating_sub(bucket.refused);
+            slot.queries = slot.queries.saturating_add(net(bucket.queries));
+            slot.blocked = slot.blocked.saturating_add(net(bucket.blocked));
             slot.present = true;
         }
     }
@@ -1037,6 +1058,8 @@ mod tests {
             queries,
             blocked,
             cache_hits: 0,
+            failed: 0,
+            refused: 0,
         }
     }
 

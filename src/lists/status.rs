@@ -757,6 +757,9 @@ pub struct ListStatusRegistry {
     /// is nowhere in it for a fact that outlives the cycle. This is the
     /// only state in the reload path that deliberately accumulates.
     corpus_freeze: ArcSwap<Option<CorpusFreeze>>,
+    /// Health flags. Here for the reason `corpus_refusal` is: this one
+    /// handle reaches every reporting surface and outlives a reload.
+    health: crate::health::HealthSignals,
     /// Complete IPC/API view. Kept separately from the live slots because a
     /// refresh can take minutes; a seqlock held for that whole interval would
     /// make status reads spin instead of returning the last completed view.
@@ -881,6 +884,7 @@ impl ListStatusRegistry {
             }),
             corpus_refusal: ArcSwap::from_pointee(None),
             corpus_freeze: ArcSwap::from_pointee(None),
+            health: crate::health::HealthSignals::default(),
             completed_snapshot: ArcSwap::from_pointee(RegistrySnapshot {
                 rows: initial_rows,
                 corpus_refusal: None,
@@ -892,6 +896,10 @@ impl ListStatusRegistry {
             #[cfg(test)]
             completed_publication_hook: Mutex::new(None),
         }
+    }
+
+    pub fn health(&self) -> &crate::health::HealthSignals {
+        &self.health
     }
 
     /// Build a registry whose slots and aliases come from one source plan.

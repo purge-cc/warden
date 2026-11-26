@@ -259,20 +259,41 @@ fn write(path: &std::path::Path, bytes: &[u8]) {
         .unwrap();
 }
 fn free_tcp() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    pick_port(false)
 }
-fn free_dns() -> SocketAddr {
-    for _ in 0..32 {
-        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = socket.local_addr().unwrap();
-        if std::net::UdpSocket::bind(addr).is_ok() {
-            return addr;
+// Test ports sit below the ephemeral range: a port inside it can be taken by any
+// socket bound to port 0 between this check and the daemon's own bind. DNS and API
+// ports share one counter, so one binary never hands out a port twice.
+fn pick_port(udp_too: bool) -> SocketAddr {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const LOW: u32 = 20_000;
+    // shortcut: a range that starts at or below LOW falls back to LOW..32768, which
+    // overlaps it; choose another span if a test host ever has such a range.
+    let high = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse::<u32>().ok())
+        .filter(|start| *start > LOW)
+        .unwrap_or(32_768);
+    let span = high - LOW;
+    for _ in 0..span {
+        // Spread by pid so binaries that run at the same time start apart.
+        let slot = std::process::id()
+            .wrapping_mul(101)
+            .wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let addr = SocketAddr::from(([127, 0, 0, 1], (LOW + slot % span) as u16));
+        if let Ok(tcp) = TcpListener::bind(addr) {
+            if !udp_too || std::net::UdpSocket::bind(addr).is_ok() {
+                drop(tcp);
+                return addr;
+            }
         }
     }
-    panic!("no TCP+UDP port")
+    panic!("no free test port")
+}
+
+fn free_dns() -> SocketAddr {
+    pick_port(true)
 }
 async fn dns(node: &Node, domain: &str) -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind("127.0.0.1:0").await.ok()?;
@@ -551,6 +572,8 @@ async fn primary_rebuild_reload_persists_list_state_and_reports_it() {
     let _origin = Origin::new(&primary);
     let mut config: ConfigV5 =
         toml::from_str(&std::fs::read_to_string(&primary.master).unwrap()).unwrap();
+    // Info logs carry the rebind gate line.
+    config.server.log_level = "info".into();
     config.blocklists.push(
         toml::from_str("id=\"fixture\"\ndisplay_name=\"Isolated origin\"\nurl=\"https://imported.local/fixture.txt\"\ntrust=\"local\"\n")
             .unwrap(),
@@ -609,6 +632,15 @@ async fn primary_rebuild_reload_persists_list_state_and_reports_it() {
     let log = primary.log_text();
     assert!(log.contains("partial list corpus serving locally"), "{log}");
     assert!(!log.contains("node corpus rejected"), "{log}");
+    // The added source moves the fingerprint, and the line names it.
+    assert!(
+        log.lines()
+            .any(|line| line.contains("policy rebind gate closed")
+                && line.contains("false_input")
+                && line.contains("fingerprint_unchanged")
+                && line.contains("sources")),
+        "{log}"
+    );
     assert_eq!(stale_lists(&primary).await, 1);
 
     write(
@@ -691,6 +723,16 @@ async fn three_nodes_pair_over_tls_replicate_policy_and_corpus_and_keep_dns_afte
     let origin = Origin::new(&primary);
     let first = Node::new("secondary-one", upstream);
     let second = Node::new("secondary-two", upstream);
+    // Info logs show each secondary list rebuild ("lists reloaded").
+    for node in [&first, &second] {
+        let mut config: ConfigV5 =
+            toml::from_str(&std::fs::read_to_string(&node.master).unwrap()).unwrap();
+        config.server.log_level = "info".into();
+        write(
+            &node.master,
+            toml::to_string_pretty(&config).unwrap().as_bytes(),
+        );
+    }
     let mut config: ConfigV5 =
         toml::from_str(&std::fs::read_to_string(&primary.master).unwrap()).unwrap();
     config.blocklists.push(
@@ -854,9 +896,47 @@ async fn three_nodes_pair_over_tls_replicate_policy_and_corpus_and_keep_dns_afte
         b"||policy-initial.example.test^\n||policy-later.example.test^\n",
     );
     eprintln!("nodes E2E stage: reload primary policy");
+    let rebuilds = |node: &Node| node.log_text().matches("lists reloaded").count();
+    let proofs = |node: &Node| {
+        node.log_text()
+            .matches("policy preflight: the active corpus has the same bodies")
+            .count()
+    };
+    let before = [
+        (
+            list_cycle(&first).await.seq,
+            rebuilds(&first),
+            proofs(&first),
+        ),
+        (
+            list_cycle(&second).await.seq,
+            rebuilds(&second),
+            proofs(&second),
+        ),
+    ];
     primary_daemon.hup();
-    for node in [&first, &second] {
+    for (node, (cycle_before, rebuilds_before, proofs_before)) in
+        [&first, &second].into_iter().zip(before)
+    {
         wait_dns(node, "policy-later.example.test", true).await;
+        // Same bodies: the secondary rebinds its live lists and parses nothing.
+        wait_pair(node, "after policy-only replication").await;
+        assert!(
+            list_cycle(node).await.seq > cycle_before,
+            "secondary policy reload did not complete"
+        );
+        assert_eq!(
+            rebuilds(node),
+            rebuilds_before,
+            "policy-only replication rebuilt the secondary lists: {}",
+            node.diagnostics("after policy-only replication")
+        );
+        // The production ledger and `[lists]` reached the proven return.
+        assert!(
+            proofs(node) > proofs_before,
+            "policy-only preflight parsed the lists: {}",
+            node.diagnostics("after policy-only replication")
+        );
     }
     eprintln!("nodes E2E stage: revoke secondary two");
     let revoked = lifecycle::preview(
@@ -964,7 +1044,7 @@ async fn missing_api_tls_key_disables_rest_and_keeps_dns_serving() {
         "REST API must stay off"
     );
     let log = node.log_text();
-    assert!(log.contains("failed to start REST API server"), "{log}");
+    assert!(log.contains("failed to start the API listener"), "{log}");
     assert!(log.contains("failed to read API private key"), "{log}");
     daemon.stop().await;
     task.abort();
@@ -1515,6 +1595,87 @@ async fn create_primary(node: &Node) {
     lifecycle::apply(&node.master, &creation.id).await.unwrap();
 }
 
+async fn health_codes(node: &Node) -> Vec<String> {
+    let response =
+        purge_warden::ipc::socket_client::send_command(&node.socket, &IpcCommand::Status)
+            .await
+            .unwrap();
+    match response {
+        IpcResponse::Status { health, .. } => health
+            .unwrap()
+            .reasons
+            .into_iter()
+            .map(|reason| reason.code)
+            .collect(),
+        other => panic!("unexpected status: {other:?}"),
+    }
+}
+
+/// A primary with its API port held keeps serving DNS and reports the API in
+/// its health. A reload that moves the API applies and says so, and the retry
+/// serves that reload's config once its port is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primary_with_the_api_port_held_serves_dns_and_the_retry_starts_the_api() {
+    const REASON: &str = "api_listener_not_started";
+    let (upstream, task) = upstream().await;
+    let node = Node::new("api-held", upstream);
+    create_primary(&node).await;
+    let mut config: ConfigV5 =
+        toml::from_str(&std::fs::read_to_string(&node.master).unwrap()).unwrap();
+    let _held_at_boot = TcpListener::bind(config.api.listen).unwrap();
+
+    let mut daemon = Daemon::spawn(&node);
+    daemon.ready(&node).await;
+    // DNS comes up before the API, so the failure can still be on its way.
+    let until = Instant::now() + Duration::from_secs(12);
+    while !health_codes(&node).await.iter().any(|code| code == REASON) {
+        assert!(
+            Instant::now() < until,
+            "{}",
+            node.diagnostics("API port held")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let moved = free_tcp();
+    let held_moved = TcpListener::bind(moved).unwrap();
+    config.api.listen = moved;
+    write(
+        &node.master,
+        toml::to_string_pretty(&config).unwrap().as_bytes(),
+    );
+    let reply = purge_warden::ipc::socket_client::send_command(
+        &node.socket,
+        &IpcCommand::Reload {
+            token: Some(node.admin.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    match reply {
+        IpcResponse::Ok { message } => assert!(
+            message.starts_with(purge_warden::ipc::errors::RELOAD_API_NOT_STARTED),
+            "{message}"
+        ),
+        other => panic!("{other:?}\n{}", node.diagnostics("reload, API down")),
+    }
+    assert!(health_codes(&node).await.iter().any(|code| code == REASON));
+
+    drop(held_moved);
+    let until = Instant::now() + Duration::from_secs(35);
+    while health_codes(&node).await.iter().any(|code| code == REASON) {
+        assert!(Instant::now() < until, "{}", node.diagnostics("API retry"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    std::net::TcpStream::connect(moved).unwrap();
+    assert_eq!(
+        dns(&node, "ready.example.test").await,
+        Some(Ipv4Addr::new(203, 0, 113, 7))
+    );
+    daemon.stop().await;
+    task.abort();
+}
+
 /// A reload whose IP list source cannot be fetched is rejected with one
 /// audit record, and DNS keeps serving. IP lists reload without a restart
 /// only on a Nodes primary.
@@ -1611,6 +1772,69 @@ async fn standalone_pack_only_reload_rebinds_without_fetching_sources() {
         origin.acquisitions(),
         reads_before,
         "origin was fetched again"
+    );
+    daemon.stop().await;
+    upstream_task.abort();
+}
+
+async fn blocked_by(node: &Node, domain: &str) -> Option<String> {
+    let reply = purge_warden::ipc::socket_client::send_command(
+        &node.socket,
+        &IpcCommand::Query {
+            domain: domain.into(),
+            client_ip: None,
+        },
+    )
+    .await
+    .unwrap();
+    match reply {
+        IpcResponse::QueryResult { blocked_by, .. } => blocked_by,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A reload that removes a list shifts the bits of every later list, so
+/// the block attribution of a remaining list must follow its new bit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reload_that_removes_a_list_keeps_the_label_of_a_remaining_list() {
+    let (upstream, upstream_task) = upstream().await;
+    let node = Node::new("standalone", upstream);
+    let _origin = Origin::new(&node);
+    write(
+        &node.root.path().join("lists/second.txt"),
+        b"second-list.example.test\n",
+    );
+    add_local_blocklist(&node, "fixture");
+    add_local_blocklist(&node, "second");
+    let mut daemon = Daemon::spawn(&node);
+    daemon.ready(&node).await;
+    wait_dns(&node, "second-list.example.test", true).await;
+    assert_eq!(
+        blocked_by(&node, "second-list.example.test")
+            .await
+            .as_deref(),
+        Some("list:second")
+    );
+    let mut config: ConfigV5 =
+        toml::from_str(&std::fs::read_to_string(&node.master).unwrap()).unwrap();
+    config
+        .blocklists
+        .retain(|list| list.id.as_str() != "fixture");
+    write(
+        &node.master,
+        toml::to_string_pretty(&config).unwrap().as_bytes(),
+    );
+    daemon.hup();
+    wait_dns(&node, "list-initial.example.test", false).await;
+    wait_dns(&node, "second-list.example.test", true).await;
+    assert_eq!(rejected_reloads(&node), 0, "{}", node.diagnostics("audit"));
+    assert_eq!(
+        blocked_by(&node, "second-list.example.test")
+            .await
+            .as_deref(),
+        Some("list:second"),
+        "{}",
+        node.diagnostics("label after the reload")
     );
     daemon.stop().await;
     upstream_task.abort();

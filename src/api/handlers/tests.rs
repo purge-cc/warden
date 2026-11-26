@@ -14,6 +14,76 @@ use tower::util::ServiceExt;
 /// Build the minimum ApiState needed to exercise the per-device
 /// handlers under test. Only `stats` and fields consumed by the
 /// handler need meaningful values; everything else gets a stub.
+#[tokio::test]
+async fn get_logs_says_where_the_kept_log_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("query.log");
+    let tracking = TrackingConfig {
+        query_log_path: log.clone(),
+        ..Default::default()
+    };
+    let mut state = Arc::try_unwrap(test_state_with_stats()).ok().unwrap();
+    state.stats = Some(Arc::new(StatsEngine::new(&tracking)));
+    let state = Arc::new(state);
+    let logs = |state: Arc<ApiState>| async move {
+        let query = LogsQuery {
+            limit: 1,
+            client: None,
+            blocked: false,
+            domain: None,
+        };
+        let resp = get_logs(State(state), Query(query)).await.into_response();
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await;
+        serde_json::from_slice::<serde_json::Value>(&body.unwrap()).unwrap()
+    };
+
+    assert_eq!(
+        logs(Arc::clone(&state)).await["oldest_kept"],
+        serde_json::Value::Null
+    );
+
+    let row = r#"{"timestamp":"2026-06-10T12:00:00.5Z","client_ip":"192.0.2.1","domain":"row.example","query_type":"A","result":"ALLOWED","response_time_us":100}"#;
+    std::fs::write(&log, format!("{row}\n")).unwrap();
+    let body = logs(state).await;
+    assert_eq!(body["oldest_kept"], "2026-06-10T12:00:00.5Z");
+    assert_eq!(body["entries"][0]["domain"], "row.example");
+}
+
+#[tokio::test]
+async fn status_and_metrics_give_the_block_share_net_of_refusals() {
+    let state = test_state_with_stats();
+    let engine = state.stats.as_ref().unwrap();
+    engine.global.total_queries.store(100, Ordering::Relaxed);
+    engine.global.total_blocked.store(92, Ordering::Relaxed);
+    engine
+        .global
+        .total_refused_security
+        .store(90, Ordering::Relaxed);
+
+    let status = get_status(State(state.clone())).await.into_response();
+    let status = axum::body::to_bytes(status.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
+    assert_eq!(status["blocked_pct"], 20.0);
+    assert_eq!(status["blocked_total"], 92);
+    assert_eq!(status["queries_total"], 100);
+    assert_eq!(status["refused_security_total"], 90);
+
+    let metrics = metrics(State(state)).await.into_response();
+    let metrics = axum::body::to_bytes(metrics.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let metrics = String::from_utf8(metrics.to_vec()).unwrap();
+    for line in [
+        "purge_warden_blocked_ratio 20.00\n",
+        "purge_warden_blocked_total 92\n",
+        "purge_warden_queries_total 100\n",
+    ] {
+        assert!(metrics.contains(line), "{line} not in {metrics}");
+    }
+}
+
 pub(crate) fn test_state_with_stats() -> Arc<ApiState> {
     let cache = DnsCache::new(&CacheConfig::default());
     let filter = Arc::new(FilterEngine::new());
@@ -34,6 +104,7 @@ pub(crate) fn test_state_with_stats() -> Arc<ApiState> {
         filter,
         cache,
         profiles: None,
+        query_load: Default::default(),
         stats: Some(stats),
         config_path: "/tmp/test-config.toml".into(),
         token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
@@ -47,9 +118,10 @@ pub(crate) fn test_state_with_stats() -> Arc<ApiState> {
         upstream_count: 0,
         list_count: 0,
         list_statuses: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         operator_rule_jobs: None,
+        audit: None,
         #[cfg(feature = "cluster")]
         cluster: None,
         #[cfg(feature = "cluster")]
@@ -73,6 +145,7 @@ pub(crate) fn test_state_with_rate_limit(limit: u32) -> (Arc<ApiState>, &'static
         filter,
         cache,
         profiles: None,
+        query_load: Default::default(),
         stats: Some(stats),
         config_path: "/tmp/test-config.toml".into(),
         token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(Some(
@@ -88,9 +161,10 @@ pub(crate) fn test_state_with_rate_limit(limit: u32) -> (Arc<ApiState>, &'static
         upstream_count: 0,
         list_count: 0,
         list_statuses: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         operator_rule_jobs: None,
+        audit: None,
         #[cfg(feature = "cluster")]
         cluster: None,
         #[cfg(feature = "cluster")]
@@ -157,6 +231,7 @@ fn test_state_with_blocklists() -> Arc<ApiState> {
         filter,
         cache,
         profiles: None, // No resolver wired — exact match + substring still work.
+        query_load: Default::default(),
         stats: None,
         config_path: "/tmp/test-config.toml".into(),
         token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
@@ -170,9 +245,10 @@ fn test_state_with_blocklists() -> Arc<ApiState> {
         upstream_count: 0,
         list_count: 2,
         list_statuses: Some(registry),
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         operator_rule_jobs: None,
+        audit: None,
         #[cfg(feature = "cluster")]
         cluster: None,
         #[cfg(feature = "cluster")]
@@ -190,6 +266,7 @@ fn test_state_no_blocklists() -> Arc<ApiState> {
         filter,
         cache,
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         config_path: "/tmp/test-config.toml".into(),
         token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
@@ -203,9 +280,10 @@ fn test_state_no_blocklists() -> Arc<ApiState> {
         upstream_count: 0,
         list_count: 0,
         list_statuses: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         operator_rule_jobs: None,
+        audit: None,
         #[cfg(feature = "cluster")]
         cluster: None,
         #[cfg(feature = "cluster")]
@@ -251,6 +329,42 @@ async fn metrics_names_the_corpus_series_on_a_healthy_daemon() {
             "healthy scrape is missing `{series}`:\n{body}"
         );
     }
+}
+
+#[tokio::test]
+async fn metrics_carry_the_query_load_without_the_stats_engine() {
+    let state = test_state_with_blocklists();
+    assert!(state.stats.is_none());
+    state
+        .query_load
+        .dropped_bad_source
+        .fetch_add(3, Ordering::Relaxed);
+    let body = read_body_text(metrics(State(state)).await.into_response()).await;
+
+    for series in [
+        "# TYPE purge_warden_dns_in_flight gauge\npurge_warden_dns_in_flight 0\n",
+        "# TYPE purge_warden_dns_in_flight_limit gauge\npurge_warden_dns_in_flight_limit 256\n",
+        "purge_warden_dns_upstream_limit 128\n",
+        "# TYPE purge_warden_dns_dropped_bad_source_total counter\npurge_warden_dns_dropped_bad_source_total 3\n",
+    ] {
+        assert!(body.contains(series), "missing {series} in:\n{body}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn metrics_carry_the_socket_drops_only_when_they_can_be_read() {
+    use std::os::fd::AsFd;
+
+    let state = test_state_with_blocklists();
+    let body = read_body_text(metrics(State(Arc::clone(&state))).await.into_response()).await;
+    assert!(!body.contains("dropped_at_socket"), "{body}");
+
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    state.query_load.watch_socket(socket.as_fd());
+    let body = read_body_text(metrics(State(state)).await.into_response()).await;
+    let series = "# TYPE purge_warden_dns_dropped_at_socket_total counter\npurge_warden_dns_dropped_at_socket_total 0\n";
+    assert!(body.contains(series), "missing {series} in:\n{body}");
 }
 
 #[tokio::test]
@@ -534,6 +648,7 @@ async fn query_domain_reports_block_source() {
         filter: Arc::new(FilterEngine::new()),
         cache: DnsCache::new(&CacheConfig::default()),
         profiles: Some(profiles),
+        query_load: Default::default(),
         stats: None,
         config_path: "/tmp/test-config.toml".into(),
         token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
@@ -547,9 +662,10 @@ async fn query_domain_reports_block_source() {
         upstream_count: 0,
         list_count: 0,
         list_statuses: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         operator_rule_jobs: None,
+        audit: None,
         #[cfg(feature = "cluster")]
         cluster: None,
         #[cfg(feature = "cluster")]
@@ -652,6 +768,7 @@ async fn blocklist_stats_plan_aliases_return_the_canonical_response_identity() {
         filter: Arc::new(FilterEngine::new()),
         cache,
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         config_path: "/tmp/test-config.toml".into(),
         token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
@@ -665,9 +782,10 @@ async fn blocklist_stats_plan_aliases_return_the_canonical_response_identity() {
         upstream_count: 0,
         list_count: 1,
         list_statuses: Some(registry),
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         operator_rule_jobs: None,
+        audit: None,
         #[cfg(feature = "cluster")]
         cluster: None,
         #[cfg(feature = "cluster")]
@@ -786,6 +904,7 @@ fn registry_with_overlapping_substrings() -> Arc<ApiState> {
         filter,
         cache,
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         config_path: "/tmp/test-config.toml".into(),
         token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
@@ -799,9 +918,10 @@ fn registry_with_overlapping_substrings() -> Arc<ApiState> {
         upstream_count: 0,
         list_count: 3,
         list_statuses: Some(registry),
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         operator_rule_jobs: None,
+        audit: None,
         #[cfg(feature = "cluster")]
         cluster: None,
         #[cfg(feature = "cluster")]
@@ -1024,18 +1144,23 @@ fn load_current_config(path: &std::path::Path) -> crate::config::schema::ConfigV
 ///  - persists the receiver in a background drain task so
 ///    `reload_tx.send(...).await` does NOT see a closed channel
 ///    (would surface as a H-17 500 and mask the test's real
-///    assertion);
+///    assertion), and answers every reload as applied, as a healthy
+///    daemon would;
 ///  - shares an isolated, fresh `config_write_lock`.
 fn test_state_with_config_path(path: std::path::PathBuf) -> Arc<ApiState> {
-    let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel::<Option<u32>>(1);
+    let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel::<crate::ipc::ReloadBatch>(1);
     // Detach a drain task so the receiver outlives the helper return.
-    tokio::spawn(async move { while reload_rx.recv().await.is_some() {} });
+    tokio::spawn(async move {
+        while let Some(batch) = reload_rx.recv().await {
+            batch.answer(crate::ipc::ReloadReply::Applied);
+        }
+    });
     test_state_with_config_path_and_reload(path, reload_tx)
 }
 
 fn test_state_with_config_path_and_reload(
     path: std::path::PathBuf,
-    reload_tx: tokio::sync::mpsc::Sender<Option<u32>>,
+    reload_tx: tokio::sync::mpsc::Sender<crate::ipc::ReloadBatch>,
 ) -> Arc<ApiState> {
     let cache = DnsCache::new(&CacheConfig::default());
     let filter = Arc::new(FilterEngine::new());
@@ -1043,6 +1168,7 @@ fn test_state_with_config_path_and_reload(
         filter,
         cache,
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         config_path: path,
         token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
@@ -1056,9 +1182,10 @@ fn test_state_with_config_path_and_reload(
         upstream_count: 0,
         list_count: 0,
         list_statuses: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         operator_rule_jobs: None,
+        audit: None,
         #[cfg(feature = "cluster")]
         cluster: None,
         #[cfg(feature = "cluster")]
@@ -1075,7 +1202,7 @@ fn metadata_identity(path: &std::path::Path) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-/// rev-2606 §07 A2: `GET /api/config` must star BOTH bearer-token
+/// an internal review §07 A2: `GET /api/config` must star BOTH bearer-token
 /// hashes — `cluster.token_hash` used to ship verbatim while
 /// `api.token_hash` beside it was redacted. Asserts no 64-hex secret
 /// survives anywhere in the body.
@@ -1356,7 +1483,9 @@ async fn list_edit_releases_mutation_mutex_before_reload_send() {
     )
     .unwrap();
     let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel(1);
-    reload_tx.try_send(None).unwrap();
+    reload_tx
+        .try_send(crate::ipc::ReloadBatch::unanswered(None))
+        .unwrap();
     let state = test_state_with_config_path_and_reload(master.clone(), reload_tx);
     let source_a = "https://example.com/reload-a.txt";
     let source_b = "https://example.com/reload-b.txt";
@@ -1399,13 +1528,15 @@ async fn list_edit_releases_mutation_mutex_before_reload_send() {
     .await
     .expect("second edit must pass the mutation mutex while reload is blocked");
 
-    for _ in 0..2 {
-        assert_eq!(
-            tokio::time::timeout(TEST_TIMEOUT, reload_rx.recv())
-                .await
-                .expect("a blocked reload send must resume"),
-            Some(None)
-        );
+    // The filler batch first, then one batch per edit. Each edit waits
+    // for its answer, so answer each one as applied.
+    for _ in 0..3 {
+        let batch = tokio::time::timeout(TEST_TIMEOUT, reload_rx.recv())
+            .await
+            .expect("a blocked reload send must resume")
+            .expect("the reload channel stays open");
+        assert_eq!(batch.peer_uid, None);
+        batch.answer(crate::ipc::ReloadReply::Applied);
     }
     assert_eq!(
         tokio::time::timeout(TEST_TIMEOUT, add_a)
@@ -1611,6 +1742,7 @@ async fn h_16_query_domain_rejects_invalid_path_segment_with_400() {
         filter,
         cache,
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         config_path: "/tmp/unused.toml".into(),
         token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
@@ -1624,9 +1756,10 @@ async fn h_16_query_domain_rejects_invalid_path_segment_with_400() {
         upstream_count: 0,
         list_count: 0,
         list_statuses: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         operator_rule_jobs: None,
+        audit: None,
         #[cfg(feature = "cluster")]
         cluster: None,
         #[cfg(feature = "cluster")]
@@ -1675,6 +1808,44 @@ async fn add_list_on_current_schema_master_succeeds() {
     std::fs::remove_file(&path).ok();
 }
 
+// A broken include member refuses the edit with a 400 that holds the
+// line number of the syntax error but not the config line it quotes.
+#[tokio::test]
+async fn a_list_edit_refused_for_a_syntax_error_answers_without_the_quoted_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("profiles.d")).unwrap();
+    std::fs::write(
+        root.join("profiles.d/default.toml"),
+        "[profiles.default]\nnote = \"marker-7f3a\" oops\n",
+    )
+    .unwrap();
+    let master = root.join("config.toml");
+    std::fs::write(
+        &master,
+        "schema_version = 5\nincludes = [\"profiles.d/*.toml\"]\n\n[upstream]\nservers = [\"192.0.2.1:53\"]\n",
+    )
+    .unwrap();
+    let state = test_state_with_config_path(master);
+
+    let resp = add_list(
+        State(state),
+        Json(ListBody {
+            id: "https://example.com/broken-member.txt".into(),
+        }),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(!body.contains("marker-7f3a"), "{body}");
+    assert!(body.contains("line 2"), "{body}");
+}
+
 // ── T2.8 H-17: closed reload channel surfaces as 500 ──────────────
 #[tokio::test]
 async fn h_17_add_list_reload_channel_closed_returns_500_with_restart_hint() {
@@ -1686,12 +1857,13 @@ async fn h_17_add_list_reload_channel_closed_returns_500_with_restart_hint() {
 
     let cache = DnsCache::new(&CacheConfig::default());
     let filter = Arc::new(FilterEngine::new());
-    let (reload_tx, reload_rx) = tokio::sync::mpsc::channel::<Option<u32>>(1);
+    let (reload_tx, reload_rx) = tokio::sync::mpsc::channel::<crate::ipc::ReloadBatch>(1);
     drop(reload_rx);
     let state = Arc::new(ApiState {
         filter,
         cache,
         profiles: None,
+        query_load: Default::default(),
         stats: None,
         config_path: path.clone(),
         token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
@@ -1705,9 +1877,10 @@ async fn h_17_add_list_reload_channel_closed_returns_500_with_restart_hint() {
         upstream_count: 0,
         list_count: 0,
         list_statuses: None,
-        list_labels: Arc::new(vec![None; 64]),
+        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
         config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         operator_rule_jobs: None,
+        audit: None,
         #[cfg(feature = "cluster")]
         cluster: None,
         #[cfg(feature = "cluster")]
@@ -1729,17 +1902,14 @@ async fn h_17_add_list_reload_channel_closed_returns_500_with_restart_hint() {
     let body = read_body_json(resp).await;
     let msg = body["error"].as_str().unwrap();
     assert!(
-        msg.contains("systemctl reload purge-warden"),
+        msg.contains("systemctl status purge-warden"),
         "operator-facing 500 must name the recovery command, got: {msg}"
     );
-    // `reload`, NOT `restart`: warden binds its listener after ingesting
-    // the blocklists, so a restart costs a real DNS outage (~80s on a
-    // 12M-domain install) where SIGHUP costs nothing. The unit ships
-    // `ExecReload=/bin/kill -HUP $MAINPID` and `signal_loop`'s SIGHUP arm
-    // reaches the same `handle_reload` the IPC path failed to.
+    // A closed reload channel means `signal_loop` has returned: the daemon
+    // is stopping, and a SIGHUP would reach nobody.
     assert!(
-        !msg.contains("systemctl restart purge-warden"),
-        "recommending a restart here buys an outage for nothing, got: {msg}"
+        !msg.contains("systemctl reload"),
+        "a reload cannot run in a daemon that is stopping, got: {msg}"
     );
     assert!(
         !msg.contains("SendError"),
@@ -1756,6 +1926,103 @@ async fn h_17_add_list_reload_channel_closed_returns_500_with_restart_hint() {
         .sources
         .iter()
         .any(|src| src == "https://example.com/list-h17.txt"));
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[tokio::test]
+async fn update_with_the_reload_channel_closed_claims_no_saved_change() {
+    let (reload_tx, reload_rx) = tokio::sync::mpsc::channel::<crate::ipc::ReloadBatch>(1);
+    drop(reload_rx);
+    let state = test_state_with_config_path_and_reload("unused.toml".into(), reload_tx);
+
+    let resp = trigger_update(State(state)).await.into_response();
+
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = read_body_json(resp).await;
+    assert_eq!(body["error"].as_str(), Some("reload channel closed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn add_list_answers_202_when_the_reload_outlasts_the_rest_wait() {
+    let initial = "schema_version = 5\n\n[profiles.default]\ndisplay_name = \"Default\"\n\n[upstream]\nservers = [\"192.0.2.1:53\"]\n";
+    let path = api_mutation_temp_config(initial, "reload-pending");
+    // Held and never read, and full: a batch whose reload has not started
+    // holds the channel, so the send itself waits, inside the bound.
+    let (reload_tx, _reload_rx) = tokio::sync::mpsc::channel::<crate::ipc::ReloadBatch>(1);
+    reload_tx
+        .try_send(crate::ipc::ReloadBatch::unanswered(None))
+        .unwrap();
+    let state = test_state_with_config_path_and_reload(path.clone(), reload_tx);
+    let source = "https://example.com/list-pending.txt";
+    let started = tokio::time::Instant::now();
+
+    let resp = add_list(State(state), Json(ListBody { id: source.into() }))
+        .await
+        .into_response();
+
+    assert_eq!(started.elapsed(), REST_RELOAD_WAIT);
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body = read_body_json(resp).await;
+    assert_eq!(body["message"].as_str(), Some(REST_RELOAD_STILL_RUNNING));
+    assert!(!REST_RELOAD_STILL_RUNNING.contains(|c: char| c.is_ascii_digit()));
+    assert!(load_current_config(&path)
+        .lists
+        .sources
+        .iter()
+        .any(|src| src == source));
+
+    std::fs::remove_file(&path).ok();
+}
+
+/// A reload that ends without an answer has an unknown outcome: 202 at
+/// once, as the IPC callers read it, not a 500 and not the full wait.
+#[tokio::test(start_paused = true)]
+async fn update_answers_202_when_the_reload_ends_without_an_answer() {
+    let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel::<crate::ipc::ReloadBatch>(1);
+    // Each batch is dropped unanswered, as a signal loop that fails does.
+    tokio::spawn(async move { while reload_rx.recv().await.is_some() {} });
+    let state = test_state_with_config_path_and_reload("unused.toml".into(), reload_tx);
+    let started = tokio::time::Instant::now();
+
+    let resp = trigger_update(State(state)).await.into_response();
+
+    assert!(started.elapsed() < REST_RELOAD_WAIT);
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body = read_body_json(resp).await;
+    assert_eq!(body["message"].as_str(), Some(REST_RELOAD_STILL_RUNNING));
+}
+
+#[tokio::test]
+async fn add_list_answers_a_rejected_reload_with_409_and_keeps_the_source() {
+    let initial = "schema_version = 5\n\n[profiles.default]\ndisplay_name = \"Default\"\n\n[upstream]\nservers = [\"192.0.2.1:53\"]\n";
+    let path = api_mutation_temp_config(initial, "reload-rejected");
+    let reason = "reload requires daemon restart for runtime sections: cache";
+    let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel::<crate::ipc::ReloadBatch>(1);
+    tokio::spawn(async move {
+        while let Some(batch) = reload_rx.recv().await {
+            batch.answer(crate::ipc::ReloadReply::Rejected(reason.to_owned()));
+        }
+    });
+    let state = test_state_with_config_path_and_reload(path.clone(), reload_tx);
+    let source = "https://example.com/list-rejected.txt";
+
+    let resp = add_list(State(state), Json(ListBody { id: source.into() }))
+        .await
+        .into_response();
+
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = read_body_json(resp).await;
+    assert_eq!(
+        body["error"].as_str(),
+        Some(crate::ipc::errors::reload_rejected_message(reason).as_str())
+    );
+    // The edit is on disk; only the daemon refused to apply it.
+    assert!(load_current_config(&path)
+        .lists
+        .sources
+        .iter()
+        .any(|src| src == source));
 
     std::fs::remove_file(&path).ok();
 }
@@ -1779,9 +2046,105 @@ async fn healthz_body_carries_only_the_liveness_contract() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        vec!["filter_loaded", "status", "upstream_healthy"],
-        "healthz must publish liveness booleans only, got: {body}"
+        vec![
+            "degraded",
+            "filter_loaded",
+            "reasons",
+            "status",
+            "upstream_healthy"
+        ],
+        "healthz must publish liveness booleans and reason codes only, got: {body}"
     );
+}
+
+/// A daemon with no lists and a registry that carries the readiness gate.
+fn state_with_gate(open: bool) -> Arc<ApiState> {
+    let mut state = test_state_with_stats();
+    let registry = Arc::new(ListStatusRegistry::new(&[]));
+    registry
+        .health()
+        .filter_gate
+        .set(crate::lists::readiness::ReadinessGate::new(open))
+        .unwrap();
+    Arc::get_mut(&mut state).unwrap().list_statuses = Some(registry);
+    state
+}
+
+async fn healthz_answer(state: Arc<ApiState>) -> (StatusCode, serde_json::Value) {
+    let resp = healthz(State(state)).await.into_response();
+    (resp.status(), read_body_json(resp).await)
+}
+
+#[tokio::test]
+async fn healthz_answers_ok_on_an_intentionally_empty_list() {
+    let (status, body) = healthz_answer(state_with_gate(true)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "status": "ok",
+            "degraded": false,
+            "filter_loaded": true,
+            "upstream_healthy": true,
+            "reasons": [],
+        })
+    );
+}
+
+#[tokio::test]
+async fn healthz_stays_200_with_reason_codes_while_dns_filters() {
+    let state = state_with_gate(true);
+    let registry = state.list_statuses.as_ref().unwrap();
+    registry
+        .health()
+        .copy_refresh_failed
+        .store(true, Ordering::Relaxed);
+    let (status, body) = healthz_answer(state).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "status": "degraded",
+            "degraded": true,
+            "filter_loaded": true,
+            "upstream_healthy": true,
+            "reasons": ["copy_refresh_failed"],
+        })
+    );
+}
+
+#[tokio::test]
+async fn healthz_answers_503_only_when_dns_would_not_filter() {
+    let (status, body) = healthz_answer(state_with_gate(false)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "status": "unhealthy",
+            "degraded": false,
+            "filter_loaded": false,
+            "upstream_healthy": true,
+            "reasons": ["filter_not_ready"],
+        })
+    );
+}
+
+#[tokio::test]
+async fn metrics_publish_the_health_level() {
+    let state = state_with_gate(true);
+    let body = read_body_text(metrics(State(state.clone())).await.into_response()).await;
+    assert!(body.contains("purge_warden_health_level 0\n"), "{body}");
+
+    let registry = state.list_statuses.as_ref().unwrap();
+    registry
+        .health()
+        .api_listener_failed
+        .store(true, Ordering::Relaxed);
+    let body = read_body_text(metrics(State(state)).await.into_response()).await;
+    assert!(body.contains("purge_warden_health_level 1\n"), "{body}");
+
+    let body = read_body_text(metrics(State(state_with_gate(false))).await.into_response()).await;
+    assert!(body.contains("purge_warden_health_level 2\n"), "{body}");
 }
 
 /// A source the fetcher will refuse is a subscription that filters
@@ -2091,4 +2454,169 @@ async fn add_list_refuses_65th_source() {
     let initial = format!("schema_version = 5\n\n[profiles.default]\ndisplay_name = \"Default\"\n\n[upstream]\nservers = [\"192.0.2.1:53\"]\n\n[lists]\nsources = [{sources}]\n");
     let error = add_list_refusal(&initial, "addlist-65th", "https://example.com/list-64.txt").await;
     assert!(error.contains("too many list sources"), "{error}");
+}
+
+// ── a config lock that cannot be taken answers 503 ─────────────────
+
+/// A master in its own directory, so a held lock or a fence blocks no
+/// other test that shares a directory.
+fn list_edit_lock_master() -> (tempfile::TempDir, std::path::PathBuf, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let initial = "schema_version = 5\n\n[profiles.default]\ndisplay_name = \"Default\"\n\n[upstream]\nservers = [\"192.0.2.1:53\"]\n\n[lists]\nsources = [\"https://example.com/kept.txt\"]\n";
+    std::fs::write(&path, initial).unwrap();
+    (dir, path, initial.to_owned())
+}
+
+#[tokio::test]
+async fn add_list_answers_a_held_config_lock_with_503_and_writes_nothing() {
+    let (_dir, path, initial) = list_edit_lock_master();
+    let state = test_state_with_config_path(path.clone());
+    let held = crate::config::write_lock::acquire_for_write(&path).unwrap();
+
+    let started = Instant::now();
+    let resp = add_list(
+        State(state),
+        Json(ListBody {
+            id: "https://example.com/busy.txt".into(),
+        }),
+    )
+    .await
+    .into_response();
+    let waited = started.elapsed();
+
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        waited >= LIST_EDIT_LOCK_WAIT && waited < std::time::Duration::from_secs(30),
+        "{waited:?}"
+    );
+    let body = read_body_json(resp).await;
+    assert_eq!(
+        body["error"],
+        "another warden process holds the config tree lock (waited 10s); nothing was written"
+    );
+    drop(held);
+    assert_eq!(
+        load_current_config(&path).lists.sources,
+        ["https://example.com/kept.txt"]
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+}
+
+#[tokio::test]
+async fn remove_list_answers_a_migration_fence_with_503_at_once() {
+    let (_dir, path, initial) = list_edit_lock_master();
+    let migration = crate::config::write_lock::acquire_for_migration(&path).unwrap();
+    crate::config::migration_journal::create_fence(&migration).unwrap();
+    drop(migration);
+    let state = test_state_with_config_path(path.clone());
+
+    let started = Instant::now();
+    let resp = remove_list(
+        State(state),
+        Json(ListBody {
+            id: "https://example.com/kept.txt".into(),
+        }),
+    )
+    .await
+    .into_response();
+
+    assert!(started.elapsed() < LIST_EDIT_LOCK_WAIT);
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = read_body_json(resp).await;
+    assert_eq!(
+        body["error"],
+        "the config tree cannot be written now; see the daemon log; nothing was written"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+}
+
+/// [`test_state_with_config_path`] with an audit log beside `path`.
+fn test_state_with_audit(path: &std::path::Path) -> Arc<ApiState> {
+    let mut state = Arc::into_inner(test_state_with_config_path(path.to_path_buf()))
+        .expect("the helper keeps no other reference to the state");
+    state.audit = Some(
+        crate::config::audit::AuditWriter::open(crate::cli::commands::audit::audit_log_path_for(
+            path,
+        ))
+        .unwrap(),
+    );
+    Arc::new(state)
+}
+
+/// Every record in the audit log of the master at `path`.
+fn audit_record_count(path: &std::path::Path) -> usize {
+    crate::config::audit::tail(
+        &crate::cli::commands::audit::audit_log_path_for(path),
+        usize::MAX,
+    )
+    .unwrap()
+    .len()
+}
+
+fn assert_api_admin_list_record(path: &std::path::Path, action: &str, source: &str) {
+    use crate::config::audit::{AuditEvent, UorAuditOrigin};
+    let record = crate::cli::commands::audit_emit::last_record(path);
+    assert_eq!(record.event, AuditEvent::CliMutation);
+    assert_eq!(record.action.as_deref(), Some(action));
+    assert_eq!(record.actor.as_deref(), Some("api-admin"));
+    assert_eq!(record.origin, Some(UorAuditOrigin::Rest));
+    assert_eq!(record.scope.as_deref(), Some("global"));
+    assert_eq!(record.record_value.as_deref(), Some(source));
+    assert_eq!(
+        record.files,
+        vec![std::fs::canonicalize(path).unwrap().display().to_string()]
+    );
+    assert_eq!(record.uid, None);
+}
+
+#[tokio::test]
+async fn add_list_records_api_admin_actor() {
+    let (_dir, path, _) = list_edit_lock_master();
+    let state = test_state_with_audit(&path);
+    let source = "https://example.com/added.txt";
+
+    let resp = add_list(State(state.clone()), Json(ListBody { id: source.into() }))
+        .await
+        .into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_api_admin_list_record(&path, "lists.add", source);
+
+    let resp = add_list(State(state), Json(ListBody { id: source.into() }))
+        .await
+        .into_response();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        audit_record_count(&path),
+        1,
+        "a refused add records nothing"
+    );
+}
+
+#[tokio::test]
+async fn remove_list_records_api_admin_actor() {
+    let (_dir, path, _) = list_edit_lock_master();
+    let state = test_state_with_audit(&path);
+
+    let resp = remove_list(
+        State(state.clone()),
+        Json(ListBody {
+            id: "https://example.com/absent.txt".into(),
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        audit_record_count(&path),
+        0,
+        "a refused remove records nothing"
+    );
+
+    let source = "https://example.com/kept.txt";
+    let resp = remove_list(State(state), Json(ListBody { id: source.into() }))
+        .await
+        .into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_api_admin_list_record(&path, "lists.remove", source);
 }

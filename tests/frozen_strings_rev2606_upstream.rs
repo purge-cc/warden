@@ -1,4 +1,4 @@
-//! rev-2606 `rev2606-upstream-server-shape-lint` — frozen-strings test.
+//! an internal review `rev2606-upstream-server-shape-lint` — frozen-strings test.
 //!
 //! Pins the operator-facing strings coined when `config lint` gained
 //! upstream server-shape validation: the two new emptiness consts for the

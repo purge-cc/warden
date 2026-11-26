@@ -5,7 +5,7 @@
 //! `src/config/schema/validator.rs::check_profiles` in the
 //! `if let Some(ecs) = &profile.ecs { ... }` branch and fire whenever a
 //! per-profile source prefix is set outside the legal range, regardless
-//! of `mode` (cfg-validator-05, rev-2606 — pre-fix the checks were
+//! of `mode` (cfg-validator-05, an internal review — pre-fix the checks were
 //! gated on an explicit `mode = "subnet"`, so inherited-mode profiles
 //! loaded out-of-range prefixes clean and ECS silently never fired).
 //!

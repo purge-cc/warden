@@ -58,6 +58,8 @@ fn all_requests() -> Vec<ReadRequest> {
             expected_config_revision: "config-r1".into(),
             expected_pack_revision: "pack-r1".into(),
         },
+        ReadRequest::AgentPending,
+        ReadRequest::AgentJournal { before: None },
         #[cfg(feature = "cluster")]
         ReadRequest::ClusterStatus,
         #[cfg(feature = "cluster")]

@@ -30,7 +30,7 @@ use crate::common::domain::is_valid_domain;
 ///
 /// # Why 20M, and why a cap at all
 ///
-/// The cap is a supply-chain defence (CLAUDE.md rule 4: external lists
+/// The cap is a supply-chain defence (the project rules rule 4: external lists
 /// are hostile by assumption) and is **not** to be removed. A list past
 /// the cap is refused for the cycle, not truncated.
 ///

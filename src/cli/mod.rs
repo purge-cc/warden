@@ -118,9 +118,11 @@ pub enum Commands {
     },
     /// Test if a domain would be blocked.
     ///
-    /// Exit code: 0 ALLOWED · 3 BLOCKED · 1 no verdict could be obtained
-    /// (daemon unreachable, or `--blocklist` unreadable). Branch on the
-    /// code rather than grepping stdout — "blocked" and "could not ask"
+    /// Exit code: 0 ALLOWED · 3 BLOCKED, or with `--client` a client the
+    /// daemon refuses (outside the source list, or with no profile) · 1 no
+    /// verdict could be obtained (daemon unreachable, `--blocklist`
+    /// unreadable, or a daemon that does not support `--client`). Branch on
+    /// the code rather than grepping stdout — "blocked" and "could not ask"
     /// are deliberately different codes.
     Query {
         /// Domain name to test
@@ -128,6 +130,10 @@ pub enum Commands {
         /// Path to a blocklist file (one domain per line)
         #[arg(short, long)]
         blocklist: Option<String>,
+        /// Answer for this client IP instead of the default profile, and
+        /// show the profile, match level and device or group it gets.
+        #[arg(long, value_name = "IP", conflicts_with = "blocklist")]
+        client: Option<std::net::IpAddr>,
     },
     /// Initialize system: create user, dirs, default config (requires root).
     /// Prompts for the default profile and initial blocklist subscriptions.
@@ -270,8 +276,9 @@ pub enum Commands {
     /// overrides for a device or group. Authoring stays with
     /// `warden device quiet` (one-shot) or the config file (recurring);
     /// this verb is the recovery path: list what exists, remove a
-    /// leftover or cancel a quiet early. Expired entries are pruned
-    /// automatically.
+    /// leftover or cancel a quiet early. An expired entry is inactive and
+    /// stays in the file until `warden device quiet` runs or this verb
+    /// removes it.
     Schedule {
         #[command(subcommand)]
         action: ScheduleAction,
@@ -345,6 +352,16 @@ pub enum Commands {
         #[command(subcommand)]
         action: TokenAction,
     },
+    /// Manage agent credentials for the MCP endpoint
+    Credential {
+        #[command(subcommand)]
+        action: CredentialAction,
+    },
+    /// Agent access on this host
+    Agent {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
     /// Manage primary/secondary cluster replication.
     Cluster {
         #[command(subcommand)]
@@ -379,7 +396,7 @@ pub enum Commands {
         /// Filter by client name or IP (substring match)
         #[arg(long)]
         client: Option<String>,
-        /// Show only blocked queries
+        /// Show only blocked queries and security refusals
         #[arg(long)]
         blocked: bool,
         /// Filter by domain (substring match)
@@ -405,10 +422,13 @@ pub enum Commands {
     /// Ask the running daemon to reload its configuration and lists via
     /// the authenticated IPC socket.
     ///
-    /// Exit code: 0 the daemon reloaded · 1 it did not (not running, no
-    /// token, or the reload was refused). Unlike the reload that follows
-    /// an entity edit, here the reload IS the operation, so a daemon that
-    /// is down is a failure and not a "takes effect on next start".
+    /// Waits for the outcome. Exit code: 0 the daemon reloaded · 1 it did
+    /// not (not running, no token, or the reload was refused, with the
+    /// reason) · 2 the config did not load, so nothing was sent · 5 the
+    /// reload is still running and may still apply. Unlike
+    /// the reload that follows an entity edit, here the reload IS the
+    /// operation, so a daemon that is down is a failure and not a "takes
+    /// effect on next start".
     Reload,
     /// Manage static local DNS records (A / AAAA / CNAME) — global table
     /// or scoped to a single profile.
@@ -1006,6 +1026,14 @@ pub enum ConfigAction {
         /// Mutually exclusive with an explicit archive path and `--list`.
         #[arg(long, conflicts_with_all = ["archive", "list"])]
         latest: bool,
+        /// Skip the confirmation prompt; the list of changes still prints.
+        /// Required for non-TTY callers (scripts, CI).
+        #[arg(long, conflicts_with = "list")]
+        yes: bool,
+        /// Restore an archive whose `[node] id` is not this node's. Cluster
+        /// members stay refused. The daemon then needs a restart.
+        #[arg(long, conflicts_with = "list")]
+        allow_other_host: bool,
     },
     /// Render the built-in default (scaffold) config to stdout as TOML.
     /// Pure: no root, no file writes, ignores the resolved config path.
@@ -1035,6 +1063,27 @@ pub enum ConfigAction {
         /// /var/lib/purge-warden, or roll back an incomplete forward run.
         #[arg(long)]
         reverse: bool,
+    },
+    /// Show an interrupted policy transaction that recovery refuses, or
+    /// abandon it.
+    ///
+    /// Offline: stop the daemon first. Without flags it prints the phase,
+    /// the receipt, the actor, the request ID, the operation and each member
+    /// file with its state and digests, and changes nothing.
+    ///
+    /// `--abandon` runs normal recovery first and abandons nothing when that
+    /// succeeds. When recovery refuses, it records the transaction as
+    /// finished and keeps every member file as it is. It never overrides a
+    /// refusal about ownership, modes, the receipt store or an unreadable
+    /// journal. Run `warden config lint` after an abandon.
+    ///
+    /// Exit code: 0 nothing to do, recovered, or abandoned · 1 refused or
+    /// failed.
+    Recover {
+        /// Record the transaction as finished when normal recovery refuses.
+        /// Keeps every member file as it is.
+        #[arg(long)]
+        abandon: bool,
     },
 }
 
@@ -1571,7 +1620,7 @@ pub enum GroupAction {
         #[arg(long)]
         into: Option<PathBuf>,
     },
-    /// Remove a group (must not be referenced by any device).
+    /// Remove a group (refused while a device's groups field or a schedule names it).
     Remove {
         id: String,
         #[arg(long)]
@@ -1870,6 +1919,151 @@ pub enum TokenAction {
     Generate,
     /// Regenerate API token (replaces existing)
     Regenerate,
+}
+
+#[derive(Subcommand)]
+pub enum CredentialAction {
+    /// Create an agent credential and print its secret once
+    Add {
+        /// Credential name: 1-32 characters, each a-z, 0-9 or a hyphen
+        name: String,
+        /// read-only, ask-for-approval or automatic
+        #[arg(long, value_name = "LEVEL")]
+        level: String,
+        /// Let the credential read query-log rows (yes or no). Without the
+        /// flag, add asks on a terminal and answers no otherwise
+        #[arg(long, value_name = "BOOL", value_parser = clap::builder::BoolishValueParser::new())]
+        logs: Option<bool>,
+        /// First UTC day the credential stops working (YYYY-MM-DD), or never.
+        /// Default: 90 days for ask-for-approval, automatic or query-log
+        /// access, else never
+        #[arg(long, value_name = "DATE")]
+        expires: Option<String>,
+    },
+    /// List agent credentials with expiry, last use and locks
+    List {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete an agent credential; its secret is refused after the reload
+    Revoke {
+        /// Credential name
+        name: String,
+    },
+    /// Give an agent credential a new secret and id, keeping its access; the
+    /// old secret can change nothing at once and is refused after the reload
+    Replace {
+        /// Credential name
+        name: String,
+        /// First UTC day the new secret stops working (YYYY-MM-DD), or never.
+        /// Default: 90 days for ask-for-approval, automatic or query-log
+        /// access, else never
+        #[arg(long, value_name = "DATE")]
+        expires: Option<String>,
+    },
+    /// Set the level of an agent credential: read-only, ask-for-approval or
+    /// automatic. A raise gives it a new secret, printed once
+    Level {
+        /// Credential name
+        name: String,
+        /// read-only, ask-for-approval or automatic
+        #[arg(value_name = "LEVEL")]
+        level: String,
+        /// For a raise: first UTC day the new secret stops working
+        /// (YYYY-MM-DD), or never. Default: the expiry it has, or 90 days
+        /// when it has none
+        #[arg(long, value_name = "DATE")]
+        expires: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AgentAction {
+    /// The TLS certificate agents pin with WARDEN_TLS_SHA256
+    Cert {
+        #[command(subcommand)]
+        action: AgentCertAction,
+    },
+    /// List the agent plans that wait for your approval, and recent agent events
+    Pending,
+    /// Show a pending agent plan and apply it once you type yes (needs a terminal)
+    Approve {
+        /// Pending plan id, from `warden agent pending`
+        id: String,
+    },
+    /// Reject a pending agent plan
+    Reject {
+        /// Pending plan id, from `warden agent pending`
+        id: String,
+    },
+    /// Turn agent access on: the listener for /mcp, the certificate it needs,
+    /// the sources it admits and one credential, in one config write, then
+    /// reload. The REST API is never turned on
+    Enable {
+        /// Address and port agents connect to, such as 192.168.1.10:8053.
+        /// With the REST API on, it must be its `[api] listen`
+        #[arg(long, value_name = "LISTEN_ADDR")]
+        listen: SocketAddr,
+        /// A name or IP address agents connect to, for a generated
+        /// certificate; repeat for more. A `0.0.0.0` or `[::]` listen needs one
+        #[arg(long = "san", value_name = "NAME_OR_IP")]
+        san: Vec<String>,
+        /// The sources /mcp admits, comma-separated, written as given.
+        /// Default: the list already configured, none on a loopback listen
+        /// (loopback only), else the local subnet of the listen address
+        #[arg(long, value_name = "CIDR")]
+        allow_from: Option<String>,
+        /// Confirm a loopback listen, which only agents on this host reach
+        #[arg(long)]
+        loopback: bool,
+        /// Credential name. One that exists is kept as it is and gets no new
+        /// secret; a --level or --logs given must match it, and --expires
+        /// applies only to a new credential
+        #[arg(long, value_name = "NAME", default_value = "agent")]
+        name: String,
+        /// read-only (the default), ask-for-approval or automatic
+        #[arg(long, value_name = "LEVEL")]
+        level: Option<String>,
+        /// Let the credential read query-log rows (yes or no). Without the
+        /// flag, enable asks on a terminal when it creates the credential,
+        /// and answers no otherwise
+        #[arg(long, value_name = "BOOL", value_parser = clap::builder::BoolishValueParser::new())]
+        logs: Option<bool>,
+        /// First UTC day the credential stops working (YYYY-MM-DD), or never;
+        /// for a new credential only. Default: 90 days for ask-for-approval,
+        /// automatic or query-log access, else never
+        #[arg(long, value_name = "DATE")]
+        expires: Option<String>,
+        /// Write the .env block to this new file, mode 0600, instead of
+        /// printing it
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
+    },
+    /// Turn agent access off and reload; credentials and the certificate are
+    /// kept
+    Disable,
+}
+
+#[derive(Subcommand)]
+pub enum AgentCertAction {
+    /// Show the certificate the API listener serves and its fingerprint
+    Show,
+    /// Generate a new self-signed certificate for the API listener. The
+    /// first run sets `[api]` tls_cert and tls_key to it; a certificate you
+    /// configured is never replaced. Every agent then needs the new
+    /// WARDEN_TLS_SHA256
+    ///
+    /// A LAN listen needs its certificate first: set `[api]` listen back to a
+    /// loopback address, run `warden agent cert regenerate --san ADDR`, then
+    /// set listen to ADDR:PORT.
+    Regenerate {
+        /// A name or IP address agents connect to; repeat for more. The
+        /// certificate always carries the IP address of a specific `[api]`
+        /// listen
+        #[arg(long = "san", value_name = "NAME_OR_IP")]
+        san: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]

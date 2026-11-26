@@ -1609,7 +1609,7 @@ async fn l7b_paste_reaches_the_label_form() {
     );
 }
 
-// ── rev-2607 (#9): Profile modal must honor ↑/↓ like its siblings ──
+// ── an internal review (#9): Profile modal must honor ↑/↓ like its siblings ──
 //
 // The shared modal legend (`modal_form::keys_line`) advertises
 // "↹/↑↓ move" under every grid modal. Subnet and Local-DNS already

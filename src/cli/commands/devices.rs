@@ -23,8 +23,12 @@ use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
 #[cfg(test)]
 use crate::config::loader::load_current_config as load_config;
 use crate::config::loader::{load_config_for_schema_under_guard, load_current_config};
+use crate::config::schema::validator::{device_without_mac_warning, is_ip_only_under_enforcement};
 use crate::config::schema::{Device, Id, ScheduleTargetType, TARGET_SCHEMA_VERSION_V5};
 use crate::config::write_lock::{acquire_for_write, ConfigWriteLock};
+use crate::ipc::protocol::DevicePatch;
+use crate::policy_write::{apply_device_patch, find_id_entry_mut, showable_text, ScheduleOp};
+use crate::tui::text::terminal_safe;
 
 /// List configured devices against the on-disk config.
 ///
@@ -36,7 +40,7 @@ pub fn run_list(config_path: &Path) -> anyhow::Result<()> {
     let devices = &loaded.config.devices;
     if devices.is_empty() {
         println!("no devices configured");
-        println!("add one with: warden device add <id> --ip <ip> --profile <profile>");
+        println!("add one with: warden device add <id> --mac <mac> --profile <profile>");
         return Ok(());
     }
     println!("configured devices ({}):", devices.len());
@@ -61,7 +65,7 @@ pub fn run_list(config_path: &Path) -> anyhow::Result<()> {
         println!(
             "  {id} \"{name}\"{ip}{mac}{profile}{groups}",
             id = d.id.as_str(),
-            name = d.display_name
+            name = terminal_safe(&d.display_name)
         );
     }
     Ok(())
@@ -138,6 +142,14 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// The PROFILE cell. `*` points at the marker lines under the table.
+fn profile_cell(d: &crate::ipc::protocol::MappedDeviceDto) -> String {
+    match d.mac_drop {
+        Some(_) => format!("{}*", truncate(&d.profile, 9)),
+        None => truncate(&d.profile, 10),
+    }
+}
+
 /// Render a [`DeviceViewDto`](crate::ipc::protocol::DeviceViewDto) as a
 /// two-section text table — mapped (`[[devices]]` joined with live
 /// stats) then observed-but-unmapped, each with MAC + OUI vendor. Pure
@@ -165,15 +177,20 @@ fn render_device_view(view: &crate::ipc::protocol::DeviceViewDto) -> String {
             let _ = writeln!(
                 out,
                 "  {:<14} {:<15} {:<17} {:<18} {:>8} {:>7.1}% {:<10} {:>9}",
-                truncate(&d.name, 14),
+                truncate(&terminal_safe(&d.name), 14),
                 truncate(&d.ip, 15),
                 truncate(d.mac.as_deref().unwrap_or("-"), 17),
                 truncate(d.vendor.as_deref().unwrap_or("-"), 18),
                 d.queries,
                 blocked_pct(d.queries, d.blocked),
-                truncate(&d.profile, 10),
+                profile_cell(d),
                 format_last_seen(d.last_seen),
             );
+        }
+        for d in &view.mapped {
+            if let Some(marker) = &d.mac_drop {
+                let _ = writeln!(out, "  * {}: {}", terminal_safe(&d.name), marker.line());
+            }
         }
     }
 
@@ -203,7 +220,7 @@ fn render_device_view(view: &crate::ipc::protocol::DeviceViewDto) -> String {
         }
         let _ = writeln!(
             out,
-            "  map one with: warden device add <id> --ip <ip> --profile <profile>"
+            "  map one with: warden device add <id> --mac <mac> --profile <profile>"
         );
     }
 
@@ -234,7 +251,7 @@ fn render_device_detail(dev: &Device) -> String {
     let mut out = String::new();
 
     let _ = writeln!(out, "id:           {}", dev.id.as_str());
-    let _ = writeln!(out, "display_name: {}", dev.display_name);
+    let _ = writeln!(out, "display_name: {}", terminal_safe(&dev.display_name));
     match dev.ip {
         Some(ip) => {
             let _ = writeln!(out, "ip:           {ip}");
@@ -267,16 +284,16 @@ fn render_device_detail(dev: &Device) -> String {
         let _ = writeln!(out, "groups:       {}", g.join(", "));
     }
     if let Some(owner) = &dev.owner {
-        let _ = writeln!(out, "owner:        {owner}");
+        let _ = writeln!(out, "owner:        {}", terminal_safe(owner));
     }
     if let Some(dn) = &dev.device_type {
-        let _ = writeln!(out, "device_type:  {dn}");
+        let _ = writeln!(out, "device_type:  {}", terminal_safe(dn));
     }
     if let Some(dept) = &dev.department {
-        let _ = writeln!(out, "department:   {dept}");
+        let _ = writeln!(out, "department:   {}", terminal_safe(dept));
     }
     if let Some(notes) = &dev.notes {
-        let _ = writeln!(out, "notes:        {notes}");
+        let _ = writeln!(out, "notes:        {}", terminal_safe(notes));
     }
 
     if dev.unfiltered {
@@ -315,8 +332,8 @@ pub async fn run_add(
         bail!(
             "at least one of --ip or --mac is required — a device without \
              identity is unreachable by the resolver. Examples:\n  \
-             warden device add {id} --ip 10.10.1.42\n  \
-             warden device add {id} --mac AA:BB:CC:DD:EE:FF"
+             warden device add {id} --mac AA:BB:CC:DD:EE:FF\n  \
+             warden device add {id} --ip 10.10.1.42"
         );
     }
 
@@ -399,6 +416,7 @@ pub async fn run_add(
     });
 
     println!("added device {id} → {path}", path = target_path.display());
+    warn_if_ip_only(config_path, id);
 
     let outcome = ipc_reload::attempt_reload(socket_path).await;
     ipc_reload::report_reload_outcome(&outcome);
@@ -435,11 +453,32 @@ pub async fn run_set(
             .with_files([config_path, target_path.as_path()])
     });
     println!("updated {id}.{field} = {value}");
+    if matches!(field, "ip" | "mac") {
+        warn_if_ip_only(config_path, id);
+    }
 
     let outcome = ipc_reload::attempt_reload(socket_path).await;
     ipc_reload::report_reload_outcome(&outcome);
 
     Ok(())
+}
+
+/// Warn when the write just made left this device with an address and no MAC
+/// under `enforce_device_mac`. Prints nothing if the read fails: the write
+/// already went through the validator.
+fn warn_if_ip_only(config_path: &Path, id: &str) {
+    let now = time::OffsetDateTime::now_utc();
+    let Ok(loaded) = load_current_config(config_path, now) else {
+        return;
+    };
+    let config = &loaded.config;
+    if config
+        .devices
+        .iter()
+        .any(|d| d.id.as_str() == id && is_ip_only_under_enforcement(config, d))
+    {
+        eprintln!("warning: {}", device_without_mac_warning(id));
+    }
 }
 
 /// Apply a single field change without printing or reloading. Extracted
@@ -689,6 +728,19 @@ fn build_device_value(
     department: Option<&str>,
     notes: Option<&str>,
 ) -> anyhow::Result<Value> {
+    // The text checks a plan runs, so the CLI refuses the same text.
+    let texts = [
+        ("display_name", Some(display_name)),
+        ("owner", owner),
+        ("device_type", device_field),
+        ("department", department),
+        ("notes", notes),
+    ];
+    for (field, value) in texts {
+        if let Some(value) = value {
+            showable_text(field, value).map_err(|error| anyhow::anyhow!(error.message))?;
+        }
+    }
     let mut tbl = toml::map::Map::new();
     tbl.insert("id".into(), Value::String(id.to_string()));
     tbl.insert(
@@ -732,55 +784,74 @@ fn apply_device_field(entry: &mut Value, field: &str, value: &str) -> anyhow::Re
     let table = entry
         .as_table_mut()
         .ok_or_else(|| anyhow::anyhow!("device entry is not a TOML table"))?;
-    match field {
+    let text_fields = [
+        "display_name",
+        "owner",
+        "device",
+        "device_type",
+        "department",
+        "notes",
+        "network_name",
+    ];
+    if text_fields.contains(&field) {
+        showable_text(field, value).map_err(|error| anyhow::anyhow!(error.message))?;
+    }
+    let clear = value.is_empty() || value == "none";
+    let text = (!clear).then(|| value.to_string());
+    let patch = match field {
+        // The shared patch sets these two fields but cannot clear them.
+        "ip" | "profile" if clear => {
+            table.remove(field);
+            return Ok(());
+        }
         "ip" => {
-            if value.is_empty() || value == "none" {
-                table.remove("ip");
-            } else {
-                let parsed: IpAddr = value
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid IP: {value}"))?;
-                table.insert("ip".into(), Value::String(parsed.to_string()));
+            let parsed: IpAddr = value
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid IP: {value}"))?;
+            DevicePatch {
+                ip: Some(parsed),
+                ..DevicePatch::default()
             }
         }
-        "mac" => {
-            if value.is_empty() || value == "none" {
-                table.remove("mac");
-            } else {
-                table.insert("mac".into(), Value::String(value.to_string()));
-            }
-        }
-        "profile" => {
-            if value.is_empty() || value == "none" {
-                table.remove("profile");
-            } else {
-                table.insert("profile".into(), Value::String(value.to_string()));
-            }
-        }
+        "mac" => DevicePatch {
+            mac: Some(text),
+            ..DevicePatch::default()
+        },
+        "profile" => DevicePatch {
+            profile: Some(value.to_string()),
+            ..DevicePatch::default()
+        },
         "display_name" => {
             if value.is_empty() {
                 bail!("display_name cannot be empty");
             }
-            table.insert("display_name".into(), Value::String(value.to_string()));
+            DevicePatch {
+                new_name: Some(value.to_string()),
+                ..DevicePatch::default()
+            }
         }
         "device" | "device_type" => {
             // Accept both the canonical `device_type` and the
             // legacy `device` spelling, but always write the canonical key
             // (and clear any legacy key) so on-disk vocabulary converges.
             table.remove("device");
-            if value.is_empty() || value == "none" {
-                table.remove("device_type");
-            } else {
-                table.insert("device_type".into(), Value::String(value.to_string()));
+            DevicePatch {
+                device_type: Some(text),
+                ..DevicePatch::default()
             }
         }
-        "owner" | "department" | "notes" => {
-            if value.is_empty() || value == "none" {
-                table.remove(field);
-            } else {
-                table.insert(field.into(), Value::String(value.to_string()));
-            }
-        }
+        "owner" => DevicePatch {
+            owner: Some(text),
+            ..DevicePatch::default()
+        },
+        "department" => DevicePatch {
+            department: Some(text),
+            ..DevicePatch::default()
+        },
+        "notes" => DevicePatch {
+            notes: Some(text),
+            ..DevicePatch::default()
+        },
         // The generic field-setter is a route to the `tags` array that
         // `refuse_tag_writes` does not cover — `refuse_tag_writes` guards
         // `warden device tag add`, a verb that announces itself as a tag
@@ -796,39 +867,38 @@ fn apply_device_field(entry: &mut Value, field: &str, value: &str) -> anyhow::Re
         // gone is its effect, and only a message that says so points the
         // operator anywhere useful.
         "tags" => bail!("{}", super::entity_tags::TAGS_RETIRED),
-        "groups" => {
-            let parts: Vec<Value> = value
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(|s| Value::String(s.to_string()))
-                .collect();
-            if parts.is_empty() {
-                table.remove("groups");
-            } else {
-                table.insert("groups".into(), Value::Array(parts));
-            }
-        }
-        "network_name" => {
-            if value.is_empty() || value == "none" {
-                table.remove("network_name");
-            } else {
-                table.insert("network_name".into(), Value::String(value.to_string()));
-            }
-        }
+        "groups" => DevicePatch {
+            groups: Some(
+                value
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect(),
+            ),
+            ..DevicePatch::default()
+        },
+        "network_name" => DevicePatch {
+            network_name: Some(text),
+            ..DevicePatch::default()
+        },
         "network_name_wildcard" => {
             let parsed = match value.to_ascii_lowercase().as_str() {
                 "true" | "on" | "yes" | "1" => true,
                 "false" | "off" | "no" | "0" => false,
                 other => bail!("invalid boolean for network_name_wildcard: {other}"),
             };
-            table.insert("network_name_wildcard".into(), Value::Boolean(parsed));
+            DevicePatch {
+                network_name_wildcard: Some(parsed),
+                ..DevicePatch::default()
+            }
         }
         other => bail!(
             "unknown field: {other}. Valid: ip, mac, profile, display_name, owner, device, \
              department, notes, groups, network_name, network_name_wildcard"
         ),
-    }
+    };
+    apply_device_patch(table, &patch);
     Ok(())
 }
 
@@ -899,7 +969,11 @@ pub async fn run_set_unfiltered(
     let tbl = entry
         .as_table_mut()
         .ok_or_else(|| anyhow::anyhow!("device entry is not a TOML table"))?;
-    tbl.insert("unfiltered".into(), Value::Boolean(value));
+    let patch = DevicePatch {
+        unfiltered: Some(value),
+        ..DevicePatch::default()
+    };
+    apply_device_patch(tbl, &patch);
     write_value_validated_locked(&guard, config_path, &target_path, &doc)?;
     drop(guard);
 
@@ -924,31 +998,6 @@ pub async fn run_set_unfiltered(
     let outcome = ipc_reload::attempt_reload(socket_path).await;
     ipc_reload::report_reload_outcome(&outcome);
     Ok(())
-}
-
-/// Find a mutable reference to an id-keyed entry inside an array-of-tables.
-fn find_id_entry_mut<'a>(
-    doc: &'a mut Value,
-    key: &str,
-    find_value: &str,
-) -> anyhow::Result<Option<&'a mut Value>> {
-    let table = doc
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("config root is not a TOML table"))?;
-    let Some(array) = table.get_mut(key) else {
-        return Ok(None);
-    };
-    let arr = array
-        .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("`{key}` must be an array of tables"))?;
-    for item in arr.iter_mut() {
-        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-            if id == find_value {
-                return Ok(Some(item));
-            }
-        }
-    }
-    Ok(None)
 }
 
 fn profile_names(
@@ -1053,21 +1102,24 @@ pub async fn run_quiet(
     }
 
     // Self-clean: drop already-expired schedules before appending the new
-    // one, so repeated quiets never accumulate dead rows even when the
-    // daemon (and its 60 s tick prune) isn't running. Best-effort —
+    // one, so repeated quiets never accumulate dead rows. Nothing else
+    // prunes them: the daemon's 60 s schedule tick only refreshes the
+    // schedules (`handle_schedule_tick` calls `refresh_schedules`). Best-effort —
     // expired rows are inert, so a prune failure must not block the quiet.
-    match super::schedules::prune_expired_schedules_locked(&guard, config_path, now) {
-        Ok(pruned) if !pruned.is_empty() => {
-            println!(
-                "pruned {} expired schedule(s): {}",
-                pruned.len(),
-                pruned.join(", ")
-            );
-        }
-        Ok(_) => {}
+    let pruned = match super::schedules::prune_expired_schedules_locked(&guard, config_path, now) {
+        Ok(pruned) => pruned,
         Err(e) => {
             eprintln!("warning: could not prune expired schedules: {e:#}");
+            Vec::new()
         }
+    };
+    let pruned_ids: Vec<&str> = pruned.iter().map(|(id, _)| id.as_str()).collect();
+    if !pruned.is_empty() {
+        println!(
+            "pruned {} expired schedule(s): {}",
+            pruned.len(),
+            pruned_ids.join(", ")
+        );
     }
 
     // Formatted once and reused: the schedule row and the success line must
@@ -1108,19 +1160,16 @@ block_all = true
     // wrap). NOT `00:00-23:59`: window matching is end-exclusive, so
     // that form would leave the quieted device unfiltered for the
     // 23:59 minute every day.
-    let sched_entry: Value = toml::from_str(&format!(
-        r#"id = "{sched_id}"
-display_name = "Quiet device {id}"
-target_type = "device"
-target_id = "{id}"
-profile = "blocked"
-days = ["all"]
-hours = "00:00-00:00"
-expires_at = "{ts}"
-"#,
-        ts = expires_rfc3339
-    ))
-    .context("building quiet schedule")?;
+    let sched_entry = ScheduleOp::Add {
+        id: sched_id.clone(),
+        display_name: format!("Quiet device {id}"),
+        target_type: "device".into(),
+        target_id: id.to_string(),
+        profile: "blocked".into(),
+        days: vec!["all".into()],
+        hours: "00:00-00:00".into(),
+        expires_at: Some(expires_rfc3339.clone()),
+    };
 
     let target_path = resolve_target_file_locked(
         &guard,
@@ -1135,21 +1184,31 @@ expires_at = "{ts}"
     // resolves to the same id and must replace rather than stack a duplicate.
     // Safe because this builder writes every `Schedule` field — pinned by the
     // exhaustive destructuring test in this module, not by this sentence.
-    upsert_id_keyed(&mut doc, "schedules", &sched_id, sched_entry)?;
+    sched_entry.stage(&mut doc)?;
     write_value_validated_locked(&guard, config_path, &target_path, &doc)?;
     drop(guard);
 
     let id_for_audit = id.to_string();
     let sched_for_audit = sched_id.clone();
     let target_for_audit = target_path.clone();
+    let pruned_for_audit = pruned_ids.join(",");
     persist_cli_mutation_audit(config_path, move || {
-        AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
+        // The files the prune rewrote, besides the master and the new row's file.
+        let files = [config_path, target_for_audit.as_path()]
+            .into_iter()
+            .chain(pruned.iter().map(|(_, file)| file.as_path()));
+        let rec = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
             .with_uid(current_uid())
             .with_action("device.quiet")
             .with_scope("device")
             .with_target_id(id_for_audit)
             .with_record_value(sched_for_audit)
-            .with_files([config_path, target_for_audit.as_path()])
+            .with_files(files);
+        if pruned_for_audit.is_empty() {
+            rec
+        } else {
+            rec.with_fields_after(format!("pruned={pruned_for_audit}"))
+        }
     });
 
     if !blocked_existed {
@@ -1167,6 +1226,7 @@ expires_at = "{ts}"
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::schema::validator::DEVICE_WITHOUT_MAC_IS_DROPPED;
 
     fn mk_minimal(dir: &tempfile::TempDir) -> PathBuf {
         let master = dir.path().join("config.toml");
@@ -1299,6 +1359,7 @@ servers = ["192.0.2.1:53"]
                 hourly_queries: vec![],
                 hourly_blocked: None,
                 unfiltered: false,
+                mac_drop: None,
             }],
             unmapped: vec![UnmappedDeviceDto {
                 ip: "10.0.0.9".into(),
@@ -1330,9 +1391,88 @@ servers = ["192.0.2.1:53"]
         // Unmapped row carries its own ARP MAC + vendor.
         assert!(out.contains("11:22:33:44:55:66"), "out={out}");
         assert!(out.contains("Acme Corp"), "out={out}");
+        assert!(
+            out.contains("map one with: warden device add <id> --mac <mac> --profile <profile>"),
+            "out={out}"
+        );
         // New columns present in the header.
         assert!(out.contains("MAC"), "out={out}");
         assert!(out.contains("VENDOR"), "out={out}");
+    }
+
+    #[test]
+    fn live_list_marks_a_device_that_enforce_device_mac_drops() {
+        use crate::ipc::protocol::{DeviceViewDto, MacDropDto, MacDropReason, MappedDeviceDto};
+
+        let device = |name: &str, profile: &str, mac_drop| MappedDeviceDto {
+            ip: "192.0.2.5".into(),
+            name: name.into(),
+            mac: None,
+            mac_aliases: vec![],
+            profile: profile.into(),
+            owner: None,
+            device_type: None,
+            department: None,
+            queries: 0,
+            queries_today: 0,
+            blocked: 0,
+            blocked_24h: 0,
+            cache_hits: 0,
+            last_seen: 0,
+            online: false,
+            vendor: None,
+            groups: vec![],
+            notes: None,
+            network_name: None,
+            network_name_wildcard: false,
+            id: None,
+            hourly_queries: vec![],
+            hourly_blocked: None,
+            unfiltered: false,
+            mac_drop,
+        };
+        let marker = |reason, ip: &str| {
+            Some(MacDropDto {
+                reason,
+                ip: ip.into(),
+                profile: "adults".into(),
+            })
+        };
+        let view = DeviceViewDto {
+            mapped: vec![
+                device("tv", "kids", marker(MacDropReason::NoMac, "192.0.2.50")),
+                device(
+                    "cam",
+                    "a-long-profile",
+                    marker(MacDropReason::OtherMac, "192.0.2.51"),
+                ),
+                device("printer", "a-long-profile", None),
+            ],
+            unmapped: vec![],
+        };
+
+        let out = render_device_view(&view);
+
+        assert!(out.contains(" kids*      "), "out={out}");
+        assert!(
+            out.contains(" a-long-p…*"),
+            "same width as the plain cell: {out}"
+        );
+        assert!(out.contains(" a-long-pr…"), "out={out}");
+        assert!(
+            out.contains(&format!(
+                "\n  * tv: queries from 192.0.2.50 get adults: {DEVICE_WITHOUT_MAC_IS_DROPPED}\n"
+            )),
+            "out={out}"
+        );
+        assert!(
+            out.contains("\n  * cam: queries from 192.0.2.51 get adults: another MAC"),
+            "out={out}"
+        );
+        assert!(!out.contains("* printer"), "out={out}");
+        // What `--live --json` prints.
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["mapped"][0]["mac_drop"]["reason"], "no_mac");
     }
 
     #[test]
@@ -1365,6 +1505,7 @@ servers = ["192.0.2.1:53"]
                 hourly_queries: vec![],
                 hourly_blocked: None,
                 unfiltered: false,
+                mac_drop: None,
             }],
             unmapped: vec![],
         };
@@ -1386,6 +1527,63 @@ servers = ["192.0.2.1:53"]
             unmapped: vec![],
         };
         assert_eq!(render_device_view(&view), "no active devices\n");
+    }
+
+    /// The CLI refuses device text that would act on the terminal, as a
+    /// plan does, in an add and in a set, and writes nothing.
+    #[tokio::test]
+    async fn device_text_with_a_bidi_mark_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = mk_minimal(&dir);
+        let sock = fake_socket(&dir);
+        let ip = Some("10.0.0.1".parse().unwrap());
+        let add = |name: &'static str, department: Option<&'static str>| {
+            run_add(
+                &master,
+                &sock,
+                "tv",
+                Some(name),
+                ip,
+                None,
+                Some("default"),
+                &[],
+                None,
+                None,
+                department,
+                None,
+                None,
+            )
+        };
+        let error = add("TV\u{202e}", None).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "display_name must be text without control or bidi characters"
+        );
+        let error = add("TV", Some("Home\u{2066}")).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "department must be text without control or bidi characters"
+        );
+        let now = time::OffsetDateTime::now_utc();
+        assert!(load_config(&master, now).unwrap().config.devices.is_empty());
+        add("TV", None).await.unwrap();
+        for field in [
+            "display_name",
+            "device_type",
+            "department",
+            "notes",
+            "network_name",
+        ] {
+            let error = run_set(&master, &sock, "tv", field, "x\u{2066}", None)
+                .await
+                .unwrap_err();
+            let text = format!("{field} must be text without control or bidi characters");
+            assert_eq!(error.to_string(), text);
+        }
+        let loaded = load_config(&master, now).unwrap();
+        let tv = &loaded.config.devices[0];
+        assert_eq!(tv.display_name, "TV");
+        assert!(tv.department.is_none() && tv.notes.is_none());
     }
 
     #[tokio::test]
@@ -1439,6 +1637,10 @@ servers = ["192.0.2.1:53"]
         .unwrap_err();
         assert!(err.to_string().contains("--ip"), "got: {err}");
         assert!(err.to_string().contains("--mac"), "got: {err}");
+        let text = err.to_string();
+        let mac = text.find("iphone --mac").expect("MAC example");
+        let ip = text.find("iphone --ip").expect("IP example");
+        assert!(mac < ip, "the example with a MAC comes first: {text}");
     }
 
     #[tokio::test]
@@ -1737,6 +1939,21 @@ servers = ["192.0.2.1:53"]
         apply_device_field(&mut entry, "network_name", "desktop-1").unwrap();
         apply_device_field(&mut entry, "network_name", "none").unwrap();
         assert!(entry.get("network_name").is_none());
+    }
+
+    /// `ip` and `profile` clear on `none` or an empty value, the two
+    /// clears the shared device patch cannot express.
+    #[test]
+    fn apply_device_field_clears_ip_and_profile_on_none() {
+        let mut entry = Value::Table(toml::map::Map::new());
+        apply_device_field(&mut entry, "ip", "192.0.2.10").unwrap();
+        apply_device_field(&mut entry, "profile", "kids").unwrap();
+        assert_eq!(entry.get("ip").and_then(Value::as_str), Some("192.0.2.10"));
+        assert_eq!(entry.get("profile").and_then(Value::as_str), Some("kids"));
+        apply_device_field(&mut entry, "ip", "none").unwrap();
+        apply_device_field(&mut entry, "profile", "").unwrap();
+        assert!(entry.get("ip").is_none(), "{entry:?}");
+        assert!(entry.get("profile").is_none(), "{entry:?}");
     }
 
     #[test]
@@ -2135,6 +2352,76 @@ servers = ["192.0.2.1:53"]
         );
     }
 
+    #[tokio::test]
+    async fn quiet_record_lists_pruned_schedules() {
+        // The expired row sits in an include member and the new row goes to
+        // the master, so only the prune can name conf.d/old.toml.
+        let dir = tempfile::tempdir().unwrap();
+        let master = dir.path().join("config.toml");
+        std::fs::write(
+            &master,
+            r#"schema_version = 5
+includes = ["conf.d/*.toml"]
+
+[server]
+default_profile = "default"
+
+[profiles.default]
+display_name = "Default"
+
+[profiles.blocked]
+display_name = "Blocked"
+block_all = true
+
+[[devices]]
+id = "tablet"
+display_name = "Tablet"
+ip = "10.0.0.7"
+profile = "default"
+
+[upstream]
+servers = ["192.0.2.1:53"]
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("conf.d")).unwrap();
+        std::fs::write(
+            dir.path().join("conf.d/old.toml"),
+            r#"[[schedules]]
+id = "quiet-tablet-001122"
+display_name = "Quiet device tablet"
+target_type = "device"
+target_id = "tablet"
+profile = "blocked"
+days = ["all"]
+hours = "00:00-00:00"
+expires_at = "2026-01-01T00:00:00Z"
+"#,
+        )
+        .unwrap();
+        let sock = fake_socket(&dir);
+        run_quiet(&master, &sock, "tablet", Some("2h"), None, None)
+            .await
+            .expect("quiet must succeed");
+
+        let record = super::super::audit_emit::last_record(&master);
+        assert_eq!(record.action.as_deref(), Some("device.quiet"));
+        assert_eq!(
+            record.fields_after.as_deref(),
+            Some("pruned=quiet-tablet-001122")
+        );
+        assert!(
+            record.files.contains(&master.display().to_string()),
+            "{:?}",
+            record.files
+        );
+        assert!(
+            record.files.iter().any(|f| f.ends_with("conf.d/old.toml")),
+            "{:?}",
+            record.files
+        );
+    }
+
     // ── Hot-reload wiring ────────────────────────────────────────────────
 
     use super::super::hr2_test_support::{
@@ -2176,7 +2463,7 @@ servers = ["192.0.2.1:53"]
     async fn devices_add_works_gracefully_when_daemon_down() {
         // With no stub listening and no token file, the operation must
         // succeed on disk and the reload attempt must degrade to
-        // DaemonUnreachable + NoToken (both benign). The CLI exit code
+        // DaemonUnreachable (benign). The CLI exit code
         // stays 0; the mutation is visible in the TOML file — a
         // post-write reload failure never fails the command.
         let dir = tempfile::tempdir().unwrap();
