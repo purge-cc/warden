@@ -7,6 +7,35 @@ prints at `/stable`. This tree's crate version is in `Cargo.toml`.
 
 - No user-visible changes recorded yet.
 
+## [0.45.0](docs/releases/0.45.0.md)
+
+- Agent access: an AI agent manages Warden through MCP over HTTPS, within
+  one level per credential (Read only, Ask for approval, Automatic) that
+  only the operator sets. `warden agent enable` and an optional installer
+  step turn it on; plans that wait are approved in the terminal UI or with
+  `warden agent approve`. Claude Code connects with the `warden-mcp@purgecc`
+  plugin or with `npx @purgecc/warden-mcp@0.1.0`; `warden agent enable`
+  prints the firewalld commands for the agent port.
+- Health: `warden status`, `/healthz` and a new metric give one level (ok,
+  degraded, failing); `warden status` exits 7 when degraded.
+- Start-up: Warden starts on the last config that worked when the config
+  stops loading, and a primary keeps serving DNS when its API cannot start.
+- DNS: a bound on queries in flight (`max_in_flight_queries`), bounded
+  memory under an uncached flood, and failed lookups logged as `FAILED`.
+- Policy writes: `warden config recover` for a refused interrupted change,
+  a free-space reserve, and one damaged receipt no longer blocks writes.
+- Audit log: more config writers recorded, rotation at 16 MiB, record
+  size cap and terminal-safe text.
+- Nodes: secondaries keep their last policy while the primary is not
+  ready, start after about 15 seconds on a complete local copy, and stop
+  re-reading their lists when idle; connection limits on the Nodes port.
+- Installer: host checks before the bundle swap, checks on the
+  `[server].listen` address, the IEEE vendor table, and exit 1 for a
+  declined prompt.
+- `warden config restore` lists what it changes and asks first.
+- Terminal UI: Configuration › Agents, faster Custom Lists rules, and a
+  device Save that sends only the changed fields.
+
 ## [0.44.5](docs/releases/0.44.5.md)
 
 - Installer: makes its refusals before it turns off the systemd-resolved
