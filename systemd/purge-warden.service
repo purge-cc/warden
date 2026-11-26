@@ -25,7 +25,10 @@ Group=purge-warden
 # to the purge-warden user). Pointing the unit at it would make the
 # daemon route to itself.
 ExecStart=/usr/local/libexec/purge-warden/warden --pid-file /run/purge-warden/purge-warden.pid start
-ExecReload=/bin/kill -HUP $MAINPID
+# Waits for the daemon's verdict, so a refused reload fails here and the reason
+# lands in the journal. Exit 5 is a reload still running, not a failure. Same
+# binary and same discovery as ExecStart: no --config on either line.
+ExecReload=/bin/sh -c '/usr/local/libexec/purge-warden/warden reload; rc=$$?; [ "$$rc" -eq 5 ] && exit 0; exit "$$rc"'
 
 # ── Capabilities ─────────────────────────────────────────────────
 # CAP_NET_BIND_SERVICE: bind to port 53 without running as root.
@@ -109,6 +112,13 @@ Restart=on-failure
 RestartSec=5
 SuccessExitStatus=75
 RestartForceExitStatus=75
+
+# ── Stop limit ───────────────────────────────────────────────────
+# The stop path can wait for the config lock twice, up to 30 s each: the
+# operator-rule recovery during a Nodes bring-up, then the runtime shutdown.
+# The drain comes on top. Distro defaults can be shorter (Fedora: 45 s, then
+# an abort with a core dump), so this sets one limit for every distro.
+TimeoutStopSec=90
 
 [Install]
 WantedBy=multi-user.target
