@@ -59,6 +59,11 @@ system tools (`curl`, `rustup`) on the host.
 A musl aarch64 build is fully static and has zero runtime library
 dependencies.
 
+RAM use depends on the block lists: the default lists need about 700 MB
+of RAM, and about 1.4 GB for a few seconds during a list update. A small
+machine runs Warden only with a small set of lists: see
+[Memory and list size](https://docs.purge.cc/configure/lists/#memory-and-list-size).
+
 ## Cross-compile for aarch64 (ARM boxes)
 
 ```bash

@@ -49,8 +49,8 @@ curl -fsSL https://get.purge.cc | sudo sh -s -- --dry-run
 ### From this repo
 
 ```bash
-git clone https://github.com/purge-cc/Warden.git
-cd Warden
+git clone https://github.com/purge-cc/warden.git
+cd warden
 cargo build --release
 sudo ./scripts/install.sh --build-from-source
 ```

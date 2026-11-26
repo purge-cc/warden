@@ -8,8 +8,8 @@ Rust — a Pi-hole / AdGuard Home alternative.
 See [BUILDING.md](BUILDING.md) for system dependencies, then:
 
 ```bash
-git clone https://github.com/purge-cc/Warden.git
-cd Warden
+git clone https://github.com/purge-cc/warden.git
+cd warden
 cargo build --release
 ```
 
