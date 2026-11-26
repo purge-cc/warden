@@ -73,6 +73,7 @@ Point the LAN DHCP/DNS at this host. A default profile is already wired, so the 
 - **Different rules for different people** — profiles, bedtime schedules, per-device exceptions. Kids, guests, and the work laptop do not share one policy.
 - **A TUI instead of a web panel** — `warden dashboard` over SSH: query log, devices, lists, rules. Every change is a TOML edit plus a reload. No hidden live state.
 - **Encrypted upstreams** — DNS-over-HTTPS, DNS-over-TLS, or plain DNS, with a fallback chain. Warden is a filtering *forwarder*, not a recursive resolver; point it at Unbound if you want recursion.
+- **An AI agent within your limits** — Claude Code, the only client tested in 0.45.0, reads Warden over MCP and proposes or applies policy changes. It works within one credential and the level you give it: Read only, Ask for approval or Automatic. Guide: [docs.purge.cc/agent](https://docs.purge.cc/agent/).
 - **Hardened by default** — external lists cannot sneak in `@@` / `$important` / regex; CNAME cloaking is inspected; list downloads are HTTPS-only; the systemd unit ships 25+ sandbox directives.
 
 Commented options: [`config/default.toml`](config/default.toml). How config is meant to be used: [`docs/CONFIG_GUIDE.md`](docs/CONFIG_GUIDE.md). `warden --help` is the CLI source of truth.

@@ -60,6 +60,34 @@ purge-warden is built to be safe by default. Highlights:
 Set `server.allow_from` when binding a non-loopback address so the
 process is not an open resolver.
 
+### Agent access
+
+An AI agent can read Warden and change its policy over MCP. Claude Code is
+the only supported client.
+
+- **Off by default.** It stays off until the operator turns it on with
+  `warden agent enable` or in the installer.
+- **HTTPS with a pinned certificate.** The endpoint is `/mcp` on the API
+  port. Off loopback, the API needs a TLS certificate. Without one of your
+  own, Warden generates one and prints its SHA-256 fingerprint for the
+  client to pin.
+- **Sources first.** Only the sources in `[api] allow_from` reach the
+  endpoint, or only loopback when the list is empty. Any other source gets
+  a 403 before any token check.
+- **One level per credential**, set only by the operator: Read only, Ask
+  for approval or Automatic. A plan that needs the operator waits for
+  approval in the terminal UI or with `warden agent approve`. Changes that
+  no agent may make are refused at every level.
+- **Lockout.** After 10 wrong tokens from one address, Warden refuses that
+  address for 300 seconds.
+- **Journal and undo.** Every applied agent plan is journaled, with a
+  restore point the agent can undo for up to 7 days.
+- **Expiry.** A credential that can write or read the query log expires
+  after 90 days by default. A read-only credential without query-log
+  access has no default expiry.
+- **Data leaves this host.** Tool results go to the model provider, and the
+  client may keep them.
+
 ## Dependency advisory policy
 
 `cargo audit` runs in CI when a push or a pull request changes
