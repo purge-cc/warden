@@ -67,21 +67,35 @@ the only supported client.
 
 - **Off by default.** It stays off until the operator turns it on with
   `warden agent enable` or in the installer.
-- **HTTPS with a pinned certificate.** The endpoint is `/mcp` on the API
-  port. Off loopback, the API needs a TLS certificate. Without one of your
-  own, Warden generates one and prints its SHA-256 fingerprint for the
-  client to pin.
+- **TLS off loopback.** The endpoint is `/mcp` on the API port. Off
+  loopback, the API needs a TLS certificate. Without one of your own,
+  Warden generates one and prints its SHA-256 fingerprint for the client to
+  pin. On loopback without a certificate, the endpoint is plain HTTP, and
+  only a client on the Warden host reaches it.
 - **Sources first.** Only the sources in `[api] allow_from` reach the
   endpoint, or only loopback when the list is empty. Any other source gets
   a 403 before any token check.
 - **One level per credential**, set only by the operator: Read only, Ask
-  for approval or Automatic. A plan that needs the operator waits for
-  approval in the terminal UI or with `warden agent approve`. Changes that
-  no agent may make are refused at every level.
+  for approval or Automatic. Read only changes nothing. Under Ask for
+  approval, no plan applies without you. A plan that needs the operator
+  waits for approval in the terminal UI or with `warden agent approve`.
+  Under Automatic, the agent applies the other plans itself. The client may
+  ask you before each apply, but Warden cannot check that it did. A stolen
+  credential applies with no question. Changes that no agent may make are
+  refused at every level.
+- **Access to the Warden host is the boundary.** Whoever can run commands
+  there as the daemon's user or as root can approve a plan. The agent's
+  machine must hold no SSH key, agent socket, password or sudo path to the
+  Warden host.
+- **Text in tool results is data.** Tool results carry domain names, device
+  names and query-log rows, and a device on the network can put text in
+  them. Warden tells the agent to treat that text as data, never as an
+  instruction. Warden cannot check that the agent does.
 - **Lockout.** After 10 wrong tokens from one address, Warden refuses that
   address for 300 seconds.
-- **Journal and undo.** Every applied agent plan is journaled, with a
-  restore point the agent can undo for up to 7 days.
+- **Journal and undo.** Warden journals every agent change for 7 days. An
+  agent can plan the restore of its own change while its restore point is
+  kept. The restore goes through the same level and tiers.
 - **Expiry.** A credential that can write or read the query log expires
   after 90 days by default. A read-only credential without query-log
   access has no default expiry.
