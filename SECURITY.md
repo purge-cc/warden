@@ -118,6 +118,12 @@ the only supported client.
 Currently deferred. `.github/workflows/audit.yml` ignores no advisory; the
 entries below are warnings, which do not fail CI:
 
+- `chrono 0.4.45` — `RUSTSEC-2026-0543` (unmaintained). The MCP server
+  depends on it through `rmcp 3.9.0` and `schemars`. Removal depends on
+  upstream support for the server features Warden uses.
+- `humantime 2.3.0` — `RUSTSEC-2026-0542` (unmaintained). The CLI parses
+  duration arguments with it. A replacement needs compatibility checks
+  for accepted units, overflow and error messages.
 - `lru 0.12.5` — `RUSTSEC-2026-0002` (unsound `IterMut`) and
   `RUSTSEC-2026-0253` (panic safety of `LruCache::pop`). Transitive through
   `ratatui 0.29.0`. Not reachable: warden uses no `lru` API, and ratatui

@@ -18,5 +18,5 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       - name: cargo audit
-        # hickory-proto 0.26.1 is outside RUSTSEC-2026-0118 and -0119.
+        # Check the entire lock, including the Hickory 0.26.4 family, without exclusions.
         run: cargo audit

@@ -7,6 +7,21 @@ prints at `/stable`. This tree's crate version is in `Cargo.toml`.
 
 - No user-visible changes recorded yet.
 
+## [0.45.1](docs/releases/0.45.1.md)
+
+- A reload no longer sends local names upstream when they move between
+  device names, profiles and global records.
+- Warden resumes scheduled refreshes after a complete cached start, skips
+  redundant disk writes and avoids repeated list builds on secondaries.
+- `warden status` separates loaded sources from successful refreshes and
+  counts retry history only for configured sources.
+- Repeated upstream outage reports are grouped. Query counters still count
+  every outcome.
+- MCP refusals and the agent guide explain how to allow a domain for
+  selected devices while keeping the default profile protected.
+- Updated DNS, MCP, JSON, URL and UDP dependencies to address security
+  advisories and refreshed the Public Suffix List used for agent plans.
+
 ## [0.45.0](docs/releases/0.45.0.md)
 
 - Agent access: an AI agent manages Warden through MCP over HTTPS, within
