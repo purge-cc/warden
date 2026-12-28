@@ -65,8 +65,11 @@ pub(crate) fn wrap(value: &str, cells: usize) -> Vec<String> {
 }
 
 fn truncate(value: &str, cells: usize, tail: bool) -> String {
-    if width(value) <= cells {
-        return value.to_owned();
+    // Ratatui drops some control characters before the final buffer scrub.
+    // Count their visible replacements when deciding what fits on one line.
+    let value = terminal_safe(value);
+    if width(&value) <= cells {
+        return value.into_owned();
     }
     if cells == 0 {
         return String::new();
@@ -153,6 +156,30 @@ mod tests {
                 assert!(width(&fit(sample, cells)) <= cells);
                 assert!(width(&fit_tail(sample, cells)) <= cells);
             }
+        }
+    }
+
+    #[test]
+    fn clipped_graphemes_keep_their_screen_columns_after_resize() {
+        use ratatui::{backend::TestBackend, widgets::Paragraph, Terminal};
+
+        let mut term = Terminal::new(TestBackend::new(8, 1)).unwrap();
+        for columns in [8, 6, 4, 8] {
+            term.backend_mut().resize(columns, 1);
+            term.draw(|frame| {
+                let area = frame.area();
+                let label = fit("e\u{301}端👩‍💻xyz", usize::from(area.width));
+                frame.render_widget(Paragraph::new(label), area);
+            })
+            .unwrap();
+            let row = term.backend().buffer();
+            assert_eq!(row[(0, 0)].symbol(), "e\u{301}");
+            assert_eq!(row[(1, 0)].symbol(), "端");
+            if columns >= 6 {
+                assert_eq!(row[(3, 0)].symbol(), "👩‍💻");
+            }
+            let last = if columns == 8 { "z" } else { "…" };
+            assert_eq!(row[(columns - 1, 0)].symbol(), last);
         }
     }
 

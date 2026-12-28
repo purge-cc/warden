@@ -1543,6 +1543,15 @@ fn a_hostile_plan_warning_is_scrubbed_on_screen() {
 }
 
 #[test]
+fn warning_replacements_are_visible_before_the_final_frame_scrub() {
+    let warning = "evil\x1b[31m\u{202E}x.test";
+    for build in [planned_workflow, outcome_workflow] {
+        let frame = dialog_frame(dialog_with(build(vec![warning.into()], 1)), 80, 24);
+        assert!(frame.contains("evil�[31m�x.test"), "{frame}");
+    }
+}
+
+#[test]
 fn policy_warning_captures() {
     let warning = suffix_warning_text();
     for (width, height) in [(80, 24), (80, 32)] {

@@ -141,7 +141,7 @@ pub(crate) fn entry_rows(
     let result = match &entry.outcome {
         JournalOutcome::Applied => "applied".to_owned(),
         JournalOutcome::NotApplied { reason } if reason.is_empty() => "not applied".to_owned(),
-        JournalOutcome::NotApplied { reason } => format!("not applied: {reason}"),
+        JournalOutcome::NotApplied { reason } => format!("not applied: {}", terminal_safe(reason)),
         JournalOutcome::OutcomeUnknown => "outcome unknown".to_owned(),
     };
     let point = match &entry.restore {
@@ -149,7 +149,9 @@ pub(crate) fn entry_rows(
         JournalRestore::NotRestorable { reason } if reason.is_empty() => {
             "not restorable".to_owned()
         }
-        JournalRestore::NotRestorable { reason } => format!("not restorable: {reason}"),
+        JournalRestore::NotRestorable { reason } => {
+            format!("not restorable: {}", terminal_safe(reason))
+        }
     };
     [
         format!("{head}{}{more}", fit(first, room)),

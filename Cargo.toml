@@ -178,8 +178,8 @@ tikv-jemallocator = "0.6"
 memmap2 = "0.9"
 
 # TUI
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
+crossterm = "0.29"
 unicode-segmentation = "1.13"
 unicode-width = "=0.2.0"
 

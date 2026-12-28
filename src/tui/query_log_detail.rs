@@ -196,7 +196,7 @@ fn wrapped_value_rows(row: &str, width: usize) -> Vec<Line<'static>> {
     let (label, value) = row.split_once(": ").unwrap_or(("", row));
     let label_width = 15.min(width.saturating_sub(2) / 2);
     let usable = width.saturating_sub(label_width + 2).max(1);
-    text::wrap(value, usable)
+    text::wrap(&text::terminal_safe(value), usable)
         .into_iter()
         .enumerate()
         .map(|(index, value)| {

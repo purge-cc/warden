@@ -5,8 +5,7 @@
 //! `cli::commands::groups::{add_inner, set_fields_inner, remove_inner}` —
 //! the **sync** inner writers, never the `run_*` verbs: those `println!`
 //! their outcome, and a `println!` on a raw-mode alternate screen
-//! bypasses ratatui's diff buffer and staircases one column per line
-//! (a ratatui v0.29.1 defect).
+//! bypasses Ratatui's diff buffer and staircases one column per line.
 //!
 //! This module is a transposition of [`crate::tui::subnet_modal`], not a
 //! new design. A subnet and a group carry the same shape — an id, a

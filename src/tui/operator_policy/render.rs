@@ -23,6 +23,7 @@ fn warning_rows(plan: &RetainedPlan, more: &str) -> Vec<ProseRow> {
     let mut rows: Vec<ProseRow> = loaded
         .iter()
         .flat_map(|value| {
+            let value = crate::tui::text::terminal_safe(value);
             crate::tui::text::wrap(&format!("warning: {value}"), modal_form::VERBATIM_WRAP)
         })
         .map(|line| ProseRow::emphasis(line, ValueKind::Caution))

@@ -1239,6 +1239,17 @@ fn an_entry_whose_credential_is_gone_shows_its_id() {
 }
 
 #[test]
+fn journal_rows_replace_controls_before_sharing_the_row() {
+    let mut item = not_restorable(entry(Some("a\u{202e}b"), 10, &["first\x1b"]), "x\u{202e}y");
+    item.outcome = JournalOutcome::NotApplied {
+        reason: "a\x1bb".into(),
+    };
+    let [action, result] = entry_rows(&item, None, 76, NOW);
+    assert_eq!(action, "10m ago  a�b  first�");
+    assert_eq!(result, "  not applied: a�b · not restorable: x�y");
+}
+
+#[test]
 fn a_not_restorable_entry_names_its_reason() {
     let expired = not_restorable(entry(Some("a"), 10, &["x"]), "restore point expired");
     assert_eq!(

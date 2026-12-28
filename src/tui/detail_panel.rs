@@ -174,7 +174,7 @@ pub fn scroll(app: &App, leaf: Leaf, key: KeyCode) -> bool {
 
 /// Render an already-built, styled detail body through its shared viewport.
 ///
-/// Ratatui 0.29 keeps `Paragraph::line_count` behind an unstable feature.
+/// Ratatui keeps `Paragraph::line_count` behind an unstable feature.
 /// Prewrapping here makes the measured vector and painted paragraph exactly
 /// the same rows without enabling that feature or estimating from width.
 pub fn render(

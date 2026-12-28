@@ -561,8 +561,8 @@ pub(crate) fn render_card(
 }
 
 /// Paint mid-gap vertical column separators (`│`, muted) across a table
-/// content rect — the Query Log column-divider look. Re-runs ratatui
-/// 0.29's own column layout (`Layout::horizontal(widths).flex(Flex::Start)
+/// content rect — the Query Log column-divider look. Re-runs Ratatui's
+/// column layout (`Layout::horizontal(widths).flex(Flex::Start)
 /// .spacing(..)`) on `area` so the separators land exactly in the
 /// inter-column gaps regardless of how many flexible (`Min`) columns the
 /// table has (hand-deriving only works for a single flex column). The
