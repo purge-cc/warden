@@ -124,11 +124,3 @@ entries below are warnings, which do not fail CI:
 - `humantime 2.3.0` — `RUSTSEC-2026-0542` (unmaintained). The CLI parses
   duration arguments with it. A replacement needs compatibility checks
   for accepted units, overflow and error messages.
-- `lru 0.12.5` — `RUSTSEC-2026-0002` (unsound `IterMut`) and
-  `RUSTSEC-2026-0253` (panic safety of `LruCache::pop`). Transitive through
-  `ratatui 0.29.0`. Not reachable: warden uses no `lru` API, and ratatui
-  0.29.0 calls only `resize` and `get_or_insert`. A ratatui upgrade removes
-  it.
-- `paste 1.0.15` — `RUSTSEC-2024-0436` (unmaintained, no fixed release).
-  Transitive through `ratatui 0.29.0`, compile-time macros only. The same
-  ratatui upgrade removes it.
