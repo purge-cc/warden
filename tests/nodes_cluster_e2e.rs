@@ -779,17 +779,32 @@ async fn three_nodes_pair_over_tls_replicate_policy_and_corpus_and_keep_dns_afte
         Duration::from_secs(3),
     )
     .unwrap();
-    assert_eq!(
-        pinned
+    // DNS can be ready while a startup writer still holds the membership lock.
+    // Retry only that transient response. The admin token must still get a 401.
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = pinned
             .get(format!("{url}/api/cluster/v2/status"))
             .bearer_auth(&primary.admin)
             .send()
             .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::UNAUTHORIZED,
-        "general API admin token must not authenticate as a node"
-    );
+            .unwrap();
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            break;
+        }
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "general API admin token must not authenticate as a node"
+        );
+        assert_eq!(response.text().await.unwrap(), "membership unavailable");
+        assert!(
+            Instant::now() < until,
+            "{}",
+            primary.diagnostics("primary membership unavailable during token check")
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     eprintln!("nodes E2E stage: join secondary one");
     let first_id = join(&primary, &first, &url).await;
     eprintln!("nodes E2E stage: join secondary two");
