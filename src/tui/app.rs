@@ -1,11 +1,9 @@
 //! Application state for the TUI.
 
 use std::cell::Cell;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ratatui::widgets::{ListState, TableState};
+use ratatui::widgets::TableState;
 
 #[cfg(feature = "cluster")]
 use crate::cluster::lifecycle::LifecycleStatus;
@@ -62,34 +60,11 @@ macro_rules! layout_table {
                 Section::Network,
                 &[Leaf::Devices, Leaf::Groups, Leaf::Subnets, Leaf::LocalDns],
             ),
-            // Order is Profiles, Lists, Rules — the
-            // decision that a profile is the policy hub an operator tuning
-            // filtering reaches for, while lists are background-synced content
-            // with the lowest daily interaction rate. Putting lists first
-            // would put the download ledger in front of the policy.
-            // Custom Lists sits between Lists and Rules: the two natures of
-            // "a list" stay adjacent, and inserting there does not move where
-            // `4` lands, because a section always lands on its leftmost leaf.
+            // Profiles is the policy entry point. Keep both list types together.
             (
                 Section::Filters,
-                &[
-                    Leaf::Profiles,
-                    Leaf::Lists,
-                    Leaf::CustomLists,
-                    Leaf::Rules,
-                ],
+                &[Leaf::Profiles, Leaf::Lists, Leaf::CustomLists],
             ),
-            // Tags is vocabulary, not policy. Settings keeps its
-            // own leaf here — it carries the Tracking form and backup/restore
-            // (`b` / `R`), so the section rename does not retire it.
-            // File is APPENDED, not prepended. `default_leaf`
-            // does not read this row, but the `[`/`]` cycle does, and putting
-            // the viewer before Settings would move where that cycle lands
-            // for no operator-visible gain.
-            // Logs is APPENDED for the same reason File was —
-            // the operator's rule is that a section lands on its LEFTMOST
-            // leaf, so anything but the tail would move where `5` lands.
-            // Configuration keeps landing on Labels.
             (
                 Section::Configuration,
                 CONFIGURATION_LEAVES,
@@ -107,17 +82,10 @@ const CONFIGURATION_LEAVES: &[Leaf] = &[
     Leaf::Nodes,
     Leaf::Agents,
     Leaf::Settings,
-    Leaf::File,
     Leaf::Logs,
 ];
 #[cfg(not(feature = "cluster"))]
-const CONFIGURATION_LEAVES: &[Leaf] = &[
-    Leaf::Labels,
-    Leaf::Agents,
-    Leaf::Settings,
-    Leaf::File,
-    Leaf::Logs,
-];
+const CONFIGURATION_LEAVES: &[Leaf] = &[Leaf::Labels, Leaf::Agents, Leaf::Settings, Leaf::Logs];
 
 /// **Single source of truth for the TUI navigation hierarchy.**
 ///
@@ -159,9 +127,6 @@ pub enum Section {
     /// Renamed from `Filtering`. Label only — nothing persists a
     /// section name, so the rename costs no migration.
     Filters,
-    /// Renamed from `Settings`, and no longer a singleton. It once hosted
-    /// `Leaf::Tags` alongside `Leaf::Settings`; the Tags leaf is gone, and
-    /// the section now holds Labels, Settings, File and Logs.
     Configuration,
 }
 
@@ -281,21 +246,11 @@ pub enum Leaf {
     /// tab's nine columns answer "how did the download go?", a question a
     /// local file never has.
     CustomLists,
-    /// Interactive rules tab, wired to the data source (`[[admin_rules]]`)
-    /// and `e`/`d` keybindings.
-    Rules,
     Settings,
     /// The `[[labels]]` vocabulary — owner / device-type /
     /// department. Declaring is optional: without a vocabulary those device
     /// fields stay free text, which is what every config does today.
     Labels,
-    /// The master config file as a *document* — read-only
-    /// syntax-coloured TOML, `/` section jump, `e` to open it in `$EDITOR`.
-    /// Split out of `Leaf::Settings`, which had been rendering either the
-    /// Tracking form or this viewer from one module. The two are
-    /// different jobs: Settings administers the configuration (tracking
-    /// knobs, backup, restore), File shows the bytes on disk.
-    File,
     /// The daemon's own recent `tracing` events, read over
     /// `IpcCommand::DaemonLogs` from an in-process ring buffer. Answers
     /// "what has the daemon been saying" — distinct from `Leaf::QueryLog`,
@@ -313,24 +268,8 @@ pub enum Leaf {
 }
 
 impl Leaf {
-    pub fn is_menu_leaf(self) -> bool {
-        !matches!(self, Leaf::Rules | Leaf::File)
-    }
-
-    // `ALL` is FLATTENED from
-    // `LAYOUT` at compile time, so the linear `Tab` order and the per-section
-    // `]` order cannot disagree. They have to agree
-    // (`Tab` walks
-    // this array while `]` walks `leaves()`, and a divergence means the same
-    // section cycles differently depending on which key you press); flattening
-    // from one table makes that a construction rather than a test to keep
-    // green. Leaf indices are not operator-visible — `label()` carries no
-    // numeric prefix.
-    /// Linear `Tab` / `Shift+Tab` cycle order: every [`LAYOUT`] row's leaves,
-    /// concatenated left to right. Under `cluster` the gated Cluster leaf is
-    /// last, so indices 0-9 are identical to the default build; the cycle
-    /// skips it at runtime when `!cluster_visible()` (see
-    /// `next_visible`/`prev_visible` in mod.rs).
+    /// Tab and Shift+Tab traverse every leaf in [`LAYOUT`] order. Sharing
+    /// the layout keeps this cycle in step with the section shortcuts.
     pub const ALL: [Leaf; LEAF_COUNT] = {
         let mut out = [Leaf::Dashboard; LEAF_COUNT];
         let mut k = 0;
@@ -375,9 +314,7 @@ impl Leaf {
             Leaf::Profiles => "Profiles",
             Leaf::Lists => "Lists",
             Leaf::CustomLists => "Custom Lists",
-            Leaf::Rules => "Rules",
             Leaf::Settings => "Settings",
-            Leaf::File => "File",
             // Not "Logs": every letter of that word is already a mnemonic
             // (`l` LocalDns, `o` Groups, `s` Subnets) or the `g` prefix
             // itself, so a leaf labelled "Logs" could not carry an
@@ -421,9 +358,7 @@ impl Leaf {
     /// `Some(leaf)` for a known mnemonic, `None` otherwise — the caller
     /// (`handle_key`) then drains `pending_goto` and falls through to
     /// the normal handler so the second key still gets a chance to
-    /// fire its tab-local binding. Letters that collide with a leaf's
-    /// own initial (Devices, Lists, Rules, Settings) reuse the second
-    /// strong consonant, e.g. `v` for deVices, `i` for lIsts.
+    /// fire its tab-local binding.
     pub fn from_mnemonic(ch: char) -> Option<Leaf> {
         match ch {
             'd' => Some(Leaf::Dashboard),
@@ -440,15 +375,11 @@ impl Leaf {
             // for Profiles.
             'p' => Some(Leaf::Profiles),
             'i' => Some(Leaf::Lists),
-            'u' => Some(Leaf::Rules),
             // `c` belongs to the cluster leaf under that feature, and `l` is
             // LocalDns — so Custom Lists takes the `t` of "Cus**t**om", which
             // keeps the underline inside its own label.
             't' => Some(Leaf::CustomLists),
             'e' => Some(Leaf::Settings),
-            // `f` verified free against the whole table and is
-            // the initial of "File" — no second-consonant workaround needed.
-            'f' => Some(Leaf::File),
             // `m` verified free against the whole table and is
             // the initial of the second word of "Log Messages".
             'm' => Some(Leaf::Logs),
@@ -484,9 +415,7 @@ impl Leaf {
             Leaf::Profiles => 'p',
             Leaf::Lists => 'i',
             Leaf::CustomLists => 't',
-            Leaf::Rules => 'u',
             Leaf::Settings => 'e',
-            Leaf::File => 'f',
             Leaf::Logs => 'm',
             Leaf::Labels => 'b',
             Leaf::Agents => 'a',
@@ -549,8 +478,6 @@ pub enum InputMode {
     FilterClient(String),
     /// Lists tab Query-Log-style search buffer (focused with `/`).
     FilterLists(String),
-    /// Rules tab Query-Log-style search buffer (focused with `/`).
-    FilterRules(String),
     /// Devices tab subnet filter buffer (focused with `/`).
     ///
     /// See the note on
@@ -558,13 +485,7 @@ pub enum InputMode {
     /// keybinding, and the `build_filtered_rows` switch have to land
     /// together.
     FilterDevicesSubnet(String),
-    /// Log Messages tab search buffer (focused with `/`). Same
-    /// `drive_text_input` path as Lists and Rules; `R` clears, which is
-    /// free on this leaf.
-    ///
-    /// There is deliberately no sibling `FilterTags(String)`: the
-    /// Tags tab is gone, so an input mode for it would be a variant
-    /// nothing can ever enter.
+    /// Log Messages search buffer.
     FilterLogs(String),
     /// Nodes roster search. It filters presentation only and continues to
     /// receive lifecycle and telemetry refreshes while global display pause is
@@ -1588,57 +1509,14 @@ pub(crate) enum CustomListCounts {
     },
 }
 
-/// One line of a pack file as the rule pane draws it.
-///
-/// Held on the app rather than re-read per frame: the renderer takes
-/// `&App`, so a file read on the draw path would run at the frame rate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PackRow {
-    /// 1-based file line — the anchor an operator repairing the file by
-    /// hand types into their editor.
-    pub number: usize,
-    /// The line exactly as it sits on disk.
-    pub raw: String,
-    /// `None` for a comment, a blank, or a line that did not parse.
-    pub domain: Option<String>,
-    pub action: PackRowAction,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackRowAction {
-    Allow,
-    Deny,
-    /// Comment or blank — carries no rule and never did.
-    None,
-    /// The reader refused this line, so it enforces nothing. Visible only
-    /// here: every other surface reports these as a bare count.
-    Skipped,
-}
-
-/// The pack file currently loaded into the rule pane.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PackView {
-    /// Which list these rows came from, so a stale view is detectable.
-    pub id: String,
-    pub rows: Vec<PackRow>,
-    /// Why the file could not be read, when it could not. A broken LINE is
-    /// a row; a broken FILE is this.
-    pub error: Option<String>,
-}
-
-/// Cursor and pane state of the Custom Lists leaf.
-///
-/// Both cursors are **content anchors**, not indices: the list cursor is an
-/// id and the rule cursor is a file line number, so a reload that adds or
-/// removes rows above them does not silently move what `d` deletes.
+/// The list cursor follows a list id and the rule cursor follows a row
+/// within that list. A reordered view must not retarget a pending edit.
 #[derive(Debug, Clone)]
 pub struct CustomListsState {
     pub selected_id: Option<String>,
     /// Stable selected backend rule identity `(list_id, row_ref)`.
     /// Unlike a displayed line number this survives sorting and polling.
     pub selected_row_ref: Option<(String, String)>,
-    /// 1-based file line the rule pane's cursor rests on.
-    pub selected_line: Option<usize>,
     pub(crate) focus: CustomListsFocus,
     /// Open profile picker for `m`, or `None`. While it is `Some` it grabs
     /// every keystroke — the gate sits in `handle_key` ahead of the
@@ -1650,9 +1528,6 @@ pub struct CustomListsState {
     pub(crate) modal: Option<crate::tui::custom_list_modal::CustomListModal>,
     pub(crate) info: Option<CustomListInfo>,
     pub(crate) counts: std::collections::BTreeMap<String, CustomListCounts>,
-    /// Lines of the selected list's pack, reloaded when the selection
-    /// changes or a write lands. `None` before the first load.
-    pub pack: Option<PackView>,
     /// Whether the last frame actually drew the rule pane.
     ///
     /// **The key handler cannot compute this and must not guess it.** It
@@ -1669,9 +1544,7 @@ pub struct CustomListsState {
     /// the identity that survives a reload; this is only the viewport
     /// ratatui reads and writes back into on every render.
     pub table_state: TableState,
-    /// Same role as `table_state`, for the rules/pack pane on the right —
-    /// a separate table with its own viewport, anchored on `selected_line`
-    /// rather than `selected_id`.
+    /// The rule pane has its own viewport, anchored on `selected_row_ref`.
     pub rules_table_state: TableState,
 }
 
@@ -1680,7 +1553,6 @@ impl Default for CustomListsState {
         Self {
             selected_id: None,
             selected_row_ref: None,
-            selected_line: None,
             // The list pane: which list is the choice that decides what the
             // other pane even contains.
             focus: CustomListsFocus::Lists,
@@ -1688,7 +1560,6 @@ impl Default for CustomListsState {
             modal: None,
             info: None,
             counts: Default::default(),
-            pack: None,
             rules_pane_painted: true,
             table_state: TableState::default(),
             rules_table_state: TableState::default(),
@@ -1712,27 +1583,6 @@ pub struct GroupsState {
     pub table_state: TableState,
     /// Full group detail overlay opened with `i`.
     pub inspect_open: bool,
-}
-
-/// Everything the [`Leaf::File`] document viewer needs, split
-/// out of `SettingsState`. The config *text* lives here; the config as an
-/// administered thing (tracking knobs, backups) stays on `SettingsState`.
-#[derive(Debug, Clone, Default)]
-pub struct FileState {
-    /// Selection cursor of the former permanent "Sections"
-    /// sidebar. The sidebar is gone — `/` replaced it — so this is
-    /// seeded once at startup and never read. Carried across the split
-    /// verbatim rather than dropped: retiring it is a separate change
-    /// with its own diff, not a side effect of a move.
-    pub sections_state: ListState,
-    pub config_text: String,
-    pub sections: Vec<String>,
-    pub scroll_offset: u16,
-    /// On-demand section-jump popup, opened
-    /// with `/` now that the permanent left "Sections" sidebar is gone.
-    /// `None` = closed; `Some(filter)` = open with the current
-    /// type-to-filter buffer (starts empty on open).
-    pub section_jump: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1830,7 +1680,7 @@ impl TrackingFocus {
 impl TrackingPanelState {
     /// Build a panel populated from the on-disk config. Called when
     /// the operator presses `t` in the Settings tab — fresh read so
-    /// a config edit via `$EDITOR` is reflected without re-entering
+    /// an external config edit is reflected without re-entering
     /// the tab.
     pub fn from_config(tracking: &crate::config::settings::TrackingConfig) -> Self {
         Self {
@@ -2087,13 +1937,7 @@ pub enum StatusOrigin {
 /// A transient status message plus its severity, rendered as an
 /// auto-expiring toast over the tab content.
 ///
-/// `shown_at` is what decouples the message lifetime from the
-/// poll cadence. Before it, clearing happened only in the success arms
-/// of `poll_active_leaf`, so the effective lifetime was 2 s on Dashboard
-/// and *never* on the leaves that don't poll (Tags, Subnets, Rules,
-/// Profiles, Settings, Cluster) — the operator reported it was not clear
-/// how long a notification took to disappear. Expiry is now evaluated on
-/// the render path and on `Event::Tick`, both of which run on every leaf.
+/// Status expiry is independent of the active leaf’s polling interval.
 #[derive(Debug, Clone)]
 pub struct StatusLine {
     pub severity: StatusSeverity,
@@ -2138,11 +1982,9 @@ where
     rows.iter().position(|r| key_of(r).as_ref() == Some(key))
 }
 
-/// Owned disk-backed configuration views, loaded without borrowing `App`.
+/// Owned configuration loaded without borrowing `App`.
 pub struct ConfigSnapshot {
     pub loaded_config: Option<crate::config::loader::LoadedConfig>,
-    pub file_sections: Vec<String>,
-    pub file_text: String,
 }
 
 /// A result delivered back to the UI loop from a background task.
@@ -2263,7 +2105,7 @@ pub struct App {
     /// auto-expiring toast over the tab content. Set by
     /// `status_ok` / `status_err` / `status_info`; dropped by its TTL on
     /// the tick (`expire_status`), by a keystroke when sticky
-    /// (`dismiss_sticky_status`), or explicitly via `clear_status`.
+    /// (`dismiss_sticky_status`), or, for a poll error, by `clear_poll_status`.
     ///
     /// It no longer lives in the footer: the footer's left slot is the
     /// tab keyboard legend, which is the discovery surface for the whole
@@ -2300,12 +2142,10 @@ pub struct App {
     pub local_dns: LocalDnsState,
     pub profiles: ProfilesState,
     pub lists: ListsState,
-    pub rules: RulesState,
     pub settings: SettingsState,
     pub groups: GroupsState,
     pub labels: LabelsState,
     pub custom_lists: CustomListsState,
-    pub file: FileState,
     /// `logs-tab`: the Log Messages viewer's rows, filters and scroll.
     pub logs: LogsState,
 
@@ -2328,18 +2168,6 @@ pub struct App {
     /// state until the operator dismisses it; the dismissal records
     /// the version on disk so subsequent launches show `None`.
     pub welcome_banner: Option<crate::tui::welcome_banner::WelcomeBanner>,
-
-    /// Shared with the event-reader thread to pause it across the
-    /// Settings-tab `$EDITOR` handoff. While `reader_suspended` is set the
-    /// reader stops touching the tty (so the editor owns input cleanly and no
-    /// stolen byte replays against the TUI), acking via `reader_parked` once it
-    /// has reached the park point. Cloned into `spawn_event_reader`; the `e`
-    /// handler toggles them around the blocking editor spawn.
-    pub reader_suspended: Arc<AtomicBool>,
-    /// Reader-thread ack for `reader_suspended` — `true` once the reader
-    /// has parked and is no longer reading the tty. The editor handoff waits on
-    /// this (bounded) before leaving raw mode so no in-flight read consumes a byte.
-    pub reader_parked: Arc<AtomicBool>,
 
     /// Source-IP resolver modal. Opened from any leaf via
     /// the global hotkey `s`; pre-fills from QueryLog/Devices when the
@@ -2502,11 +2330,6 @@ impl App {
         });
     }
 
-    /// Clear the transient status line.
-    pub fn clear_status(&mut self) {
-        self.last_status = None;
-    }
-
     /// Retire a status raised by a background poll, leaving an operator
     /// action's outcome untouched. Returns `true` when it cleared one.
     ///
@@ -2519,7 +2342,7 @@ impl App {
     /// later arm's failure be erased by an earlier arm's success,
     /// depending on join order.
     ///
-    /// This is the narrow version of the blanket `clear_status()` the
+    /// This is the narrow version of the blanket clear the
     /// poll arms used to call. The blanket form is what made the poll
     /// cadence the de-facto message lifetime (B2), and it would still
     /// wipe an action error after 2s on Dashboard — the loss N3 forbids.
@@ -2662,18 +2485,14 @@ impl App {
             local_dns: LocalDnsState::default(),
             profiles: ProfilesState::default(),
             lists: ListsState::default(),
-            rules: RulesState::default(),
             settings: SettingsState::default(),
             groups: GroupsState::default(),
             labels: LabelsState::default(),
             custom_lists: CustomListsState::default(),
-            file: FileState::default(),
             logs: LogsState::default(),
             loaded_config: None,
             query_log_rule_modal: None,
             welcome_banner: None,
-            reader_suspended: Arc::new(AtomicBool::new(false)),
-            reader_parked: Arc::new(AtomicBool::new(false)),
             resolver_modal: None,
             catalog_cache: None,
             job_tx: None,
@@ -3469,243 +3288,6 @@ impl IntervalChoice {
     }
 }
 
-// ── Rules tab state ─────────────────────────────────────────────────────
-
-/// State for the Rules tab: navigation cursor, filter, the joined
-/// `[[admin_rules]]` row view, and the edit/add modal lifecycles.
-#[derive(Debug, Clone, Default)]
-pub struct RulesState {
-    pub table_state: TableState,
-    /// Operator's stable selection key — the `[[admin_rules]]`
-    /// id. The rows are rebuilt from `loaded_config` on every reload
-    /// (including this tab's own delete), so a bare `TableState` index can
-    /// point past the end, or at a *different* rule when one above the
-    /// cursor is removed. Resolved against the **filtered** row vec — the
-    /// one the table paints and `build_rule_edit_modal_for` indexes — before
-    /// every draw (`reconcile_rules_selection`). `None` until seeded.
-    pub selected_id: Option<String>,
-    /// Filter chip cycle: All → Allow → Deny → All. Cycled with `f`,
-    /// applied against [`Self::entries`].
-    pub filter: RulesFilter,
-    /// Joined view of `[[admin_rules]]` master entries with
-    /// reverse-indexed scope (which device/profile points at each id)
-    /// and parsed action/domain extracted from the AdGuard rule
-    /// string. Rebuilt on every render from `loaded_config` (cheap
-    /// for the typical <50-rule deployment, no caching).
-    pub entries: Vec<RuleRowMeta>,
-    /// Query-Log-style text search (focused with `/`, `None` = no text
-    /// filter). Committed case-insensitive substring matched over rule
-    /// id / domain / raw rule; combined (AND) with [`Self::filter`] (the
-    /// action chip). Applied client-side in `render_table` +
-    /// `visible_rule_rows_count`.
-    pub filter_text: Option<String>,
-    /// Open edit modal lifecycle. `Some` while the operator is
-    /// editing/deleting a rule from the Rules tab; `None` otherwise.
-    pub edit_modal: Option<RuleEditModal>,
-    /// Open add-rule modal lifecycle. `Some` while
-    /// the operator is creating a new rule via `[a]`; `None` otherwise.
-    /// Mirrors `edit_modal`'s Option-lifecycle contract.
-    pub add_modal: Option<crate::tui::rule_add_modal::RuleAddModal>,
-}
-
-/// Open-state for the Rules tab edit modal. The modal lets
-/// the operator flip Allow ↔ Deny, move the rule between scopes
-/// (Default / Profile / Device), or delete it via typed-id confirm.
-/// The rule string itself is **read-only** — to change the domain the
-/// operator deletes + recreates via Query Log or CLI (the current
-/// design intentionally avoids in-place edit because a typo in the
-/// AdGuard syntax would silently bypass the validator).
-#[derive(Debug, Clone)]
-pub struct RuleEditModal {
-    /// Snapshot of the row being edited — id is immutable, raw_rule
-    /// is read-only, action/scope are the "before" state used by
-    /// submit's diff.
-    pub rule_id: String,
-    pub raw_rule: String,
-    pub original_action: crate::filter::rules::RuleAction,
-    pub original_scope: RuleScope,
-    pub original_references: Vec<RuleReference>,
-
-    /// Operator-typed mutations. On submit, diffed against the
-    /// original_* fields to compute the minimal write set.
-    pub current_action: crate::filter::rules::RuleAction,
-    pub current_scope_choice: ScopeChoice,
-
-    /// Available scopes the picker cycles through. Snapshotted at
-    /// modal-open from `loaded_config` so a refresh during the form's
-    /// lifetime cannot surprise the operator with a missing
-    /// device/profile.
-    pub scope_options: Vec<ScopeChoice>,
-
-    pub focus: RuleEditFocus,
-    pub mode: RuleEditMode,
-    pub error_message: Option<String>,
-    pub status_message: Option<String>,
-    /// `true` while the IPC + write is in flight. Mirrors the
-    /// list-edit-modal pattern.
-    pub submitting: bool,
-}
-
-/// Tab-cycle focus targets in [`RuleEditModal`]. Read-only fields
-/// (id, raw_rule) are deliberately absent — the cycler never lands on
-/// them.
-///
-/// `SaveButton` is an *addition* to the interaction model, not a
-/// replacement of the `Ctrl+S`-from-
-/// anywhere contract: the chord still commits from any focus, this
-/// just gives the keyboard a second, discoverable route to the same
-/// outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuleEditFocus {
-    Action,
-    Scope,
-    DeleteButton,
-    SaveButton,
-}
-
-impl RuleEditFocus {
-    pub const ORDER: [RuleEditFocus; 4] = [
-        RuleEditFocus::Action,
-        RuleEditFocus::Scope,
-        RuleEditFocus::DeleteButton,
-        RuleEditFocus::SaveButton,
-    ];
-
-    pub fn next(self) -> RuleEditFocus {
-        let i = Self::ORDER.iter().position(|f| *f == self).unwrap_or(0);
-        Self::ORDER[(i + 1) % Self::ORDER.len()]
-    }
-
-    pub fn prev(self) -> RuleEditFocus {
-        let len = Self::ORDER.len();
-        let i = Self::ORDER.iter().position(|f| *f == self).unwrap_or(0);
-        Self::ORDER[(i + len - 1) % len]
-    }
-}
-
-/// Two-screen state machine for the rule edit modal — mirrors
-/// [`EditModalMode`] for the list edit modal. `Edit` is the default
-/// (form is mutable, Ctrl+S saves); `ConfirmDelete` swaps the body to
-/// a typed-id confirm prompt and only an exact match commits the
-/// destructive op.
-#[derive(Debug, Clone)]
-pub enum RuleEditMode {
-    Edit,
-    ConfirmDelete { typed: String },
-}
-
-/// One scope choice in the edit-modal picker. Mirrors [`RuleScope`]
-/// minus the `Orphan` variant (orphans have no scope to start from —
-/// the modal seeds with the first available choice).
-///
-/// `Device` carries only the id, not the allow/deny field — the field
-/// is derived at submit time from the (possibly flipped) action:
-/// Allow → `device.allow_rules`, Deny → `device.deny_rules`. This
-/// keeps the picker simple for the operator.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScopeChoice {
-    Default,
-    Profile(String),
-    Device(String),
-}
-
-impl ScopeChoice {
-    /// Operator-facing label rendered in the picker. Mirrors the
-    /// SCOPE column in the table for visual consistency.
-    pub fn label(&self) -> String {
-        match self {
-            ScopeChoice::Default => "default".to_string(),
-            ScopeChoice::Profile(id) => format!("profile:{id}"),
-            ScopeChoice::Device(id) => format!("device:{id}"),
-        }
-    }
-}
-
-/// Joined view of one `[[admin_rules]]` entry: schema fields + parsed
-/// action/domain (via [`crate::filter::rules::parse_rule`]) + scope
-/// resolved by walking devices/profiles for references.
-///
-/// **Scope semantics**: a rule referenced by
-/// `[profiles.<X>].admin_rules` renders as `Profile(X)` even when the
-/// operator originally created it via `warden group <Y> allow ...`
-/// (the CLI walks `group→profile` and writes the ref into the
-/// resolved profile — the original "group" intent only survives in
-/// the audit log, which the TUI does not consult). `Group`/`Subnet`
-/// variants are intentionally absent from [`RuleScope`] for this
-/// reason.
-#[derive(Debug, Clone)]
-pub struct RuleRowMeta {
-    pub id: String,
-    pub raw_rule: String,
-    pub action: crate::filter::rules::RuleAction,
-    /// Operator-friendly domain extracted from the rule pattern.
-    /// `Exact("example.com")` → `"example.com"`.
-    /// `Wildcard("ads.example.com")` → `"*.ads.example.com"`.
-    /// `Regex { source }` → `"re:<source>"` (truncated at 30 chars).
-    pub domain_label: String,
-    /// "Primary" scope for the SCOPE column. When a rule is referenced
-    /// by multiple entities, precedence is `Device > Profile > Default`
-    /// — the most specific layer wins so the operator sees where the
-    /// rule has the tightest reach.
-    pub scope: RuleScope,
-    /// Every entity that points at this rule's id. Used by the Phase C
-    /// edit modal to show full context; in Phase B it's read only by
-    /// the SCOPE column logic.
-    pub references: Vec<RuleReference>,
-    /// Per-rule hit counter — `None` until a future sprint wires
-    /// per-rule telemetry (today's filter engine counters are per-source
-    /// only). Renders as `—` in the HITS column.
-    pub hits: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RuleScope {
-    /// Referenced by `[profiles.<id>].admin_rules` where `<id>`
-    /// matches `[server].default_profile`. Most "global" of the four.
-    Default,
-    Profile(String),
-    Device(String),
-    /// Master entry with zero references — the rule string lives on
-    /// disk but no entity activates it. Surfaces silent garbage that
-    /// the operator can clean up.
-    Orphan,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuleReference {
-    pub kind: RuleScope,
-    /// `"allow_rules"` / `"deny_rules"` / `"admin_rules"` — the field
-    /// name on the entity that holds the ref. Useful for the edit
-    /// modal's "where does this rule live" hint.
-    pub via_field: &'static str,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RulesFilter {
-    #[default]
-    All,
-    Allow,
-    Deny,
-}
-
-impl RulesFilter {
-    pub fn next(self) -> Self {
-        match self {
-            Self::All => Self::Allow,
-            Self::Allow => Self::Deny,
-            Self::Deny => Self::All,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Allow => "allow",
-            Self::Deny => "deny",
-        }
-    }
-}
-
 /// `logs-tab`: severity chip on the Log Messages filter card. Cycled
 /// with `f`, exactly like [`ListsKindFilter`].
 ///
@@ -3826,8 +3408,7 @@ pub struct LogsState {
     pub level_filter: LogsLevelFilter,
     /// `/` search buffer, committed. `None` = no search.
     pub filter_text: Option<String>,
-    /// Line offset into `entries`, in the same convention `FileState`
-    /// uses for the config document.
+    /// Line offset into `entries`.
     pub scroll_offset: u16,
     /// Events the daemon dropped because a producer found the ring's lock
     /// held. Rendered so a gap is visible rather than silent.
@@ -3840,8 +3421,7 @@ pub struct LogsState {
     pub fetch: LogsFetch,
 }
 
-/// Lists tab kind chip — mirrors [`RulesFilter`] but over blocklist
-/// kind (block vs allow) rather than rule action. Cycled with `f`.
+/// Filter blocklists by kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ListsKindFilter {
     #[default]
@@ -3916,8 +3496,7 @@ mod tests {
     /// on any of them lived until the operator navigated away or fired
     /// another action — the mechanism behind the operator's report that
     /// it was not clear how long a notification took to disappear.
-    const NEVER_POLLING_LEAVES: &[Leaf] =
-        &[Leaf::Subnets, Leaf::Rules, Leaf::Profiles, Leaf::Settings];
+    const NEVER_POLLING_LEAVES: &[Leaf] = &[Leaf::Subnets, Leaf::Profiles, Leaf::Settings];
 
     // A success message set on a leaf that never polls must still
     // be gone after its TTL. The expiry is deliberately leaf-agnostic;
@@ -4017,7 +3596,7 @@ mod tests {
     }
 
     // …and the other half of the pair, which is what stops the fix
-    // above from degenerating back into the blanket `clear_status()`
+    // above from degenerating back into the blanket clear
     // that made the poll cadence the message lifetime (B2): an error
     // the operator *caused* is not the poller's to retire.
     #[test]
@@ -4412,20 +3991,11 @@ mod tests {
     }
 
     #[test]
-    fn filters_section_is_profiles_lists_custom_lists_rules() {
-        // Filters owns the whole policy story and
-        // leads with it — a Profile is the hub an operator tuning filtering
-        // reaches for, and landing on Lists would put the download ledger in
-        // front of the policy.
-        // Tags left for Configuration (it is vocabulary, not
-        // policy), leaving the three leaves that are policy: what applies
-        // (Profiles), what it resolves to (Lists), what overrides it (Rules).
-        // Custom Lists was inserted between Lists and Rules; the landing
-        // leaf is unchanged, which is the property this asserts.
+    fn filters_section_is_profiles_lists_custom_lists() {
         assert_eq!(Section::Filters.default_leaf(), Leaf::Profiles);
         assert_eq!(
             Section::Filters.leaves(),
-            &[Leaf::Profiles, Leaf::Lists, Leaf::CustomLists, Leaf::Rules]
+            &[Leaf::Profiles, Leaf::Lists, Leaf::CustomLists]
         );
     }
 
@@ -4455,28 +4025,11 @@ mod tests {
     }
 
     #[test]
-    fn configuration_section_holds_labels_tags_settings_file_and_lands_on_labels() {
-        // Configuration answers the third IA question —
-        // "what elements exist to be reused". `default_leaf` deliberately
-        // does NOT follow the row order: `5` has meant
-        // "Settings" for the life of the product, and moving a section
-        // boundary must not move the operator's muscle memory. Settings itself stays a
-        // leaf because it carries the Tracking form and backup/restore.
-        // File is appended — the row is what `[`/`]` walks.
-        // Labels sits FIRST: it is the registry the other two
-        // vocabulary-ish leaves read from.
-        // Log Messages is appended too. `default_leaf` still does not
-        // follow the row order — the section lands on Labels.
+    fn configuration_section_lands_on_labels() {
         #[cfg(not(feature = "cluster"))]
         assert_eq!(
             Section::Configuration.leaves(),
-            &[
-                Leaf::Labels,
-                Leaf::Agents,
-                Leaf::Settings,
-                Leaf::File,
-                Leaf::Logs
-            ]
+            &[Leaf::Labels, Leaf::Agents, Leaf::Settings, Leaf::Logs]
         );
         #[cfg(feature = "cluster")]
         assert_eq!(
@@ -4486,7 +4039,6 @@ mod tests {
                 Leaf::Nodes,
                 Leaf::Agents,
                 Leaf::Settings,
-                Leaf::File,
                 Leaf::Logs
             ]
         );
@@ -4552,9 +4104,7 @@ mod tests {
             Leaf::Profiles,
             Leaf::Lists,
             Leaf::CustomLists,
-            Leaf::Rules,
             Leaf::Settings,
-            Leaf::File,
             Leaf::Logs,
             Leaf::Groups,
             Leaf::Labels,
@@ -4573,9 +4123,7 @@ mod tests {
                 | Leaf::Profiles
                 | Leaf::Lists
                 | Leaf::CustomLists
-                | Leaf::Rules
                 | Leaf::Settings
-                | Leaf::File
                 | Leaf::Logs
                 | Leaf::Groups
                 | Leaf::Labels
@@ -4703,31 +4251,22 @@ mod tests {
 
     #[test]
     fn next_in_section_wraps_within_filters() {
-        // Filters is a 4-leaf section (Tags left for
-        // Configuration). Twin of the Network cycle test — the wrap is where
-        // an off-by-one in `leaves()` would leak the operator into another
-        // section. `]` on Rules must land back on Profiles, not on Tags.
         assert_eq!(Leaf::Profiles.next_in_section(), Leaf::Lists);
         assert_eq!(Leaf::Lists.next_in_section(), Leaf::CustomLists);
-        assert_eq!(Leaf::CustomLists.next_in_section(), Leaf::Rules);
-        assert_eq!(Leaf::Rules.next_in_section(), Leaf::Profiles);
-        assert_eq!(Leaf::Profiles.prev_in_section(), Leaf::Rules);
+        assert_eq!(Leaf::CustomLists.next_in_section(), Leaf::Profiles);
+        assert_eq!(Leaf::Profiles.prev_in_section(), Leaf::CustomLists);
     }
 
     #[cfg(feature = "cluster")]
     #[test]
     fn next_in_section_wraps_within_configuration_with_nodes() {
-        // Standard builds include the six-leaf ring:
-        // Labels → Nodes → Agents → Settings → File → Logs → Labels.
         assert_eq!(Leaf::Labels.next_in_section(), Leaf::Nodes);
         assert_eq!(Leaf::Nodes.next_in_section(), Leaf::Agents);
         assert_eq!(Leaf::Agents.next_in_section(), Leaf::Settings);
-        assert_eq!(Leaf::Settings.next_in_section(), Leaf::File);
-        assert_eq!(Leaf::File.next_in_section(), Leaf::Logs);
+        assert_eq!(Leaf::Settings.next_in_section(), Leaf::Logs);
         assert_eq!(Leaf::Logs.next_in_section(), Leaf::Labels);
         assert_eq!(Leaf::Labels.prev_in_section(), Leaf::Logs);
-        assert_eq!(Leaf::Logs.prev_in_section(), Leaf::File);
-        assert_eq!(Leaf::File.prev_in_section(), Leaf::Settings);
+        assert_eq!(Leaf::Logs.prev_in_section(), Leaf::Settings);
         assert_eq!(Leaf::Settings.prev_in_section(), Leaf::Agents);
         assert_eq!(Leaf::Agents.prev_in_section(), Leaf::Nodes);
         assert_eq!(Leaf::Nodes.prev_in_section(), Leaf::Labels);
@@ -4742,16 +4281,12 @@ mod tests {
     #[cfg(not(feature = "cluster"))]
     #[test]
     fn next_in_section_wraps_within_configuration_without_nodes() {
-        // A custom minimal build omits Nodes but keeps the remaining ring:
-        // Labels → Agents → Settings → File → Logs → Labels.
         assert_eq!(Leaf::Labels.next_in_section(), Leaf::Agents);
         assert_eq!(Leaf::Agents.next_in_section(), Leaf::Settings);
-        assert_eq!(Leaf::Settings.next_in_section(), Leaf::File);
-        assert_eq!(Leaf::File.next_in_section(), Leaf::Logs);
+        assert_eq!(Leaf::Settings.next_in_section(), Leaf::Logs);
         assert_eq!(Leaf::Logs.next_in_section(), Leaf::Labels);
         assert_eq!(Leaf::Labels.prev_in_section(), Leaf::Logs);
-        assert_eq!(Leaf::Logs.prev_in_section(), Leaf::File);
-        assert_eq!(Leaf::File.prev_in_section(), Leaf::Settings);
+        assert_eq!(Leaf::Logs.prev_in_section(), Leaf::Settings);
         assert_eq!(Leaf::Settings.prev_in_section(), Leaf::Agents);
         assert_eq!(Leaf::Agents.prev_in_section(), Leaf::Labels);
         assert_eq!(Leaf::from_mnemonic('t'), Some(Leaf::CustomLists));
@@ -4831,12 +4366,7 @@ mod tests {
 
     #[test]
     fn mnemonic_table_covers_every_leaf_exactly_once() {
-        // Each leaf has a unique mnemonic letter — no
-        // collisions, no orphans. `g r` (Resolver) is dropped since
-        // the leaf was promoted to a global modal (`s` from anywhere);
-        // `g p` (Profiles) was added.
-        #[cfg(not(feature = "cluster"))]
-        let pairs: [(char, Leaf); 15] = [
+        let pairs = [
             ('d', Leaf::Dashboard),
             ('q', Leaf::QueryLog),
             ('v', Leaf::Devices),
@@ -4846,46 +4376,14 @@ mod tests {
             ('p', Leaf::Profiles),
             ('i', Leaf::Lists),
             ('t', Leaf::CustomLists),
-            ('u', Leaf::Rules),
             ('e', Leaf::Settings),
-            ('f', Leaf::File),
             ('b', Leaf::Labels),
             ('m', Leaf::Logs),
             ('a', Leaf::Agents),
-        ];
-        // The `cluster` build adds `g n` → Nodes as one more
-        // mnemonic; the inverse coverage check below then also sees that
-        // leaf in `Leaf::ALL`.
-        //
-        // **FIFTEEN and SIXTEEN.** `('t', Leaf::Tags)` is gone
-        // with the tab; `('m', Leaf::Logs)` was added. `t` is taken again now, by
-        // Custom Lists — the letter being free was a fact about one
-        // moment, not a property of the letter.
-        //
-        // **The cluster array is gated and the default build cannot see
-        // it.** `cargo check --all-targets` and the entire default suite
-        // were green once while this line was wrong; only
-        // `--features cluster` catches it. That is why the feature configs
-        // are a gate leg and not an afterthought.
-        #[cfg(feature = "cluster")]
-        let pairs: [(char, Leaf); 16] = [
-            ('d', Leaf::Dashboard),
-            ('q', Leaf::QueryLog),
-            ('v', Leaf::Devices),
-            ('s', Leaf::Subnets),
-            ('o', Leaf::Groups),
-            ('l', Leaf::LocalDns),
-            ('p', Leaf::Profiles),
-            ('i', Leaf::Lists),
-            ('t', Leaf::CustomLists),
-            ('u', Leaf::Rules),
-            ('e', Leaf::Settings),
-            ('f', Leaf::File),
-            ('b', Leaf::Labels),
-            ('m', Leaf::Logs),
-            ('a', Leaf::Agents),
+            #[cfg(feature = "cluster")]
             ('n', Leaf::Nodes),
         ];
+        assert_eq!(pairs.len(), Leaf::ALL.len());
         for (ch, expected) in pairs {
             assert_eq!(
                 Leaf::from_mnemonic(ch),
@@ -4925,6 +4423,8 @@ mod tests {
         // punctuation, common typos — must return None so the caller
         // drains pending_goto and falls through to the active leaf's
         // handler instead of swallowing the keystroke silently.
+        assert_eq!(Leaf::from_mnemonic('f'), None);
+        assert_eq!(Leaf::from_mnemonic('u'), None);
         assert_eq!(Leaf::from_mnemonic('x'), None);
         assert_eq!(Leaf::from_mnemonic('D'), None, "uppercase isn't aliased");
         assert_eq!(Leaf::from_mnemonic('1'), None);

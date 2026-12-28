@@ -10,7 +10,6 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
-use ratatui::Frame;
 
 // ── Theme struct ───────────────────────────────────────────────────────────
 
@@ -578,53 +577,6 @@ impl Theme {
         )
         .with_submenu(Color::Rgb(115, 74, 89))
     }
-
-    /// Returns chart series colors as a slice for iteration.
-    #[allow(dead_code)]
-    pub const fn chart_series(&self) -> [Color; 8] {
-        [
-            self.chart_1,
-            self.chart_2,
-            self.chart_3,
-            self.chart_4,
-            self.chart_5,
-            self.chart_6,
-            self.chart_7,
-            self.chart_8,
-        ]
-    }
-
-    /// Returns the gauge color for a given percentage (0.0–1.0).
-    #[allow(dead_code)]
-    pub const fn gauge_color(&self, pct: f64) -> Color {
-        if pct >= 0.95 {
-            self.gauge_critical
-        } else if pct >= 0.80 {
-            self.gauge_high
-        } else if pct >= 0.50 {
-            self.gauge_mid
-        } else {
-            self.gauge_low
-        }
-    }
-
-    /// Returns the heatmap color for a normalized value (0.0–1.0).
-    /// The heatmap itself is retired; kept for possible future
-    /// re-introduction.
-    #[allow(dead_code)]
-    pub const fn heat_color(&self, val: f64) -> Color {
-        if val <= 0.0 {
-            self.heat_0
-        } else if val <= 0.25 {
-            self.heat_1
-        } else if val <= 0.50 {
-            self.heat_2
-        } else if val <= 0.75 {
-            self.heat_3
-        } else {
-            self.heat_4
-        }
-    }
 }
 
 const WARDEN: Theme = Theme::dark();
@@ -819,39 +771,6 @@ pub fn table_heading_style(sorted: bool) -> Style {
 
 // ── Block constructors ─────────────────────────────────────────────────────
 
-/// Standard square block with a subtle border and a secondary-text
-/// title — matches the design's `╭─ Label ─╮` panel chrome. Titles are
-/// intentionally rendered in `text_secondary` (not brand_red) so the red
-/// stays reserved for data and action affordances.
-///
-/// Kept available for popup modals that intentionally want the
-/// border-title look. The 9 leaf tabs render their title as the first
-/// interior row via `ui::render_section_chrome` instead — this gives a
-/// brilliant outer border + bold colored title in row 0 which matches
-/// the menu card chrome and signals "this is a tab panel, not a popup".
-#[allow(dead_code)]
-pub fn titled_block(title: &str) -> Block<'_> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(T.border_default))
-        .title_style(Style::default().fg(T.text_secondary))
-        .title(title)
-}
-
-/// Frame-only block: square corners, subtle border, no title on the
-/// border. Use when the panel renders its title as the first interior
-/// row (codeburn-style "title inside the box, bold, category-coloured")
-/// and the panel does not need a category-coloured border. Pendant of
-/// `framed_block_colored` for sections without a brand colour.
-#[allow(dead_code)]
-pub fn framed_block() -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(T.border_default))
-}
-
 /// Frame-only block with a category-coloured border. Pair with a
 /// matching first-row title in the same colour for visual coupling
 /// (codeburn pattern: the eye scans by colour and instantly knows
@@ -861,31 +780,6 @@ pub fn framed_block_colored(border: Color) -> Block<'static> {
         .borders(Borders::ALL)
         .border_type(BorderType::Plain)
         .border_style(Style::default().fg(border))
-}
-
-/// The one filter-card frame shared by Query Log, Lists, Rules and Tags.
-/// Paints `framed_block_colored(T.text_primary)` at `area` (height 3 —
-/// top border, one content row, bottom border) and returns the
-/// **padded** 1-row inner rect (border + 1-col pad on each side) so
-/// every caller's width-budget arithmetic lines up without hand-rolling
-/// the same `inner.x + 1` / `width - 2` math four times.
-///
-/// Deliberately lives here, not in a new `filter_card.rs`: a new module
-/// needs a `mod filter_card;` line in `tui/mod.rs`, which is an extra
-/// wiring change this shared helper does not need.
-///
-/// Caller renders one `Line` of fields into the returned rect. Do not
-/// write a title — the fields are the label now.
-pub fn render_filter_card(f: &mut Frame, area: Rect) -> Rect {
-    let block = framed_block_colored(T.text_primary);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    Rect {
-        x: inner.x.saturating_add(1),
-        y: inner.y,
-        width: inner.width.saturating_sub(2),
-        height: 1,
-    }
 }
 
 // ── Conditional coloring ───────────────────────────────────────────────────
@@ -1521,6 +1415,28 @@ mod tests {
             r < 3.0,
             "text_disabled reads as active text at {r:.2}:1 — either it was \
              brightened or it is being used for something it should not be"
+        );
+    }
+
+    /// A raw colour in other production code is one that no palette change
+    /// reaches. The expected list is exact, so a scan that reads nothing fails.
+    #[test]
+    fn raw_colours_appear_only_in_this_file() {
+        use crate::tui::cfg_scan::{sources, strip_test_items};
+        use std::path::Path;
+
+        let needle = concat!("Color", "::Rgb(");
+        let files: Vec<_> = sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui"))
+            .into_iter()
+            // The plain text first: the stripper refuses a file with a
+            // test-only `use` over several lines.
+            .filter(|(_, src)| src.contains(needle) && strip_test_items(src).contains(needle))
+            .map(|(file, _)| file)
+            .collect();
+        assert_eq!(
+            files,
+            [Path::new("theme.rs")],
+            "raw RGB literal outside theme.rs — add a named token there instead"
         );
     }
 }

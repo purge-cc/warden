@@ -1,7 +1,17 @@
-//! Interactive TUI dashboard for purge-warden.
+//! Interactive dashboard for `warden dashboard`.
 //!
-//! Launched via `warden dashboard`. Connects to the running daemon over IPC
-//! and displays live stats, query logs, device activity, and configuration.
+//! **Entry point:** [`run`] sets up the terminal. `run_app` drives the event loop.
+//!
+//! **Belongs here:** input routing, polling, shared navigation and the key
+//! handlers for all `*_modal.rs` forms. Those files draw the forms. Most also
+//! define their state. The Nodes dialog state lives in `nodes.rs`.
+//! Tab renderers live in `tabs/`. Some screens handle their own keys, for
+//! example the agent screens and `operator_policy/`.
+//!
+//! **Must hold:** an open form receives input before the tab underneath it.
+//! Paste follows the same focus as typing and cannot confirm an action.
+//!
+//! **Tests:** `cargo test --lib tui::` and `cargo test --test tui_modal_colour_coverage`.
 
 mod action_handlers;
 mod actions;
@@ -47,18 +57,6 @@ mod reads;
 #[path = "tests/tui_port_interaction_tests.rs"]
 mod tui_port_interaction_tests;
 // Profiles tab modal (Add / Edit / Delete).
-//
-// Promoted to `pub mod` on the same
-// `subnet_modal` / `rule_add_modal` precedent: the per-list override
-// panel's vocabulary is operator-facing and
-// `tests/frozen_strings_plp_list_override_panel.rs` pins it BY VALUE.
-// The `include_str!` source-grep idiom the Phase 2 file still uses passes
-// just as happily on a const that nothing renders — see the note on the
-// `tabs::lists` re-export below, which was promoted for the same reason.
-//
-// `main` carried this as a private `mod` with a note saying no promotion
-// was needed, which was true of the `include_str!` test and is not true of
-// the by-value one. The stricter of the two requirements wins.
 pub mod profile_modal;
 pub mod query_log_filter_modal;
 mod query_log_rule_modal;
@@ -67,11 +65,6 @@ mod query_rule_batch;
 // `tests/resolver_modal_global_hotkey.rs` can reach `ResolverModal` to
 // pin the open/close lifecycle that the global `s` hotkey relies on.
 pub mod resolver_modal;
-// Promoted to `pub mod` (same precedent as
-// `subnet_modal` / `resolver_modal` below) so `app::RulesState::add_modal`
-// can hold the public `RuleAddModal` type and
-// `tests/frozen_strings_tui_rules_add.rs` can reach its consts.
-pub mod rule_add_modal;
 // Promoted to `pub mod` so `app::SubnetsState::modal` can hold
 // the public type and the frozen-string integration test can reach
 // `SUBNET_SUGGESTED_TAG` from `tabs::subnets`.
@@ -179,7 +172,6 @@ use app::{
 };
 use event::Event;
 use ipc_poller::IpcPoller;
-use tabs::file;
 
 #[cfg(feature = "cluster")]
 use crate::cluster::node_control::MAX_ASSOCIATION_TOKEN_BYTES;
@@ -396,14 +388,7 @@ async fn run_app(
 
     let poller = std::sync::Arc::new(IpcPoller::new(socket_path));
     app.read_jobs = Some(jobs::ReadScheduler::new(std::sync::Arc::clone(&poller)));
-    // Clone the editor-handoff flags into the reader thread: the `e`
-    // handler sets `reader_suspended` and waits on `reader_parked` around the
-    // blocking $EDITOR spawn so two readers never race the same tty.
-    let mut events = event::spawn_event_reader(
-        TICK_RATE,
-        app.reader_suspended.clone(),
-        app.reader_parked.clone(),
-    );
+    let mut events = event::spawn_event_reader(TICK_RATE);
 
     // Channel for background-job results (the catalog fetch). The
     // loop drains it in the select! below and applies each result via
@@ -435,14 +420,6 @@ async fn run_app(
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-
-    // Load config for settings tab
-    let (sections, config_text) = file::load_config(config_path);
-    app.file.sections = sections;
-    app.file.config_text = config_text;
-    if !app.file.sections.is_empty() {
-        app.file.sections_state.select(Some(0));
-    }
 
     // Load the full v1 config once at startup for the Subnets,
     // Resolver tabs and the Devices source-annotation. Silent failure is
@@ -585,15 +562,9 @@ async fn run_app(
                         // is unfocused; a 1h interval would freeze the
                         // gauge/chart at heartbeat cadence.
                         Leaf::Subnets => POLL_DEVICES,
-                        // Resolver/Settings read from the cached
-                        // on-disk config, not IPC. An hour interval means
-                        // the tick loop only wakes for heartbeat, not
-                        // per-tab. Rules and Profiles are offline-config-
-                        // driven too — both join the cohort.
-                        Leaf::Rules
-                        | Leaf::Settings
+                        // These views need no frequent per-tab poll.
+                        Leaf::Settings
                         | Leaf::Profiles
-                        | Leaf::File
                         | Leaf::Groups
                         | Leaf::Labels
                         | Leaf::CustomLists => Duration::from_secs(3600),
@@ -807,7 +778,7 @@ async fn handle_mouse(
                 refresh_auto_backup_view(app, config_path);
             }
         }
-        mouse::MouseAction::Leaf(leaf) if leaf_visible(leaf, app) => {
+        mouse::MouseAction::Leaf(leaf) => {
             if app.active_leaf != leaf {
                 actions::detach_presentation(app);
             }
@@ -1154,20 +1125,6 @@ async fn handle_key_with_reload(
         handle_lists_catalog_picker_key(app, key, poller, config_path).await;
         return false;
     }
-    // Gate the Rules-tab edit modal — same priority pattern.
-    // While the modal is open every keystroke routes through the
-    // dedicated handler so digit jumps / tab cycling don't leak past.
-    if app.active_leaf == Leaf::Rules && app.rules.edit_modal.is_some() {
-        handle_rules_edit_modal_key(app, key, poller, config_path).await;
-        return false;
-    }
-    // Compatibility gate for an already-instantiated legacy add modal.
-    // No current key opens it, but while one exists it must still capture
-    // every keystroke instead of leaking into global navigation.
-    if app.active_leaf == Leaf::Rules && app.rules.add_modal.is_some() {
-        rule_add_modal::handle_key(app, key, poller, config_path).await;
-        return false;
-    }
     // Query Log rule picker opened from the Query
     // Log tab via `Enter`. Same priority pattern — every keystroke
     // goes through the modal handler, not the navigation dispatcher.
@@ -1361,12 +1318,6 @@ async fn handle_key_with_reload(
         return false;
     }
 
-    // File search is an input mode: global shortcuts are literal text here.
-    if app.active_leaf == Leaf::File && app.file.section_jump.is_some() {
-        handle_file_key(app, key, poller, config_path).await;
-        return false;
-    }
-
     // Text input mode takes priority. Both filter prompts share the
     // same edit contract — `drive_text_input` routes the keystroke and
     // returns where the buffer ended up so each caller decides which
@@ -1396,20 +1347,6 @@ async fn handle_key_with_reload(
         | InputMode::FilterLogs(_)
         | InputMode::FilterDevicesSubnet(_) => {
             filter_chips::handle_text_key(app, key);
-            return false;
-        }
-        InputMode::FilterRules(buf) => {
-            match drive_text_input(buf, key) {
-                TextInputOutcome::Submit(val) => {
-                    app.rules.filter_text = if val.is_empty() { None } else { Some(val) };
-                    app.input_mode = InputMode::Normal;
-                    reconcile_rules_selection(app);
-                }
-                TextInputOutcome::Cancel => {
-                    app.input_mode = InputMode::Normal;
-                }
-                TextInputOutcome::Continue => {}
-            }
             return false;
         }
         #[cfg(feature = "cluster")]
@@ -1516,14 +1453,11 @@ async fn handle_key_with_reload(
         app.pending_goto = false;
         match key.code {
             KeyCode::Char(ch) => match Leaf::from_mnemonic(ch) {
-                // Ignore a mnemonic targeting a runtime-hidden leaf
-                // (`g c` when clustering is off); the jump no-ops and the key
-                // falls through.
-                Some(leaf) if leaf_visible(leaf, app) => {
+                Some(leaf) => {
                     app.active_leaf = leaf;
                     true
                 }
-                _ => false,
+                None => false,
             },
             _ => false,
         }
@@ -1564,14 +1498,8 @@ async fn handle_key_with_reload(
             KeyCode::Char('3') => app.active_leaf = Section::Network.default_leaf(),
             KeyCode::Char('4') => app.active_leaf = Section::Filters.default_leaf(),
             KeyCode::Char('5') => app.active_leaf = Section::Configuration.default_leaf(),
-            // `[` / `]` cycle the leaves of the active
-            // section (wraps within the section). `Tab` / `Shift-Tab`
-            // keep cycling ALL leaves linearly so the existing operator
-            // muscle memory of "press Tab to walk through everything"
-            // survives the grouped chrome. The linear cycle skips
-            // a runtime-hidden cluster leaf via `next_visible`/`prev_visible`.
-            KeyCode::Char('[') => app.active_leaf = visible_leaf_in_section(app, false),
-            KeyCode::Char(']') => app.active_leaf = visible_leaf_in_section(app, true),
+            KeyCode::Char('[') => app.active_leaf = app.active_leaf.prev_in_section(),
+            KeyCode::Char(']') => app.active_leaf = app.active_leaf.next_in_section(),
             // `Tab` was once asked to switch the Labels leaf's two
             // panes, and it was built that way and then **reverted**.
             // Kept as a comment because it is the decision a future
@@ -1592,8 +1520,8 @@ async fn handle_key_with_reload(
             // line read "`←`/`→` (and `h`/`l`)" until the `h`/`l` aliases
             // were deleted; the arrows were always the real
             // binding, so the argument is unchanged.)
-            KeyCode::Tab => app.active_leaf = next_visible_leaf(app),
-            KeyCode::BackTab => app.active_leaf = prev_visible_leaf(app),
+            KeyCode::Tab => app.active_leaf = app.active_leaf.next(),
+            KeyCode::BackTab => app.active_leaf = app.active_leaf.prev(),
             // `g` arms the mnemonic prefix. The next
             // event reads the table; `g g` re-arms (second `g` is an
             // unknown second-key, falls through here, re-sets the flag).
@@ -1660,58 +1588,6 @@ async fn handle_key_with_reload(
     false
 }
 
-/// Dispatch a non-global keystroke to the per-tab handler. Each tab
-/// owns its own key contract; this match is intentionally a 9-line
-/// router so adding a new tab requires touching one place, not
-/// chasing through a 400-line dispatcher.
-/// Hidden implementation leaves stay out of navigation; every menu leaf,
-/// including Nodes while standalone, is visible.
-fn leaf_visible(leaf: Leaf, _app: &App) -> bool {
-    leaf.is_menu_leaf()
-}
-
-fn visible_leaf_in_section(app: &App, forward: bool) -> Leaf {
-    let mut leaf = app.active_leaf;
-    for _ in app.active_leaf.section().leaves() {
-        leaf = if forward {
-            leaf.next_in_section()
-        } else {
-            leaf.prev_in_section()
-        };
-        if leaf_visible(leaf, app) {
-            return leaf;
-        }
-    }
-    app.active_leaf
-}
-
-/// `Tab` cycle that skips any runtime-hidden leaf. On a default build no leaf
-/// is hidden, so the first hop returns `active_leaf.next()` — identical to the
-/// behaviour before section visibility existed. Bounded by `Leaf::ALL.len()` so an all-hidden set
-/// (impossible today) can't spin.
-fn next_visible_leaf(app: &App) -> Leaf {
-    let mut leaf = app.active_leaf.next();
-    for _ in 0..Leaf::ALL.len() {
-        if leaf_visible(leaf, app) {
-            return leaf;
-        }
-        leaf = leaf.next();
-    }
-    app.active_leaf
-}
-
-/// `Shift+Tab` mirror of [`next_visible_leaf`].
-fn prev_visible_leaf(app: &App) -> Leaf {
-    let mut leaf = app.active_leaf.prev();
-    for _ in 0..Leaf::ALL.len() {
-        if leaf_visible(leaf, app) {
-            return leaf;
-        }
-        leaf = leaf.prev();
-    }
-    app.active_leaf
-}
-
 async fn handle_tab_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, config_path: &Path) {
     match app.active_leaf {
         Leaf::Subnets => handle_subnets_key(app, key),
@@ -1721,9 +1597,7 @@ async fn handle_tab_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, config
         Leaf::QueryLog => handle_query_log_key(app, key),
         Leaf::Devices => handle_devices_key(app, key),
         Leaf::Lists => handle_lists_key(app, key, poller, config_path).await,
-        Leaf::Rules => handle_rules_key(app, key),
         Leaf::Settings => handle_settings_key(app, key, poller, config_path).await,
-        Leaf::File => handle_file_key(app, key, poller, config_path).await,
         // Takes no `IpcPoller`: the leaf's keys only move the cursor and
         // set filters; the fetch happens on the poll tick.
         Leaf::Logs => handle_logs_key(app, key),
@@ -2225,12 +2099,9 @@ fn focused_candidate_cidr(app: &App) -> Option<String> {
         .map(|c| c.cidr.clone())
 }
 
-/// Snapshot the configured profile ids at modal-open time. Reuses
-/// the same shape as Local DNS — the dropdown reads from the snapshot,
-/// not from the live `loaded_config`, so a refresh during the form's
-/// lifetime cannot surprise the operator with a profile that
-/// disappeared mid-edit.
-fn snapshot_subnet_profile_ids(app: &App) -> Vec<String> {
+/// Keep the profile choices stable while a Subnet, Group or Local DNS
+/// form is open, even if a refresh replaces the loaded configuration.
+fn snapshot_profile_ids(app: &App) -> Vec<String> {
     app.loaded_config
         .as_ref()
         .map(|loaded| {
@@ -2245,18 +2116,18 @@ fn snapshot_subnet_profile_ids(app: &App) -> Vec<String> {
 }
 
 fn build_subnet_add_modal(app: &App) -> subnet_modal::SubnetModal {
-    let profiles = snapshot_subnet_profile_ids(app);
+    let profiles = snapshot_profile_ids(app);
     subnet_modal::SubnetModal::open_add(profiles, 0)
 }
 
 fn build_subnet_promote_modal(app: &App, cidr: &str) -> subnet_modal::SubnetModal {
-    let profiles = snapshot_subnet_profile_ids(app);
+    let profiles = snapshot_profile_ids(app);
     subnet_modal::SubnetModal::open_promote(cidr, profiles, 0)
 }
 
 fn build_subnet_edit_modal(app: &App) -> Option<subnet_modal::SubnetModal> {
     let s = focused_configured_subnet(app)?;
-    let profiles = snapshot_subnet_profile_ids(app);
+    let profiles = snapshot_profile_ids(app);
     Some(subnet_modal::SubnetModal::open_edit(&s, profiles))
 }
 
@@ -2636,11 +2507,6 @@ fn handle_profiles_key(app: &mut App, key: KeyEvent) {
             app.profiles.modal = Some(modal);
         }
         KeyCode::Char('i') => app.profiles.info_open = focused_profile(app).is_some(),
-        // Enter is the primary action on the focused row, and on
-        // Profiles the primary action is edit. Same branch as `e`, not a
-        // new modal: Lists / Rules / mapped Devices already read this way,
-        // and Profiles / Groups / Labels were the three leaves where Enter
-        // did nothing at all.
         KeyCode::Enter | KeyCode::Char('e') => {
             if let Some(modal) = build_profile_edit_modal(app) {
                 app.profiles.modal = Some(modal);
@@ -4354,115 +4220,11 @@ async fn handle_kind_confirm_key(
     }
 }
 
-// Rules tab — ↑/↓ scroll the populated table (filtered
-// by the chip), `f` cycles the filter chip, `Enter` opens the edit
-// modal on the focused row, `d` short-circuits straight to the
-// delete-confirm screen.
-/// Re-anchor the stable rule id from the cursor position after a ↑/↓
-/// move, so the anchor tracks the operator's intent. Mirrors
-/// `sync_query_log_selection`; the modal openers resolve the id, not the
-/// index.
-fn sync_rules_selection(app: &mut App) {
-    let rows = tabs::rules::visible_rule_rows(app);
-    app.rules.selected_id = app
-        .rules
-        .table_state
-        .selected()
-        .and_then(|i| rows.get(i))
-        .map(|r| r.id.clone());
-}
-
-fn handle_rules_key(app: &mut App, key: KeyEvent) {
-    let visible_len = visible_rule_rows_count(app);
-    match key.code {
-        KeyCode::Down => {
-            scroll_table_down(&mut app.rules.table_state, visible_len);
-            sync_rules_selection(app);
-        }
-        KeyCode::Up => {
-            scroll_table_up(&mut app.rules.table_state);
-            sync_rules_selection(app);
-        }
-        // Jump / page.
-        KeyCode::Home => {
-            jump_table_home(&mut app.rules.table_state, visible_len);
-            sync_rules_selection(app);
-        }
-        KeyCode::End => {
-            jump_table_end(&mut app.rules.table_state, visible_len);
-            sync_rules_selection(app);
-        }
-        KeyCode::PageDown => {
-            page_table_down(&mut app.rules.table_state, visible_len);
-            sync_rules_selection(app);
-        }
-        KeyCode::PageUp => {
-            page_table_up(&mut app.rules.table_state);
-            sync_rules_selection(app);
-        }
-        KeyCode::Char('f') => {
-            app.rules.filter = app.rules.filter.next();
-            reconcile_rules_selection(app);
-        }
-        // Query-Log-style text search, combined (AND) with the chip.
-        // `/` focuses (seeded with the current value); `R` clears both
-        // the search text and the action chip.
-        KeyCode::Char('/') => {
-            app.input_mode =
-                InputMode::FilterRules(app.rules.filter_text.clone().unwrap_or_default());
-        }
-        KeyCode::Char('R') => {
-            app.rules.filter_text = None;
-            app.rules.filter = app::RulesFilter::All;
-            reconcile_rules_selection(app);
-        }
-        KeyCode::Enter => {
-            if let Some(modal) = tabs::rules::build_rule_edit_modal_for(app) {
-                app.rules.edit_modal = Some(modal);
-            } else {
-                app.status_err("focus a rule row first (↑/↓) — then Enter opens the editor".into());
-            }
-        }
-        KeyCode::Char('d') | KeyCode::Delete => {
-            // Shortcut: open the modal AND immediately swap to the
-            // delete-confirm screen so the operator skips the form.
-            if let Some(mut modal) = tabs::rules::build_rule_edit_modal_for(app) {
-                modal.mode = app::RuleEditMode::ConfirmDelete {
-                    typed: String::new(),
-                };
-                app.rules.edit_modal = Some(modal);
-            } else {
-                app.status_err(
-                    "focus a rule row first (↑/↓) — then [d] opens delete confirm".into(),
-                );
-            }
-        }
-        KeyCode::Char('a') => {
-            app.status_info(crate::cli::commands::rules::LEGACY_RULES_RETIRED.to_owned());
-        }
-        _ => app.leaf_key_unhandled = true,
-    }
-}
-
-/// Count of rule rows currently visible (post-filter). Used by the
-/// ↑/↓ handlers so cursor scroll stops at the visible bottom.
-fn visible_rule_rows_count(app: &App) -> usize {
-    tabs::rules::visible_rule_rows(app).len()
-}
-
 /// Reconcile the active tab's selection with the rows that are
 /// about to be painted. Called once per frame, immediately before the
 /// draw.
 ///
-/// **Why here, and not on the data-mutation paths.** These row sets are
-/// *derived*. The Lists rows come from an IPC poll written at two sites —
-/// one of them the *Dashboard's* poll arm, so they can move while the
-/// operator is looking at another tab — and the Rules rows are rebuilt
-/// from `loaded_config`, which a dozen call sites rewrite (this tab's own
-/// delete, `r`, the post-`$EDITOR` reload, …). Hooking every producer is
-/// whack-a-mole: the next reload site somebody adds silently reintroduces
-/// the bug. Reconciling at the one point where the rows are *consumed* is
-/// correct for every producer, including producers that don't exist yet.
+/// A background poll can change Lists while another tab has focus.
 ///
 /// **Why not in the renderer.** `ui::render` takes `&App`, so a fallback
 /// computed there can only be written to a throwaway local `TableState` —
@@ -4480,7 +4242,6 @@ fn reconcile_active_leaf_selection(app: &mut App) {
     }
     match app.active_leaf {
         Leaf::Lists => reconcile_lists_selection(app),
-        Leaf::Rules => reconcile_rules_selection(app),
         // Already identity-keyed and re-resolved every frame; they only
         // need the dangling-id repair so the master's row-0 fallback and
         // the detail card agree on which row is selected.
@@ -4502,59 +4263,7 @@ fn reconcile_active_leaf_selection(app: &mut App) {
     }
 }
 
-/// Reconcile the Rules cursor with the current visible row set.
-///
-/// Anchors on the operator's stable rule id and re-resolves it to an
-/// index, so the highlight follows the rule they chose even when rows
-/// above it disappear. A clamp cannot do that: when a rule above the
-/// cursor is deleted the index stays *in range* and quietly addresses a
-/// different rule, so `Enter` would edit — and `d` would delete — the
-/// wrong one.
-///
-/// When the id no longer resolves, the rule itself is gone: degrade to
-/// the old slot clamped into range and re-anchor the id to the row we
-/// land on, so the cursor stays live and keeps telling the truth.
-/// Shared by the `f` chip-cycle, the `/` search commit and `R` clear —
-/// each of which can also shrink the visible set under the cursor.
-fn reconcile_rules_selection(app: &mut App) {
-    // Nothing focused and nothing anchored — the operator has not touched
-    // this tab yet. Leave it alone: auto-selecting a row here would change
-    // the tab-entry behaviour (the first ↑/↓ is what seeds the cursor).
-    if app.rules.selected_id.is_none() && app.rules.table_state.selected().is_none() {
-        return;
-    }
-
-    let rows = tabs::rules::visible_rule_rows(app);
-    if let Some(idx) =
-        crate::tui::app::resolve_row_index(&rows, app.rules.selected_id.as_ref(), |r| {
-            Some(r.id.clone())
-        })
-    {
-        app.rules.table_state.select(Some(idx));
-        return;
-    }
-
-    let Some(last) = rows.len().checked_sub(1) else {
-        app.rules.table_state.select(None);
-        app.rules.selected_id = None;
-        return;
-    };
-    let idx = app.rules.table_state.selected().unwrap_or(0).min(last);
-    app.rules.table_state.select(Some(idx));
-    app.rules.selected_id = Some(rows[idx].id.clone());
-}
-
-/// Reconcile the Lists cursor with the current visible row set.
-///
-/// Same contract as [`reconcile_rules_selection`], with one extra care:
-/// the grouped vec interleaves non-selectable category headers, so the
-/// degrade path walks to the nearest *selectable* row rather than
-/// clamping to a raw index that might land on a header.
-///
-/// The trigger here needs no keypress at all — `app.lists.entries` is
-/// rewritten by a 30 s poll, so a blocklist removed by an external
-/// `warden list remove` (or by a config reload, or by this tab's own
-/// delete) shrinks the row set while the operator sits perfectly still.
+/// Keep the selected list by id across refreshes and fall back to the nearest row.
 fn reconcile_lists_selection(app: &mut App) {
     if app.lists.selected_id.is_none() && app.lists.table_state.selected().is_none() {
         return;
@@ -4606,14 +4315,6 @@ fn reconcile_lists_selection(app: &mut App) {
 /// (`build_query_log_rule_modal`) reads `None`, so Enter becomes a
 /// no-op on a row the operator can still see highlighted.
 ///
-/// Lists and Rules are not safe merely because their client-side filters
-/// are "clamped on the filter keypress" — their row sets change on a
-/// *data refresh* too, no keypress involved. Both now
-/// re-resolve a stable id before every draw (`reconcile_lists_selection`,
-/// `reconcile_rules_selection`); anchoring beats clamping, because a clamp
-/// still lets an in-range index drift onto a *different* entity. The
-/// Query-Log pairs this clamp with its own anchor (`anchor_query_log_cursor`),
-/// so it is covered on both halves.
 /// Fold one successful Query Log poll into the tab state.
 ///
 /// **Extracted from the poll arm so it is reachable from a test.** All
@@ -4673,186 +4374,6 @@ fn clamp_query_log_cursor(app: &mut App) {
     }
 }
 
-/// Drive the Rules-tab edit modal state machine.
-///
-/// Routes by `mode`: `Edit` handles Tab cycling + arrow-key picker
-/// changes on Action/Scope + `Ctrl+S` submit + `Enter` on Delete
-/// (swap to `ConfirmDelete`); `ConfirmDelete` handles char + backspace
-/// edits + `Enter` (typed-id confirm). `Esc` from either mode aborts
-/// back one level.
-async fn handle_rules_edit_modal_key(
-    app: &mut App,
-    key: KeyEvent,
-    poller: &IpcPoller,
-    config_path: &Path,
-) {
-    let Some(mut modal) = app.rules.edit_modal.take() else {
-        return;
-    };
-    if modal.submitting && !matches!(key.code, KeyCode::Esc) {
-        // Block re-entrant submits — only Esc escapes the in-flight
-        // state. Mirrors the list-edit-modal pattern.
-        app.rules.edit_modal = Some(modal);
-        return;
-    }
-    match modal.mode.clone() {
-        app::RuleEditMode::Edit => {
-            handle_rule_edit_form_key(app, &mut modal, key, poller, config_path).await
-        }
-        app::RuleEditMode::ConfirmDelete { typed } => {
-            handle_rule_delete_confirm_key(app, &mut modal, typed, key, poller, config_path).await
-        }
-    }
-}
-
-async fn handle_rule_edit_form_key(
-    app: &mut App,
-    modal: &mut app::RuleEditModal,
-    key: KeyEvent,
-    poller: &IpcPoller,
-    config_path: &Path,
-) {
-    use crate::filter::rules::RuleAction;
-    use app::RuleEditFocus;
-
-    // Ctrl+S → submit before any other dispatch.
-    if matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-    {
-        submit_rule_edit_modal(app, modal.clone(), poller, config_path).await;
-        return;
-    }
-
-    match key.code {
-        KeyCode::Esc => {
-            app.rules.edit_modal = None;
-            return;
-        }
-        // Down/Up alias Tab/BackTab so focus moves
-        // with the arrows here exactly as it already did in the Subnets /
-        // Profiles / Local DNS / Devices forms. Tab and BackTab keep
-        // working — this is an addition, not a swap, so the old muscle
-        // memory survives.
-        KeyCode::Tab | KeyCode::Down => {
-            modal.focus = modal.focus.next();
-            modal.error_message = None;
-        }
-        KeyCode::BackTab | KeyCode::Up => {
-            modal.focus = modal.focus.prev();
-            modal.error_message = None;
-        }
-        // Value-cycling vacates Up/Down for Left/Right — the same house
-        // convention the four conformant forms already use. Left/Right
-        // were unbound in this handler, so nothing collides. `RuleEditFocus`
-        // carries no text field (Action / Scope / DeleteButton only), so
-        // there is no intra-field cursor for the arrows to compete with.
-        KeyCode::Left | KeyCode::Right => match modal.focus {
-            RuleEditFocus::Action => {
-                modal.current_action = match modal.current_action {
-                    RuleAction::Block => RuleAction::Allow,
-                    RuleAction::Allow => RuleAction::Block,
-                };
-                modal.error_message = None;
-            }
-            RuleEditFocus::Scope => {
-                let dir = if matches!(key.code, KeyCode::Right) {
-                    1
-                } else {
-                    -1
-                };
-                tabs::rules::cycle_scope_choice(modal, dir);
-            }
-            RuleEditFocus::DeleteButton | RuleEditFocus::SaveButton => {}
-        },
-        KeyCode::Enter if modal.focus == RuleEditFocus::DeleteButton => {
-            modal.mode = app::RuleEditMode::ConfirmDelete {
-                typed: String::new(),
-            };
-            modal.error_message = None;
-            modal.status_message = None;
-        }
-        // Save is Tab-reachable — Enter on it takes
-        // the same path as Ctrl+S. Ctrl+S-from-anywhere is
-        // untouched above; this is an addition, not a replacement.
-        KeyCode::Enter if modal.focus == RuleEditFocus::SaveButton => {
-            submit_rule_edit_modal(app, modal.clone(), poller, config_path).await;
-            return;
-        }
-        _ => {}
-    }
-    app.rules.edit_modal = Some(modal.clone());
-}
-
-async fn handle_rule_delete_confirm_key(
-    app: &mut app::App,
-    modal: &mut app::RuleEditModal,
-    mut typed: String,
-    key: KeyEvent,
-    poller: &IpcPoller,
-    config_path: &Path,
-) {
-    match key.code {
-        KeyCode::Esc => {
-            // Back to edit mode — no destructive op.
-            modal.mode = app::RuleEditMode::Edit;
-            modal.error_message = None;
-            app.rules.edit_modal = Some(modal.clone());
-        }
-        KeyCode::Backspace => {
-            typed.pop();
-            modal.error_message = None;
-            modal.mode = app::RuleEditMode::ConfirmDelete { typed };
-            app.rules.edit_modal = Some(modal.clone());
-        }
-        KeyCode::Char(c) => {
-            typed.push(c);
-            modal.error_message = None;
-            modal.mode = app::RuleEditMode::ConfirmDelete { typed };
-            app.rules.edit_modal = Some(modal.clone());
-        }
-        KeyCode::Enter => {
-            if typed != modal.rule_id {
-                modal.mode = app::RuleEditMode::Edit;
-                modal.error_message = Some(format!(
-                    "typed '{typed}' \u{2260} '{}' — delete aborted",
-                    modal.rule_id
-                ));
-                app.rules.edit_modal = Some(modal.clone());
-                return;
-            }
-            action_handlers::rule_delete(app, modal.clone(), poller, config_path).await;
-        }
-        _ => {
-            app.rules.edit_modal = Some(modal.clone());
-        }
-    }
-}
-
-/// Submit the Edit-mode form: diff (action, scope) against the
-/// originals and call `move_admin_rule`. No-op closes the modal
-/// silently; success closes + posts a footer hint; failure keeps the
-/// modal open with the error.
-async fn submit_rule_edit_modal(
-    app: &mut App,
-    modal: app::RuleEditModal,
-    poller: &IpcPoller,
-    config_path: &Path,
-) {
-    action_handlers::rule_edit(app, modal, poller, config_path).await;
-}
-
-// The Tags-tab handlers that once stood here — the table
-// keys, the filter chip, the `/` search, and the six modals (Members,
-// Check, Declare, Describe, Rename, Delete) — are gone along with the
-// `Leaf::Tags` tab itself. The CRUD surface administered the implicit
-// tag registry, and after the per-list-policy cutover a tag decides
-// nothing, so there was nothing left for it to administer.
-
-/// `/` search buffer. Sync (unlike the Create/Rename/
-/// Delete siblings) — there's no IPC round-trip, just a text commit.
-/// Enter commits `buf` into `TagsState::filter_text` (trimmed, `None`
-/// if empty) and reconciles the cursor against the new filtered view;
-/// Esc discards the buffer and leaves `filter_text` untouched.
 async fn handle_settings_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, config_path: &Path) {
     // When the Tracking form is active, route keys to the
     // form handler FIRST and only fall through when it returns "pass
@@ -6462,31 +5983,13 @@ fn focused_group(app: &App) -> Option<crate::config::schema::Group> {
         .cloned()
 }
 
-/// Snapshot of profile ids at modal-open time (capture-at-open
-/// invariant). `Group.profile` is mandatory, so an empty snapshot means
-/// the form cannot resolve at all — `try_resolve` says so by name rather
-/// than letting `add_inner` fail on an empty string.
-fn snapshot_group_profile_ids(app: &App) -> Vec<String> {
-    app.loaded_config
-        .as_ref()
-        .map(|loaded| {
-            loaded
-                .config
-                .profiles
-                .keys()
-                .map(|id| id.as_str().to_string())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn build_group_add_modal(app: &App) -> group_modal::GroupModal {
-    group_modal::GroupModal::open_add(snapshot_group_profile_ids(app), 0)
+    group_modal::GroupModal::open_add(snapshot_profile_ids(app), 0)
 }
 
 fn build_group_edit_modal(app: &App) -> Option<group_modal::GroupModal> {
     let g = focused_group(app)?;
-    let profiles = snapshot_group_profile_ids(app);
+    let profiles = snapshot_profile_ids(app);
     Some(group_modal::GroupModal::open_edit(&g, profiles))
 }
 
@@ -6834,502 +6337,7 @@ fn handle_logs_key(app: &mut App, key: KeyEvent) {
     tabs::logs::select(app, next);
 }
 
-/// Keys of the [`Leaf::File`] document viewer, split out of
-/// `handle_settings_key`. Navigation inside the text (`/` jump, `↑`/`↓`
-/// scroll) and the `$EDITOR` hand-off live here; the administration keys
-/// (`t` / `b` / `R` / `Ctrl+r`) stayed on Settings.
-///
-/// `async` and takes an `IpcPoller` for exactly one reason: the `[e]` arm
-/// writes the master config, and nothing watches config files
-/// — a write reaches the daemon only through SIGHUP or an IPC reload this
-/// handler requests itself.
-async fn handle_file_key(app: &mut App, key: KeyEvent, poller: &IpcPoller, config_path: &Path) {
-    // backup/restore modals above.
-    if app.file.section_jump.is_some() {
-        match key.code {
-            KeyCode::Esc => {
-                app.file.section_jump = None;
-            }
-            KeyCode::Enter => {
-                let filter = app.file.section_jump.clone().unwrap_or_default();
-                let (_, target) = file::filter_and_jump_target(
-                    &app.file.config_text,
-                    &app.file.sections,
-                    &filter,
-                );
-                if let Some(offset) = target {
-                    app.file.scroll_offset = offset;
-                }
-                app.file.section_jump = None;
-            }
-            KeyCode::Backspace => {
-                if let Some(filter) = app.file.section_jump.as_mut() {
-                    filter.pop();
-                }
-            }
-            KeyCode::Char(c) => {
-                if let Some(filter) = app.file.section_jump.as_mut() {
-                    filter.push(c);
-                }
-            }
-            _ => {}
-        }
-        return;
-    }
-
-    match key.code {
-        KeyCode::Char('/') => {
-            app.file.section_jump = Some(String::new());
-        }
-        KeyCode::Down => {
-            // tui-wave1/settings-sidebar: no sidebar to navigate anymore —
-            // scroll the config viewer by one line, clamped to content.
-            let line_count = app.file.config_text.lines().count();
-            app.file.scroll_offset = (app.file.scroll_offset + 1).min(
-                // Saturating, not truncating: a bare `as` on a config
-                // past 65 535 lines wraps the clamp to a small number
-                // and pins scrolling near the top of the file.
-                u16::try_from(line_count.saturating_sub(1)).unwrap_or(u16::MAX),
-            );
-        }
-        KeyCode::Up => {
-            app.file.scroll_offset = app.file.scroll_offset.saturating_sub(1);
-        }
-        // Jump / page. The File leaf scrolls text lines rather than
-        // table rows, so it clamps against the same `line_count - 1` the
-        // `↓` arm above uses, via the same saturating `u16` conversion (a
-        // bare `as` on a >65 535-line config wraps the clamp to a small
-        // number and pins scrolling near the top).
-        KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
-            let last = u16::try_from(app.file.config_text.lines().count().saturating_sub(1))
-                .unwrap_or(u16::MAX);
-            let page = u16::try_from(NAV_PAGE).unwrap_or(u16::MAX);
-            app.file.scroll_offset = match key.code {
-                KeyCode::Home => 0,
-                KeyCode::End => last,
-                KeyCode::PageDown => app.file.scroll_offset.saturating_add(page).min(last),
-                _ => app.file.scroll_offset.saturating_sub(page),
-            };
-        }
-        KeyCode::Char('e') => {
-            let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
-            let edit = run_file_editor_guarded(app, config_path, &editor);
-            refresh_auto_backup_view(app, config_path);
-
-            use crate::cli::commands::ipc_reload::attempt_reload;
-
-            if let Some(msg) = edit.step_error {
-                app.status_err(msg);
-                return;
-            }
-            if !edit.should_attempt_reload() {
-                if let Some(msg) = edit.edit_error {
-                    app.status_err(msg);
-                }
-                return;
-            }
-            let refresh_error = edit.edit_error;
-            let socket = poller.socket_path().to_owned();
-            actions::dispatch(
-                app,
-                actions::Surface::Global,
-                "Reloading edited configuration",
-                async move { attempt_reload(&socket).await },
-                move |app, _, outcome| report_edit_reload(app, refresh_error, outcome),
-            )
-            .await;
-        }
-
-        _ => app.leaf_key_unhandled = true,
-    }
-}
-
-fn report_edit_reload(
-    app: &mut App,
-    refresh_error: Option<String>,
-    outcome: crate::cli::commands::ipc_reload::ReloadOutcome,
-) {
-    use crate::cli::commands::ipc_reload::ReloadOutcome;
-
-    match outcome {
-        ReloadOutcome::Reloaded => match refresh_error {
-            Some(error) => app.status_err(format!("{error}; config reloaded")),
-            None => app.status_ok("config reloaded".into()),
-        },
-        ReloadOutcome::ReloadedWithoutApi(reason) => {
-            let reloaded = format!("config reloaded, but the API is down and retrying ({reason})");
-            app.status_err(match refresh_error {
-                Some(error) => format!("{error}; {reloaded}"),
-                None => reloaded,
-            });
-        }
-        ReloadOutcome::ReloadedNeedsRestart(reason) => {
-            let reloaded = format!("config reloaded. {reason}");
-            app.status_err(match refresh_error {
-                Some(error) => format!("{error}; {reloaded}"),
-                None => reloaded,
-            });
-        }
-        ReloadOutcome::Pending => app.status_err(match refresh_error {
-            Some(error) => format!("{error}; reload still running, may still apply"),
-            None => "edit saved; reload still running, may still apply".into(),
-        }),
-        ReloadOutcome::DaemonUnreachable => app.status_err(match refresh_error {
-            Some(error) => {
-                format!("{error}; daemon not running, will apply on next start")
-            }
-            None => "edit saved — daemon not running, will apply on next start".into(),
-        }),
-        ReloadOutcome::NoToken { .. } => app.status_err(match refresh_error {
-            Some(error) => {
-                format!("{error}; no admin token is available to request a reload")
-            }
-            None => "edit saved but no admin token is available to request a reload".into(),
-        }),
-        ReloadOutcome::ReloadFailed(msg) => app.status_err(match refresh_error {
-            Some(error) => format!("{error}; daemon rejected reload: {msg}"),
-            None => format!("edit saved but daemon rejected reload: {msg}"),
-        }),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileEditorSaveState {
-    Unapplied,
-    Unchanged,
-    Saved,
-    Uncertain,
-}
-
-struct FileEditorOutcome {
-    step_error: Option<String>,
-    edit_error: Option<String>,
-    save_state: FileEditorSaveState,
-}
-
-impl FileEditorOutcome {
-    fn failed(message: String) -> Self {
-        Self {
-            step_error: Some(message),
-            edit_error: None,
-            save_state: FileEditorSaveState::Unapplied,
-        }
-    }
-
-    fn refresh_failed(
-        step_error: Option<String>,
-        save_state: FileEditorSaveState,
-        error: String,
-    ) -> Self {
-        let edit_error = match save_state {
-            FileEditorSaveState::Saved => format!("edit saved, but TUI refresh failed: {error}"),
-            FileEditorSaveState::Unchanged => {
-                format!("config was not changed, but TUI refresh failed: {error}")
-            }
-            FileEditorSaveState::Uncertain => {
-                format!("edit state is uncertain, and TUI refresh failed: {error}")
-            }
-            FileEditorSaveState::Unapplied => {
-                format!("edit not applied: {error} — config is unchanged")
-            }
-        };
-        Self {
-            step_error,
-            edit_error: Some(edit_error),
-            save_state,
-        }
-    }
-
-    fn should_attempt_reload(&self) -> bool {
-        self.step_error.is_none() && self.save_state != FileEditorSaveState::Unapplied
-    }
-}
-
-/// Run `$EDITOR` against a private staged copy while the config tree is held.
-/// An editor hook that starts another cooperative writer waits for this guard
-/// and normally reaches that writer's lock deadline.
-fn run_file_editor_guarded(app: &mut App, config_path: &Path, editor: &str) -> FileEditorOutcome {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-
-    use sha2::{Digest, Sha256};
-
-    use crate::cli::commands::audit_emit::{current_uid, persist_cli_mutation_audit};
-    use crate::cli::commands::target::{
-        commit_prevalidated_single_write, prepare_raw_validated_single_locked,
-        read_raw_or_empty_locked, ConfigCommitDisposition,
-    };
-    use crate::config::audit::{AuditEvent, AuditRecord, AuditResult};
-
-    let guard = match crate::config::write_lock::acquire_for_write(config_path) {
-        Ok(guard) => guard,
-        Err(error) => {
-            return FileEditorOutcome::failed(format!(
-                "could not prepare $EDITOR ({editor}): {error}"
-            ));
-        }
-    };
-    let canonical_master = guard.canonical_master().to_path_buf();
-    let original = match read_raw_or_empty_locked(&guard, config_path, &canonical_master) {
-        Ok((Some(raw), _)) => raw,
-        Ok((None, _)) => String::new(),
-        Err(error) => {
-            drop(guard);
-            return FileEditorOutcome::failed(format!(
-                "could not prepare $EDITOR ({editor}): cannot read {}: {error}",
-                canonical_master.display()
-            ));
-        }
-    };
-
-    let mut staging_builder = tempfile::Builder::new();
-    staging_builder
-        .prefix("warden-editor-")
-        .permissions(std::fs::Permissions::from_mode(0o700));
-    let staging_dir = match staging_builder.tempdir() {
-        Ok(staging_dir) => staging_dir,
-        Err(error) => {
-            drop(guard);
-            return FileEditorOutcome::failed(format!(
-                "could not prepare $EDITOR ({editor}): cannot create private staging directory: {error}"
-            ));
-        }
-    };
-    let mut builder = tempfile::Builder::new();
-    builder
-        .suffix(".toml")
-        .permissions(std::fs::Permissions::from_mode(0o600));
-    let mut staged = match builder.tempfile_in(staging_dir.path()) {
-        Ok(staged) => staged,
-        Err(error) => {
-            drop(staging_dir);
-            drop(guard);
-            return FileEditorOutcome::failed(format!(
-                "could not prepare $EDITOR ({editor}): cannot create staged config: {error}"
-            ));
-        }
-    };
-    if let Err(error) = staged
-        .as_file_mut()
-        .write_all(original.as_bytes())
-        .and_then(|()| staged.as_file_mut().sync_all())
-    {
-        drop(staged);
-        drop(staging_dir);
-        drop(guard);
-        return FileEditorOutcome::failed(format!(
-            "could not prepare $EDITOR ({editor}): cannot stage config: {error}"
-        ));
-    }
-    let staged_path = staged.path().to_path_buf();
-
-    // Suspend the reader only after acquisition and staging succeed. Every
-    // post-teardown path below restores the terminal and resumes it.
-    let mut step_error = None;
-    app.reader_suspended
-        .store(true, std::sync::atomic::Ordering::Release);
-    for _ in 0..40 {
-        if app.reader_parked.load(std::sync::atomic::Ordering::Acquire) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    if let Err(error) = disable_raw_mode() {
-        step_error.get_or_insert(format!(
-            "could not leave raw mode before launching $EDITOR ({editor}): {error}. \
-             Editor output may be garbled. Press 'q' to exit and re-launch the dashboard."
-        ));
-    }
-    if let Err(error) = execute!(
-        std::io::stdout(),
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        LeaveAlternateScreen
-    ) {
-        step_error.get_or_insert(format!(
-            "could not leave alternate screen before launching $EDITOR ({editor}): {error}. \
-             Press 'q' to exit and re-launch the dashboard."
-        ));
-    }
-
-    let (program, args) = crate::cli::commands::config::edit::split_editor_invocation(editor);
-    let editor_status = if program.is_empty() {
-        std::process::Command::new("vi").arg(&staged_path).status()
-    } else {
-        std::process::Command::new(&program)
-            .args(&args)
-            .arg(&staged_path)
-            .status()
-    };
-    if let Some(message) = format_editor_failure(editor, editor_status) {
-        step_error.get_or_insert(message);
-    }
-
-    if let Err(error) = enable_raw_mode() {
-        step_error.get_or_insert(format!(
-            "could not re-enter raw mode after $EDITOR ({editor}): {error}. \
-             TUI input may be unreliable. Press 'q' to exit cleanly."
-        ));
-    }
-    if let Err(error) = execute!(
-        std::io::stdout(),
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        EnableMouseCapture
-    ) {
-        step_error.get_or_insert(format!(
-            "could not re-enter alternate screen after $EDITOR ({editor}): {error}. \
-             TUI may render in scrollback. Press 'q' to exit cleanly."
-        ));
-    }
-    app.reader_suspended
-        .store(false, std::sync::atomic::Ordering::Release);
-
-    let edited = match std::fs::read_to_string(&staged_path) {
-        Ok(edited) => edited,
-        Err(error) => {
-            drop(staged);
-            drop(staging_dir);
-            drop(guard);
-            return FileEditorOutcome {
-                step_error,
-                edit_error: Some(format!(
-                    "edit not applied: cannot read staged config: {error} — config is unchanged"
-                )),
-                save_state: FileEditorSaveState::Unapplied,
-            };
-        }
-    };
-    let hashes = (
-        hex::encode(Sha256::digest(&original)),
-        hex::encode(Sha256::digest(&edited)),
-    );
-    let save_state = if edited != original {
-        let prepared = match prepare_raw_validated_single_locked(
-            &guard,
-            &canonical_master,
-            &canonical_master,
-            edited,
-        ) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                drop(staged);
-                drop(staging_dir);
-                drop(guard);
-                return FileEditorOutcome {
-                    step_error,
-                    edit_error: Some(format!("edit not applied: {error} — config is unchanged")),
-                    save_state: FileEditorSaveState::Unapplied,
-                };
-            }
-        };
-        match commit_prevalidated_single_write(prepared) {
-            Ok(()) => FileEditorSaveState::Saved,
-            Err(error) => {
-                let (save_state, edit_error) = match error.disposition() {
-                    ConfigCommitDisposition::Uncertain => (
-                        FileEditorSaveState::Uncertain,
-                        format!("edit state is uncertain: {error} — recovery required"),
-                    ),
-                    ConfigCommitDisposition::Untouched
-                    | ConfigCommitDisposition::RestoredDurably => (
-                        FileEditorSaveState::Unapplied,
-                        format!("edit not applied: {error} — config is unchanged"),
-                    ),
-                };
-                drop(staged);
-                drop(staging_dir);
-                drop(guard);
-                return FileEditorOutcome {
-                    step_error,
-                    edit_error: Some(edit_error),
-                    save_state,
-                };
-            }
-        }
-    } else {
-        FileEditorSaveState::Unchanged
-    };
-
-    let refreshed = install_file_editor_caches(
-        app,
-        refresh_file_editor_caches_locked(&guard, &canonical_master),
-    );
-    drop(staged);
-    drop(staging_dir);
-    drop(guard);
-    if save_state == FileEditorSaveState::Saved {
-        let (pre_hash, post_hash) = hashes;
-        persist_cli_mutation_audit(&canonical_master, || {
-            AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
-                .with_uid(current_uid())
-                .with_action("config.tui_edit")
-                .with_files([&canonical_master])
-                .with_pre_hash(Some(pre_hash))
-                .with_post_hash(Some(post_hash))
-        });
-    }
-    if let Err(error) = refreshed {
-        return FileEditorOutcome::refresh_failed(step_error, save_state, error);
-    }
-
-    FileEditorOutcome {
-        step_error,
-        edit_error: None,
-        save_state,
-    }
-}
-
-fn refresh_file_editor_caches_locked(
-    guard: &crate::config::write_lock::ConfigWriteLock,
-    canonical_master: &Path,
-) -> Result<(crate::config::loader::LoadedConfig, String), String> {
-    let loaded = load_current_config_locked(guard, canonical_master)?;
-    let live_text = match crate::cli::commands::target::read_raw_or_empty_locked(
-        guard,
-        canonical_master,
-        canonical_master,
-    ) {
-        Ok((Some(raw), _)) => raw,
-        Ok((None, _)) => String::new(),
-        Err(error) => {
-            return Err(format!(
-                "cannot refresh {}: {error}",
-                canonical_master.display()
-            ));
-        }
-    };
-    Ok((loaded, live_text))
-}
-
-fn install_file_editor_caches(
-    app: &mut App,
-    refreshed: Result<(crate::config::loader::LoadedConfig, String), String>,
-) -> Result<(), String> {
-    let (loaded, live_text) = refreshed?;
-    app.loaded_config = Some(loaded);
-    app.file.sections = file_sections_from_raw(&live_text);
-    app.file.config_text = live_text;
-    Ok(())
-}
-
-fn file_sections_from_raw(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
-                return None;
-            }
-            trimmed.find(']').map(|close| trimmed[1..close].to_string())
-        })
-        .collect()
-}
-
-/// Keyboard handler for the Settings → restore picker modal. Gated in
-/// `handle_key` while `app.settings.restore_modal.is_some()`. Picking
-/// moves the selection or advances to the confirm prompt; Confirming hands the
-/// restore to a background task on `y` and parks the modal in `Restoring`;
-/// Submitted scrolls the complete report; other keys close it.
+/// Restore runs in the background so the picker can remain responsive.
 async fn handle_restore_modal_key(
     app: &mut App,
     key: KeyEvent,
@@ -8121,28 +7129,6 @@ fn paste_into_group_modal(modal: &mut group_modal::GroupModal, cleaned: &str) {
     }
 }
 
-/// The single text buffer that currently has input focus, or `None` when the
-/// active context does not accept free text (confirm prompts, menus, pickers,
-/// toggles, plain navigation). Mirrors `handle_key`'s gate order so a paste
-/// lands exactly where a typed character would — and nowhere a typed character
-/// would trigger an action.
-///
-/// The Lists edit modal is handled in [`handle_paste`] directly (it edits
-/// through a closure, not a borrowable buffer), so it is absent here.
-/// `custom_list_modal::Form`'s id is immutable once created — it names
-/// the file — mirroring `label_text_field_buf`'s / `subnet_text_field_buf`'s
-/// treatment of the same Add-only-id shape.
-fn custom_list_form_paste_buf(form: &mut custom_list_modal::Form) -> Option<&mut String> {
-    use custom_list_modal::{FormField, FormMode};
-    match form.focused {
-        FormField::Id if form.mode == FormMode::Add => Some(&mut form.id),
-        FormField::Id => None, // immutable on Edit
-        FormField::DisplayName => Some(&mut form.display_name),
-        FormField::Description => Some(&mut form.description),
-        FormField::Submit | FormField::Cancel => None,
-    }
-}
-
 fn custom_list_rule_paste_buf(form: &mut custom_list_modal::RuleForm) -> Option<&mut String> {
     use custom_list_modal::RuleField;
     match form.focused {
@@ -8158,7 +7144,7 @@ fn custom_list_rule_paste_buf(form: &mut custom_list_modal::RuleForm) -> Option<
 fn custom_list_paste_buf(modal: &mut custom_list_modal::CustomListModal) -> Option<&mut String> {
     use custom_list_modal::Stage;
     match &mut modal.stage {
-        Stage::EditingForm(form) => custom_list_form_paste_buf(form),
+        Stage::EditingForm(form) => custom_list_form_buf(form),
         Stage::AddingRule(form) => custom_list_rule_paste_buf(form),
         Stage::ConfirmingRemove(_) | Stage::ConfirmingRuleRemove(_) | Stage::Submitted(_) => None,
     }
@@ -8185,6 +7171,8 @@ fn query_log_filter_paste_buf(
     }
 }
 
+/// Follow the key dispatch order so paste edits the same buffer as typing.
+/// The Lists edit modal handles paste directly through its edit closure.
 fn focused_text_buffer(app: &mut App) -> Option<&mut String> {
     // Welcome banner consumes everything until a key dismisses it — paste inert.
     if app.welcome_banner.is_some() {
@@ -8216,19 +7204,6 @@ fn focused_text_buffer(app: &mut App) -> Option<&mut String> {
             || app.lists.kind_confirm.is_some())
     {
         return None;
-    }
-
-    // Rules add/edit forms, in `handle_key`'s gate order (edit_modal
-    // before add_modal). The domain is copied off a Query Log row more
-    // often than it is typed, so an inert paste is felt here first —
-    // `modals-01`.
-    if app.active_leaf == Leaf::Rules {
-        if app.rules.edit_modal.is_some() {
-            return None; // picker/confirm only — inert, but STOP here
-        }
-        if let Some(m) = app.rules.add_modal.as_mut() {
-            return (m.focus == rule_add_modal::AddFocus::Domain).then_some(&mut m.domain);
-        }
     }
 
     // Query Log rule picker (global). The marker list and the report
@@ -8354,10 +7329,6 @@ fn focused_text_buffer(app: &mut App) -> Option<&mut String> {
         return query_log_filter_paste_buf(m);
     }
 
-    if app.active_leaf == Leaf::File && app.file.section_jump.is_some() {
-        return app.file.section_jump.as_mut();
-    }
-
     // `/`-filter prompts.
     match &mut app.input_mode {
         InputMode::FilterDomain(buf) => {
@@ -8365,7 +7336,6 @@ fn focused_text_buffer(app: &mut App) -> Option<&mut String> {
         }
         InputMode::FilterClient(buf)
         | InputMode::FilterLists(buf)
-        | InputMode::FilterRules(buf)
         | InputMode::FilterDevicesSubnet(buf)
         | InputMode::FilterLogs(buf) => Some(buf),
         #[cfg(feature = "cluster")]
@@ -8411,37 +7381,6 @@ mod drive_text_input_tests;
 #[path = "tests/paste_tests.rs"]
 mod paste_tests;
 
-// ── Settings → 'e' editor failure formatting ───────────────────────────────
-
-/// Format a failure from the Settings 'e' editor invocation into a
-/// plain-English footer hint. Returns `None` on a clean exit so the
-/// caller can leave `app.last_error` untouched.
-///
-/// Two realistic failure modes:
-/// - `Ok(non-zero)`: $EDITOR ran but exited with an error (operator
-///   used `:cq` in vim, save permission denied, post-edit validator
-///   rejected the write). The caller has already reloaded from disk,
-///   so the TUI view matches whatever made it through; the message
-///   tells the operator how to retry if their edits are missing.
-/// - `Err(_)`: $EDITOR could not be spawned at all (binary not found,
-///   permission denied). Operator has to fix $EDITOR before retrying.
-fn format_editor_failure(
-    editor: &str,
-    status: std::io::Result<std::process::ExitStatus>,
-) -> Option<String> {
-    match status {
-        Ok(s) if s.success() => None,
-        Ok(s) => Some(format!(
-            "$EDITOR ({editor}) exited with {s} — config reloaded from disk. \
-             If your edits aren't visible, the editor likely didn't save. Press 'e' to retry."
-        )),
-        Err(e) => Some(format!(
-            "could not launch $EDITOR ({editor}): {e}. Set $EDITOR to a known-good \
-             binary (e.g. nano, vim). Press 'e' to retry."
-        )),
-    }
-}
-
 // ── Scroll helpers ──────────────────────────────────────────────────────────
 
 fn scroll_table_down(state: &mut ratatui::widgets::TableState, len: usize) {
@@ -8459,11 +7398,7 @@ fn scroll_table_up(state: &mut ratatui::widgets::TableState) {
 
 // ── Home / End / PgUp / PgDn ─────────────────────────────────────────────────
 //
-// `scroll_table_down` / `scroll_table_up` above already CLAMP. What was
-// missing is the jump and the page, on every
-// leaf that has `↑`/`↓`. Two families, because the TUI has two row shapes:
-// flat tables (Subnets, Profiles, Query Log, Rules, Tags, Cluster) and
-// grouped vectors that interleave non-selectable headers (Devices, Lists).
+// Grouped rows require skipping non-selectable headers when paging.
 
 /// The Query Log boundary notice raised by `End` / `PgDn`.
 ///
@@ -8629,8 +7564,8 @@ fn page_selectable_idx<T>(
 
 // ── IPC polling ─────────────────────────────────────────────────────────────
 
-/// The success arms of this function used to call
-/// `app.clear_status()`, which made the *poll cadence* the de-facto
+/// The success arms of this function used to clear the status line,
+/// which made the *poll cadence* the de-facto
 /// lifetime of every action message — 2s on Dashboard, 30s on Lists, and
 /// never at all on the six leaves that have no poll. Expiry now belongs
 /// to the tick (`App::expire_status`), so those calls are gone. They
@@ -8807,16 +7742,6 @@ async fn poll_active_leaf_inline(app: &mut App, poller: &IpcPoller) {
                 app.status_err_poll(e.to_string());
             }
         },
-        // Offline configuration tabs read from the cached
-        // LoadedConfig. No IPC call, so nothing to poll here. The `r`
-        // keybinding in handle_key re-reads the config file. Rules
-        // is also data-source-less — kept here to preserve the no-poll
-        // invariant for offline-backed tabs. Profiles reads
-        // `[profiles]` from the same cached LoadedConfig — joins the
-        // no-poll cohort.
-        // File joins the no-poll cohort by construction — it
-        // reads the config off disk at load and on `r`, and its key handler
-        // takes no `IpcPoller` at all.
         // `logs-tab`: both filters go DOWN with the request — the daemon
         // applies them while walking its ring, so a page filtered to
         // `errors` reaches the bottom of the buffer. Filtering the
@@ -8847,10 +7772,8 @@ async fn poll_active_leaf_inline(app: &mut App, poller: &IpcPoller) {
                 app.status_err_poll(e.to_string());
             }
         },
-        Leaf::Rules
-        | Leaf::Settings
+        Leaf::Settings
         | Leaf::Profiles
-        | Leaf::File
         | Leaf::Groups
         | Leaf::Labels
         | Leaf::CustomLists
@@ -8872,21 +7795,13 @@ fn load_current_config(config_path: &Path) -> Option<crate::config::loader::Load
 /// Read all disk-backed representations together; restore calls this on the
 /// blocking pool so applying the result performs no filesystem work.
 fn load_config_snapshot(config_path: &Path) -> app::ConfigSnapshot {
-    let (file_sections, file_text) = file::load_config(config_path);
     app::ConfigSnapshot {
         loaded_config: load_current_config(config_path),
-        file_sections,
-        file_text,
     }
 }
 
 fn apply_config_snapshot(app: &mut App, snapshot: app::ConfigSnapshot) {
     app.loaded_config = snapshot.loaded_config;
-    app.file.sections = snapshot.file_sections;
-    app.file.config_text = snapshot.file_text;
-    app.file.scroll_offset = app.file.scroll_offset.min(
-        u16::try_from(app.file.config_text.lines().count().saturating_sub(1)).unwrap_or(u16::MAX),
-    );
     // Fence asynchronous policy reads across external edits and restores.
     if let Some(jobs) = app.read_jobs.as_mut() {
         jobs.invalidate(jobs::ReadResource::OperatorCatalog);
@@ -8898,8 +7813,6 @@ fn apply_config_snapshot(app: &mut App, snapshot: app::ConfigSnapshot) {
     app.operator_rules_error = None;
     app.operator_rules_failed = None;
     app.custom_lists.selected_row_ref = None;
-    app.custom_lists.pack = None;
-    app.custom_lists.selected_line = None;
     app.custom_lists.rules_table_state = Default::default();
     ensure_profile_selection_seeded(app);
     ensure_subnet_selection_seeded(app);
@@ -9023,14 +7936,7 @@ async fn handle_modal_key(app: &mut App, key: KeyEvent, poller: &IpcPoller) {
                 app.devices.modal = Some(DeviceModal::Form(form));
                 return;
             }
-            // Ctrl+s → save from anywhere, before any other dispatch —
-            // same contract as the Rules and Lists edit modals. The
-            // footer already advertises "[Ctrl+s] save" for this form;
-            // before this guard the chord had no handler at all, so
-            // `KeyCode::Char(c)` below caught it and typed a literal
-            // `s` into whichever field held focus — measured
-            // on the CT via pty-smoke — the field silently corrupted,
-            // it did not simply ignore the chord.
+            // Handle save before a text field can insert a literal s.
             if form.picker.is_some() {
                 let code = if is_save_key(key) {
                     form.picker_focus = query_log_controls::FilterFocus::Apply;
@@ -9267,7 +8173,7 @@ fn toggle_focused_catalog_row(modal: &mut app::CatalogPickerModal) {
 /// separate writes would mean N reloads for what the operator experienced as
 /// one action.
 ///
-/// Three things `run_add_silent` does that this path must not lose:
+/// Three things `run_add_silent_with_direction` does that this path must not lose:
 ///
 /// 1. **the audit record** — a blocklist add is supply-chain-relevant, so
 ///    each added row emits its own audit line with the URL;
@@ -9275,7 +8181,7 @@ fn toggle_focused_catalog_row(modal: &mut app::CatalogPickerModal) {
 ///    *id*, and `original` was computed at modal-open, so a list added
 ///    from another surface since then is re-checked against the config we
 ///    just read;
-/// 3. `run_add_silent`'s **HEAD probe is deliberately skipped** — catalog
+/// 3. `run_add_silent_with_direction`'s **HEAD probe is deliberately skipped** — catalog
 ///    URLs are pre-validated by the publisher, as the old subscribe path
 ///    also assumed.
 ///
@@ -9840,28 +8746,7 @@ async fn handle_confirm_delete_key(
         }
         KeyCode::Enter => {
             if typed != modal.blocklist_id {
-                // Two changes, and they are one decision.
-                //
-                // **Stay in ConfirmDelete.** Bouncing to `Edit` discarded
-                // the typed buffer, and — worse — made the error row this
-                // stage reserves unreachable for the only path that can
-                // populate it: the stage that would have drawn it is no
-                // longer the stage being rendered. The Archetype-C
-                // migration made staying strictly cheaper: the message wraps
-                // across the two rows `hint_rows: None` already reserves,
-                // so it costs ZERO extra rows and the input row survives
-                // beside it.
-                //
-                // **Name what was expected.** Lists was the last typed-
-                // confirm gate that refused without saying what it
-                // wanted. Rules and Tags both name the expected value;
-                // this now matches that wording.
-                //
-                // The frozen const stays the lede rather than being
-                // replaced: it lives in `cli/commands/blocklists.rs`,
-                // owned separately, and keeping it means
-                // its byte-for-byte pin still guards a string that is
-                // really on screen.
+                // Keep the typed id and show the expected value in the confirmation.
                 modal.error_message = Some(tabs::lists::delete_confirm_mismatch_message(
                     &typed,
                     &modal.blocklist_id,
@@ -10501,7 +9386,7 @@ fn remove_source_from_master(master_path: &Path, source: &str) -> anyhow::Result
 }
 
 /// Delete flow: the typed-id ConfirmDelete already passed in the caller.
-/// Here we route through `run_remove_silent`, which drops the
+/// Here we route through `run_remove_silent_locked`, which drops the
 /// `[[blocklists]]` row AND every `profiles.<id>.lists` override naming
 /// it, in one compound mutation. The typed-id confirm is THE safety gate;
 /// the operator has already been shown which profiles lose the list
@@ -10515,7 +9400,7 @@ fn remove_source_from_master(master_path: &Path, source: &str) -> anyhow::Result
 /// references from `[profiles.X].blocklists` — a field
 /// `lists_categories_v2` deleted — and the `cascade` argument below
 /// described itself as the thing that turns the behaviour on. Neither
-/// survived contact with the code: `run_remove_silent` enumerates
+/// survived contact with the code: `run_remove_silent_locked` enumerates
 /// `p.lists.keys()`, and since the `listref` lane its cascade is
 /// **unconditional** — the flag reaches the audit row and nothing else,
 /// deliberately, because the CLI passes `false` and honouring it there
@@ -10538,7 +9423,7 @@ fn remove_source_from_master(master_path: &Path, source: &str) -> anyhow::Result
 ///
 /// Says "refs", not "profiles that lose the list", and the distinction is
 /// load-bearing. This counts the profiles whose OVERRIDE row was
-/// rewritten (`run_remove_silent` enumerates `p.lists.keys()`); the
+/// rewritten (`run_remove_silent_locked` enumerates `p.lists.keys()`); the
 /// confirm prompt the operator saw beforehand counts the profiles that
 /// ENFORCED the list, override or inherited `base`
 /// (`tabs::lists::compute_cascade_targets`). The second is normally the
@@ -10926,25 +9811,6 @@ async fn submit_query_log_rule_modal(
 }
 
 // ── s44-tui-modals — Local DNS modal openers + key handler + submit ──
-
-/// Snapshot the configured profile ids at modal-open time. The
-/// dropdown reads from this snapshot, not from the live `loaded_config`,
-/// so a config refresh during the form's lifetime cannot surprise the
-/// operator with a profile that disappeared mid-edit. Mirrors the
-/// rule picker's capture-at-render-time invariant.
-fn snapshot_profile_ids(app: &App) -> Vec<String> {
-    app.loaded_config
-        .as_ref()
-        .map(|loaded| {
-            loaded
-                .config
-                .profiles
-                .keys()
-                .map(|id| id.as_str().to_string())
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
 /// Resolve the focused row on the Local DNS tab into (scope, record)
 /// for Edit / Remove modals. `None` when no record is focused.
@@ -12164,12 +11030,6 @@ mod cfg_scan;
 #[path = "tests/modal_keybinding_tests.rs"]
 mod modal_keybinding_tests;
 
-// ── Settings 'e' editor failure formatting tests ────────────────
-
-#[cfg(all(test, unix))]
-#[path = "tests/editor_failure_tests.rs"]
-mod editor_failure_tests;
-
 // ── Tracking panel tests ─────────────────────────────────────────
 
 #[cfg(test)]
@@ -12278,22 +11138,6 @@ mod stale_data_indicator_tests;
 mod backup_modal_tests;
 
 /// The operator's table selection must survive a data refresh.
-///
-/// Lists and Rules keyed their cursor on a bare positional index that was
-/// clamped only on a *filter keypress*. Both row sets also change on a
-/// **data refresh** that involves no keypress at all — Lists on a 30 s IPC
-/// poll, Rules on any `loaded_config` reload (including the Rules tab's own
-/// delete). That left two distinct defects, and a clamp only closes the
-/// first:
-///
-///   1. the cursor dangles past the end → `Enter`/`d` are silent no-ops on
-///      a row the operator can still see highlighted;
-///   2. an entity vanishing from *above* the cursor keeps the index in
-///      range but slides a **different** entity under it → `Enter` edits,
-///      and `d` deletes, the wrong one.
-///
-/// Both tabs now anchor on a stable id and re-resolve it to an index, the
-/// way Subnets/Profiles/Cluster/Devices/Query-Log already do.
 #[cfg(test)]
 #[path = "tests/rev2607_cursor_refresh_tests.rs"]
 mod rev2607_cursor_refresh_tests;
@@ -12509,10 +11353,6 @@ mod n6_local_dns_one_list_tests;
 #[cfg(test)]
 #[path = "tests/logs_tab_key_tests.rs"]
 mod logs_tab_key_tests;
-
-#[cfg(test)]
-#[path = "tests/file_editor_reload_tests.rs"]
-mod file_editor_reload_tests;
 
 #[cfg(test)]
 #[path = "tests/audit_correctness_tests.rs"]

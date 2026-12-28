@@ -18,7 +18,8 @@ pub(crate) fn render(f: &mut Frame, area: Rect, app: &App) {
         return;
     };
     match dialog {
-        NodesDialog::Form(draft) => render_draft(f, area, draft),
+        // The Nodes tab draws the form inline at every width.
+        NodesDialog::Form(_) => {}
         NodesDialog::Review { preview, error } => {
             let mut spec = preview_spec(preview);
             spec.error = error.clone();
@@ -241,13 +242,6 @@ fn draft_body(draft: &NodeDraft, width: u16) -> (modal_form::ScrollBody, Option<
         &actions,
     );
     rows.finish(tail)
-}
-
-fn render_draft(f: &mut Frame, area: Rect, draft: &NodeDraft) {
-    let render = modal_form::render_modal(f, area, MODAL_W, |width| draft_body(draft, width));
-    if let Some((row, caret)) = render.cursor {
-        render.place_cursor(f, row, modal_form::VALUE_COL as u16 + caret);
-    }
 }
 
 pub(crate) fn render_inline_editor(f: &mut Frame, area: Rect, draft: &NodeDraft) {

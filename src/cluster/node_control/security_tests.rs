@@ -2608,11 +2608,8 @@ async fn cancel_after_admission_keeps_a_primary_plan_it_cannot_cancel() {
     .unwrap();
     // Foreign creation material: the plan's cancel refuses. That is no
     // reason to commit the one-node primary the operator is cancelling.
-    std::fs::write(
-        directory.path().join(format!("nodes-{}.crt", create.id)),
-        "foreign certificate",
-    )
-    .unwrap();
+    let foreign = directory.path().join(format!("nodes-{}.crt", create.id));
+    std::fs::write(&foreign, "foreign certificate").unwrap();
     let mut operation = test_operation(
         crate::cluster::membership::random_id(),
         source_id,
@@ -2628,6 +2625,10 @@ async fn cancel_after_admission_keeps_a_primary_plan_it_cannot_cancel() {
     assert!(
         error.to_string().starts_with("creation material changed"),
         "{error:#}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&foreign).unwrap(),
+        "foreign certificate"
     );
     assert_eq!(
         super::super::lifecycle::status(&source.master)

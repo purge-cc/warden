@@ -335,8 +335,10 @@ pub fn scroll_layout(
 /// then has to remember to rebuild its rows one column narrower, and every
 /// surface each remembering that is exactly the drift this ecosystem
 /// exists to end.
-/// Call [`render_modal`], which resolves the width internally. This
-/// stays public only so the allocation rule can be asserted directly.
+/// Call [`render_modal`], or [`render_inline_form`] for a form drawn into a
+/// card: both resolve the width internally. It is public for the tests of the
+/// allocation rule and for `backup_restore_modal.rs`, whose dialogs keep a
+/// fixed height.
 pub fn will_scroll(avail: usize, head: usize, fields: usize, tail: usize) -> bool {
     let (_, view_h, _) = scroll_layout(avail, head, fields, tail);
     view_h > 0 && fields > view_h
@@ -1651,20 +1653,8 @@ pub fn form_tail_with_note(
     build_form_tail(rows, note, None, error, fallback, keys, actions)
 }
 
-/// [`form_tail`] plus the **transient status slot**: the neutral "we are
-/// talking to the config right now" message a submit puts up.
-///
-/// Archetype F's tail used to offer exactly two states — `error`
-/// (`⚠` + error colour) and `hint` (muted italic) — so both Rules modals
-/// shipped their `adding…` / `saving…` through the hint, by handing the
-/// status to *every* row in place of its own guidance.
-/// Two silent losses: the status
-/// wore the hint's muted italic instead of a status colour, and the
-/// guidance for the field the operator is standing on vanished for the
-/// duration of the submit.
-///
-/// The three states share the [`HINT_ROWS`] region by precedence, and only
-/// the first is exclusive:
+/// [`form_tail`] with a status row that keeps guidance for the focused
+/// field visible during submission. All three states share [`HINT_ROWS`].
 ///
 /// | state | rows |
 /// |---|---|
@@ -2324,8 +2314,9 @@ pub fn notice_body(spec: &NoticeSpec, width: u16) -> ScrollBody {
     }
 }
 
-/// What [`render_modal`] drew, so the caller can finish the job —
-/// place a hardware cursor, or measure what landed on screen in a test.
+/// What [`render_modal`] or [`render_inline_form`] drew, so the caller can
+/// finish the job — place a hardware cursor, or measure what landed on screen
+/// in a test.
 pub struct ModalRender<C> {
     /// The horizontally padded content rect, including heading rows.
     pub inner: Rect,
@@ -2415,6 +2406,49 @@ pub fn render_modal<C>(
     let view = render_scroll_body(f, inner, &body);
     ModalRender {
         inner,
+        view,
+        cursor: payload,
+    }
+}
+
+/// Draw the form of a wide page's detail card: [`render_modal`] without the
+/// modal chrome.
+///
+/// `body_area` is the padded body that `theme::filled_card` returns. The card
+/// already paints the title and description bands, so the head `build` returns
+/// is replaced by one empty row, the breathing room before the first section.
+///
+/// `build` is called with the width the rows must fill and returns the body
+/// plus the cursor target, as for [`render_modal`]. It is called a second time,
+/// one column narrower, when the field region scrolls: the scrollbar claims the
+/// last column.
+///
+/// The caller puts the cursor in place with [`ModalRender::place_cursor`].
+pub fn render_inline_form<C>(
+    f: &mut Frame,
+    body_area: Rect,
+    build: impl Fn(u16) -> (ScrollBody, C),
+) -> ModalRender<C> {
+    let build_headed = |width: u16| {
+        let (mut body, payload) = build(width);
+        body.head = vec![Line::default()];
+        (body, payload)
+    };
+    let (body, payload) = build_headed(body_area.width);
+    let (body, payload) = if body.scrollable
+        && will_scroll(
+            body_area.height as usize,
+            body.head.len(),
+            body.fields.len(),
+            body.tail.len(),
+        ) {
+        build_headed(body_area.width.saturating_sub(1))
+    } else {
+        (body, payload)
+    };
+    let view = render_scroll_body(f, body_area, &body);
+    ModalRender {
+        inner: body_area,
         view,
         cursor: payload,
     }
@@ -2546,13 +2580,8 @@ fn hint_or_error_rows_with(
         .collect();
 
     let mut rows: Vec<Line<'static>> = Vec::with_capacity(max_rows);
-    // Only an ERROR names its residual. A hint is guidance the operator
-    // can already act without, and its abbreviation is not a loss worth a
-    // sentence — whereas the sentence itself is long enough to displace
-    // the very guidance it would be describing, which is how it broke
-    // `transient_status_has_its_own_slot_and_the_focus_guidance_survives`
-    // on the first attempt. "Run it in the CLI" is also simply false
-    // advice for a focus hint.
+    // Only errors need overflow instructions. For hints those instructions
+    // would displace the guidance itself.
     let truncated = wrapped.len() > max_rows;
     let overflows = error.is_some() && truncated;
     for (i, chunk) in wrapped.iter().enumerate() {
@@ -2620,11 +2649,84 @@ pub fn scrollable_error_rows(error: &str, width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// Parse the operator's priority input. Empty → 0 (the schema default).
+/// Otherwise parse i32 and surface a friendly error.
+pub fn parse_priority(input: &str) -> Result<i32, String> {
+    let t = input.trim();
+    if t.is_empty() {
+        return Ok(0);
+    }
+    t.parse::<i32>()
+        .map_err(|_| format!("priority must be an integer, got '{t}'"))
+}
+
 // ── internals ─────────────────────────────────────────────────────────
+
+/// Helpers of the inline form tests (Group, Local DNS, Profile): draw a form
+/// into the area a page hands it, then read the cursor and the cells that
+/// landed on screen.
+#[cfg(test)]
+pub(crate) mod inline_form_checks {
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::{Position, Rect};
+    use ratatui::{Frame, Terminal};
+
+    /// Draw a form with `draw` into `area` = (x, y, width, height) of a `term`
+    /// = (columns, rows) terminal. `draw` must return `true`. The cursor is
+    /// `None` when the form set none: the terminal's cursor starts parked on a
+    /// cell that the form never uses, so "not moved" cannot pass for a real
+    /// position.
+    pub(crate) fn draw_inline(
+        term: (u16, u16),
+        area: (u16, u16, u16, u16),
+        draw: impl Fn(&mut Frame, Rect) -> bool,
+    ) -> (Buffer, Option<(u16, u16)>) {
+        let mut terminal = Terminal::new(TestBackend::new(term.0, term.1)).unwrap();
+        let parked = Position {
+            x: term.0 - 1,
+            y: term.1 - 1,
+        };
+        terminal.set_cursor_position(parked).unwrap();
+        terminal
+            .draw(|f| {
+                let area = Rect::new(area.0, area.1, area.2, area.3);
+                assert!(draw(f, area), "the form was not drawn");
+            })
+            .unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        (
+            terminal.backend().buffer().clone(),
+            (cursor != parked).then_some((cursor.x, cursor.y)),
+        )
+    }
+
+    /// The symbols of one column over rows `y0..y1`, top to bottom.
+    pub(crate) fn column_symbols(buf: &Buffer, x: u16, y0: u16, y1: u16) -> String {
+        (y0..y1).map(|y| buf[(x, y)].symbol()).collect()
+    }
+
+    /// The column where `Save` starts on row `y`.
+    pub(crate) fn save_column(buf: &Buffer, y: u16) -> usize {
+        let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        row.find("Save").expect("the action row is on screen")
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_input_is_an_integer_and_empty_means_zero() {
+        assert_eq!(parse_priority(""), Ok(0));
+        assert_eq!(parse_priority("  "), Ok(0));
+        assert_eq!(parse_priority(" -7 "), Ok(-7));
+        assert_eq!(
+            parse_priority("high"),
+            Err("priority must be an integer, got 'high'".to_string())
+        );
+    }
 
     /// Buttons stack in their order only when a row cannot hold the next
     /// one: 13 + 2 + 12 cells fit in 27, the third goes below.
@@ -4139,10 +4241,7 @@ mod tests {
         );
     }
 
-    /// The read-only direction must NOT change. `fit` keeps the head
-    /// because an id, a domain or a path identifies itself there, and
-    /// `rules.rs` documents that choice. A fix that reversed both
-    /// directions would pass the test above and still be wrong.
+    /// Preserve the start of an unfocused id, domain or path for identification.
     #[test]
     fn an_unfocused_value_still_keeps_its_head() {
         let value = "HEADWORD followed by plenty of filler text ending in TAILWORD";

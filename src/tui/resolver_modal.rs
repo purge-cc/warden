@@ -156,8 +156,8 @@ pub fn prefill_from_active_leaf(app: &App) -> Option<(String, &'static str)> {
 // Not one colour is chosen in this module; every span comes out of
 // `modal_form`. That is deliberate rather than an aesthetic preference —
 // every modal surface re-deriving the ecosystem colour rule locally is
-// how they drift apart. Pinned by
-// `no_hand_rolled_colour_or_chrome_in_this_module`.
+// how they drift apart. Pinned for every modal file by
+// `tests/tui_modal_colour_coverage.rs`.
 //
 // This is a *not-a-form*: nothing is edited, nothing is saved, there is no
 // focus ring to Tab around. One live query row and the attribution it
@@ -957,27 +957,6 @@ mod tests {
              narrow, and truncating where the pre-migration body wrapped is a \
              regression, not a cosmetic:\n{dump}"
         );
-    }
-
-    /// The no-hand-rolled-colour rule, as a test rather than a claim in
-    /// a commit message: a
-    /// surface that reaches for the theme directly is a surface that will
-    /// drift from the other eleven. Needles are split so this assertion
-    /// cannot match itself.
-    #[test]
-    fn no_hand_rolled_colour_or_chrome_in_this_module() {
-        let src = include_str!("resolver_modal.rs");
-        for needle in [
-            concat!("Style::default()", ".fg("),
-            concat!("Color", "::Rgb("),
-            concat!("T", ".brand_red"),
-            concat!("Borders", "::ALL"),
-        ] {
-            assert!(
-                !src.contains(needle),
-                "{needle} in resolver_modal.rs — chrome and colour belong in modal_form"
-            );
-        }
     }
 
     #[test]

@@ -57,9 +57,80 @@ pub struct Schedule {
     pub expires_at: Option<OffsetDateTime>,
 }
 
+/// Parse a nonempty day set with Monday in bit 0 and Sunday in bit 6.
+pub(crate) fn parse_days(specs: &[String]) -> Option<u8> {
+    let mut mask: u8 = 0;
+    for spec in specs {
+        match spec.to_ascii_lowercase().as_str() {
+            "mon" => mask |= 1 << 0,
+            "tue" => mask |= 1 << 1,
+            "wed" => mask |= 1 << 2,
+            "thu" => mask |= 1 << 3,
+            "fri" => mask |= 1 << 4,
+            "sat" => mask |= 1 << 5,
+            "sun" => mask |= 1 << 6,
+            "weekdays" => mask |= 0b0011111,
+            "weekends" => mask |= 0b1100000,
+            "all" => mask |= 0b1111111,
+            _ => return None,
+        }
+    }
+    if mask == 0 {
+        return None;
+    }
+    Some(mask)
+}
+
+/// Return the start and end hour and minute, allowing windows across midnight.
+pub(crate) fn parse_hours(hours: &str) -> Option<(u8, u8, u8, u8)> {
+    let (a, b) = hours.split_once('-')?;
+    let (sh, sm) = parse_time(a)?;
+    let (eh, em) = parse_time(b)?;
+    Some((sh, sm, eh, em))
+}
+
+fn parse_time(s: &str) -> Option<(u8, u8)> {
+    let (h, m) = s.trim().split_once(':')?;
+    let h: u8 = h.parse().ok()?;
+    let m: u8 = m.parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some((h, m))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_parser_contract() {
+        for (hours, expected) in [
+            ("24:00-10:00", None),
+            ("09:00-23:60", None),
+            ("00:00-23:59", Some((0, 0, 23, 59))),
+            ("09:00-10:00-11:00", None),
+            ("9:0:0-10:00", None),
+            ("+9:00-10:00", Some((9, 0, 10, 0))),
+            (" 09:00 - 10:00 ", Some((9, 0, 10, 0))),
+            ("09 : 00-10:00", None),
+            ("22:00-06:00", Some((22, 0, 6, 0))),
+        ] {
+            assert_eq!(parse_hours(hours), expected, "{hours:?}");
+        }
+
+        for (days, expected) in [
+            (&["mOn", "FrI"][..], Some(0b0010001)),
+            (&["weekdays"], Some(0b0011111)),
+            (&["weekends"], Some(0b1100000)),
+            (&["all"], Some(0b1111111)),
+            (&["mon", "unknown"], None),
+            (&[], None),
+        ] {
+            let specs: Vec<String> = days.iter().map(|day| day.to_string()).collect();
+            assert_eq!(parse_days(&specs), expected, "{days:?}");
+        }
+    }
 
     #[test]
     fn minimal_schedule_deserialises() {

@@ -48,6 +48,7 @@ use super::status::{
     DELTA_WARN_THRESHOLD_PCT,
 };
 use crate::common::domain::is_valid_domain;
+use crate::common::hash::is_lower_sha256_hex;
 use crate::config::list_schedule_state::{CanonicalScheduleOutcome, ListScheduleState};
 use crate::config::schema::BlocklistTrust;
 use crate::filter::engine::{ListPolicy, PolicyMasks, SortedShard, DOMAIN_SHARDS};
@@ -288,7 +289,7 @@ fn is_cache_fresh(fetched_at: OffsetDateTime, now: OffsetDateTime, interval: Dur
 /// [`RefreshMode::CacheOnly`] so the DNS listener can bind on the
 /// persisted corpus instead of waiting on HTTP. `start.rs` does not call
 /// [`ListManager::refresh`] at boot at all; the one inline `refresh()`
-/// left there is `handle_reload`'s, which runs **after** the bind. Do
+/// left is `handle_reload`'s in `start/reload.rs`, **after** the bind. Do
 /// not restore an inline network refresh ahead of the bind on the
 /// belief that this is unwired scaffolding — that reintroduces the slow
 /// boot this mechanism exists to remove.
@@ -1323,6 +1324,36 @@ fn corpus_refusal(failures: &[(String, String)]) -> String {
 }
 
 #[cfg(feature = "cluster")]
+pub(crate) struct PreparedSecondary {
+    manifest: crate::cluster::corpus::CorpusManifest,
+    fingerprint: crate::cli::commands::start::ListsFingerprint,
+    filter: Arc<FilterEngine>,
+    digest: [u8; 32],
+    snapshot: crate::lists::status::RegistrySnapshot,
+}
+
+#[cfg(feature = "cluster")]
+impl PreparedSecondary {
+    pub(crate) fn generation(&self) -> &str {
+        &self.manifest.generation
+    }
+}
+
+#[cfg(feature = "cluster")]
+impl std::fmt::Debug for PreparedSecondary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSecondary")
+            .field("generation", &self.manifest.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "cluster")]
+#[derive(Debug, thiserror::Error)]
+#[error("CorpusSecondaryBodiesChanged")]
+pub(crate) struct SecondaryBodiesChanged;
+
+#[cfg(feature = "cluster")]
 impl ListManager {
     /// Copy only verified selected bodies into a private cache transaction namespace.
     /// The temporary directory is retained durably only after successful publication.
@@ -1546,6 +1577,72 @@ impl ListManager {
         Ok(())
     }
 
+    // Retain only the immutable result, never a worker, client or parser lease.
+    pub(crate) fn prepared_secondary(
+        &self,
+        fingerprint: crate::cli::commands::start::ListsFingerprint,
+    ) -> anyhow::Result<PreparedSecondary> {
+        self.verify_node_corpus()?;
+        let Some(NodeCorpusProvider::Secondary { manifest, .. }) = &self.node_corpus else {
+            anyhow::bail!("CorpusLiveSecondaryRequired")
+        };
+        Ok(PreparedSecondary {
+            filter: Arc::clone(&self.filter),
+            digest: self
+                .installed_corpus_digest
+                .expect("verified installed digest"),
+            manifest: manifest.clone(),
+            fingerprint,
+            snapshot: self.status_registry.consistent_snapshot(),
+        })
+    }
+
+    pub(crate) fn adopt_secondary(
+        &mut self,
+        candidate: &PreparedSecondary,
+        fingerprint: &crate::cli::commands::start::ListsFingerprint,
+    ) -> Option<usize> {
+        let Some(NodeCorpusProvider::Secondary { manifest, .. }) = &self.node_corpus else {
+            return None;
+        };
+        let snapshot = &candidate.snapshot;
+        if manifest != &candidate.manifest
+            || !fingerprint.matches_pinned_inputs(&candidate.fingerprint)
+            || self.installed_corpus_digest.is_some()
+            || snapshot.rows.len() != self.sources.len()
+            || snapshot
+                .rows
+                .iter()
+                .any(|(source, _)| self.status_registry.status_for_url(source).is_none())
+        {
+            return None;
+        }
+        // Keep the new manager's seeded refresh history and all runtime wiring.
+        for (source, row) in &snapshot.rows {
+            let previous = self
+                .status_registry
+                .status_for_url(source)
+                .expect("matched prepared source");
+            let mut status = (*previous).clone();
+            status.entries = row.entries;
+            if matches!(status.last_outcome, LastOutcome::NeverFetched) {
+                status.cache_loaded = row.cache_loaded;
+            }
+            self.status_registry.update_for_url(source, status);
+        }
+        self.filter.install_prepared_shards(&candidate.filter);
+        self.installed_corpus_digest = Some(candidate.digest);
+        self.status_registry
+            .record_cycle_with_qualifiers_and_served_state(
+                CycleOutcome::Installed,
+                false,
+                false,
+                snapshot.domain_count,
+                Some(snapshot.cycle.served_state),
+            );
+        Some(snapshot.domain_count)
+    }
+
     /// Rebind only after the coordinator installs the verified detached shards.
     pub(crate) fn install_prepared_status_registry(&mut self, live: Arc<ListStatusRegistry>) {
         live.install_prepared(&self.status_registry);
@@ -1633,17 +1730,19 @@ impl ListManager {
         &mut self,
         next: crate::cluster::corpus::CorpusManifest,
     ) -> anyhow::Result<()> {
-        self.verify_node_corpus()?;
         let plan = self
             .source_plan
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("CorpusSourcePlanRequired"))?;
         next.verify_plan(plan)?;
-        let Some(NodeCorpusProvider::Secondary { manifest, .. }) = &mut self.node_corpus else {
+        let Some(NodeCorpusProvider::Secondary { manifest, .. }) = &self.node_corpus else {
             anyhow::bail!("CorpusLiveSecondaryRequired");
         };
-        anyhow::ensure!(manifest.same_bodies(&next), "CorpusSecondaryBodiesChanged");
-        *manifest = next;
+        anyhow::ensure!(manifest.same_bodies(&next), SecondaryBodiesChanged);
+        self.verify_node_corpus()?;
+        if let Some(NodeCorpusProvider::Secondary { manifest, .. }) = &mut self.node_corpus {
+            *manifest = next;
+        }
         Ok(())
     }
 
@@ -2172,6 +2271,17 @@ impl ListManager {
     }
 
     fn next_schedule_wait(&self, now: OffsetDateTime) -> Duration {
+        // A pinned secondary only reads the local corpus. It cannot advance
+        // an origin deadline, so a due source would keep waking it immediately.
+        #[cfg(feature = "cluster")]
+        if self.is_node_secondary() {
+            // Use the same horizon as origin deadlines so even the largest
+            // configured interval fits the controller's monotonic clock.
+            let latest = OffsetDateTime::new_utc(time::Date::MAX, time::Time::MAX);
+            return self
+                .refresh_interval
+                .min((latest - now).unsigned_abs().max(MIN_REFRESH_INTERVAL));
+        }
         self.source_schedules
             .values()
             .map(|schedule| {
@@ -4285,19 +4395,16 @@ impl ListManager {
             && !spill_rollback_failed
             && !spill.is_poisoned();
 
-        // The spill has to be flushed before *either* the counting pass or
-        // pass 2 can read it back, so it is done once here rather than as
-        // an arm of the chain below — the guard needs to sit between the
-        // flush and the first `build_shard`, and an `if`-chain cannot bind
-        // a value in one arm and match on it in the next.
-        let preparing = !spill.is_poisoned()
+        // Only a rebuild consumes the spill. When the verified input digest
+        // matches the live generation, no shard is read or published from it.
+        let rebuilding = !unchanged
+            && !spill.is_poisoned()
             && !spill_rollback_failed
             && !keep_live_for_incomplete_coverage
             && spilled > 0;
-        let rebuilding = preparing && !unchanged;
-        let flush_err = preparing.then(|| spill.flush().err()).flatten();
+        let flush_err = rebuilding.then(|| spill.flush().err()).flatten();
         let flush_failed = flush_err.is_some();
-        let prepare_err = (preparing && flush_err.is_none())
+        let prepare_err = (rebuilding && flush_err.is_none())
             .then(|| spill.prepare_validate().err())
             .flatten();
         // ── Global corpus guard ───────────────────────────────────────
@@ -4353,6 +4460,13 @@ impl ListManager {
                 "retained current domain map after a shard spill storage failure"
             );
         } else if unchanged {
+            // Dropping a BufWriter normally flushes its tail. These files
+            // are disposable and have no readers.
+            if let ShardSpill::Disk { writers, .. } = &mut spill {
+                for writer in writers.drain(..) {
+                    drop(writer.file.into_parts());
+                }
+            }
             total = self.filter.domain_count();
             tracing::info!(
                 total,
@@ -5341,15 +5455,51 @@ impl ListManager {
     /// refreshes move that whole value through one `spawn_blocking` worker and
     /// back; command receipt continues on the runtime while parsing and shard
     /// work run off its worker threads.
+    ///
+    /// A complete boot resumes the canonical deadlines. Incomplete boots,
+    /// unplanned sources and pending primary work need an immediate cycle.
     pub fn spawn_refresh_loop(self) -> ListManagerTask {
-        self.spawn_refresh_loop_after(Duration::ZERO)
+        let wait = self.initial_loop_wait(OffsetDateTime::now_utc());
+        self.spawn_refresh_loop_after(wait)
+    }
+
+    fn initial_loop_wait(&self, now: OffsetDateTime) -> Duration {
+        if self.installed_corpus_digest.is_none() {
+            return Duration::ZERO;
+        }
+        #[cfg(feature = "cluster")]
+        if self.is_node_secondary() {
+            return self.next_loop_wait(now);
+        }
+        #[cfg(feature = "cluster")]
+        if let Some(NodeCorpusProvider::Primary { generation, .. }) = &self.node_corpus {
+            // An installed DNS filter alone does not prove publication or
+            // acquire the IP lists skipped by a cache-only boot.
+            if generation.is_none() || self.node_auxiliary_refresh.is_some() {
+                return Duration::ZERO;
+            }
+        }
+        let cycle = self.status_registry.cycle();
+        if cycle.generation_degraded
+            || cycle.source_coverage_incomplete
+            || !matches!(
+                cycle.served_state,
+                ServedState::Complete | ServedState::IntentionalEmpty
+            )
+            || self.source_schedules.is_empty()
+            || self.source_schedules.len() != self.sources.len()
+            || self.schedule_state.schedules.len() != self.source_schedules.len()
+        {
+            return Duration::ZERO;
+        }
+        // Missing keys are due now. Leave legacy seeding and stale-key
+        // pruning on the blocking worker, outside cache-only boot.
+        self.next_schedule_wait(now)
     }
 
     /// Start a controller after a foreground refresh has already completed.
     ///
-    /// Unlike [`Self::spawn_refresh_loop`], its first scheduled deadline is
-    /// derived from the manager's normal cadence, avoiding an immediate
-    /// duplicate of that completed foreground cycle during reload.
+    /// The first scheduled deadline follows the manager's normal cadence.
     pub(crate) fn spawn_refresh_loop_after_refresh(self) -> ListManagerTask {
         let wait = self.next_loop_wait(OffsetDateTime::now_utc());
         self.spawn_refresh_loop_after(wait)
@@ -6544,13 +6694,6 @@ fn generation_basename(stem: &str, sha256: &str) -> String {
     format!("{stem}.body-{sha256}")
 }
 
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-}
-
 fn manifest_from_meta<'a>(stem: &str, meta: &'a ParsedMeta) -> Option<GenerationManifest<'a>> {
     if meta.load_state != MetaLoadState::Loaded || meta.manifest_invalid {
         return None;
@@ -6558,7 +6701,7 @@ fn manifest_from_meta<'a>(stem: &str, meta: &'a ParsedMeta) -> Option<Generation
     match (meta.body.as_deref(), meta.sha256.as_deref()) {
         (None, None) => None,
         (Some(body), Some(sha256))
-            if valid_sha256(sha256) && body == generation_basename(stem, sha256) =>
+            if is_lower_sha256_hex(sha256) && body == generation_basename(stem, sha256) =>
         {
             Some(GenerationManifest { body, sha256 })
         }
@@ -6600,7 +6743,7 @@ fn validate_selected_body_size(stem: &str, meta: &ParsedMeta, actual: usize) -> 
 
 fn generation_body_stem(name: &str) -> Option<&str> {
     let (stem, sha256) = name.rsplit_once(".body-")?;
-    valid_sha256(sha256).then_some(stem)
+    is_lower_sha256_hex(sha256).then_some(stem)
 }
 
 fn generation_body_paths(cache_dir: &Path, stem: &str) -> Vec<PathBuf> {

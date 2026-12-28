@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::modal_form::inline_form_checks::{column_symbols, draw_inline, save_column};
 
 fn rec(domain: &str, value: &str, ms: bool, ttl: Option<u32>) -> LocalDnsRecord {
     LocalDnsRecord {
@@ -971,6 +972,124 @@ fn floor_hardware_cursor_sits_in_the_focused_text_field() {
         "cursor is not at the end of the displayed value:\n{dump}"
     );
     assert_eq!(buffer[(value_x, pos.y)].bg, crate::tui::theme::T.info);
+}
+
+// ── Inline form: the cursor cell and the scrollbar column ─────────────
+//
+// The page hands the form the detail column: its x, y, width, height for a
+// terminal 108 or 160 columns wide. At 40 rows the whole form fits. The form
+// body is 15 rows (one empty row, nine field rows, five tail rows) and the card
+// around it takes four, so even the 24-row minimum gives it room. The
+// scrolling path is therefore reached with an area 6 rows shorter than that.
+
+fn inline_modal(focus: FormField) -> LocalDnsModal {
+    let mut modal = LocalDnsModal::open_add(vec!["default".into(), "kids".into()], 0);
+    let form = modal.form_mut().unwrap();
+    form.domain = "nas.home".into();
+    form.value = "192.168.1.50".into();
+    form.ttl_input = "300".into();
+    form.focused = focus;
+    modal
+}
+
+#[test]
+fn inline_form_that_fits_sets_the_cursor_and_draws_no_scrollbar() {
+    // Per terminal: the cursor after "nas.home" in the domain field, the
+    // symbols of the last body column (the section rules reach it, no bar), the
+    // column where `Save` starts, and the cursor in a ttl value longer than its
+    // cell.
+    let mut got = Vec::new();
+    for (term, area, bar_x, rows, save_y) in [
+        ((108, 40), (44, 6, 64, 33), 105, 9..38, 37),
+        ((160, 40), (66, 6, 94, 33), 157, 9..38, 37),
+    ] {
+        let mut modal = inline_modal(FormField::Domain);
+        let (buf, cursor) =
+            draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+        let column = column_symbols(&buf, bar_x, rows.start, rows.end);
+        let save = save_column(&buf, save_y);
+        let form = modal.form_mut().unwrap();
+        form.focused = FormField::Ttl;
+        form.ttl_input = "9".repeat(80);
+        let (_, long) = draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+        got.push((term, cursor, column, save, long));
+    }
+    assert_eq!(
+        got,
+        [
+            (
+                (108, 40),
+                Some((74, 13)),
+                " ─     ─                     ".to_string(),
+                101,
+                Some((105, 18))
+            ),
+            (
+                (160, 40),
+                Some((96, 13)),
+                " ─     ─                     ".to_string(),
+                153,
+                Some((157, 18))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn inline_form_that_scrolls_sets_the_cursor_and_draws_the_scrollbar() {
+    // Per terminal: the cursor after "300" in the ttl field (only visible once
+    // scrolled), the symbols of the last body column (one empty head row, the
+    // bar over the field rows, the tail rows: nothing else is drawn there), the
+    // column where `Save` starts (the rows are built one column narrower than
+    // when the form fits), and the cursor in a ttl value longer than its cell
+    // (it stops one cell earlier than when the form fits).
+    let mut got = Vec::new();
+    for (term, area, bar_x, rows, save_y) in [
+        ((108, 24), (44, 3, 64, 14), 105, 6..16, 15),
+        ((160, 24), (66, 3, 94, 14), 157, 6..16, 15),
+    ] {
+        let mut modal = inline_modal(FormField::Ttl);
+        let (buf, cursor) =
+            draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+        let column = column_symbols(&buf, bar_x, rows.start, rows.end);
+        let save = save_column(&buf, save_y);
+        modal.form_mut().unwrap().ttl_input = "9".repeat(80);
+        let (_, long) = draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+        got.push((term, cursor, column, save, long));
+    }
+    assert_eq!(
+        got,
+        [
+            (
+                (108, 24),
+                Some((69, 10)),
+                " │││█     ".to_string(),
+                100,
+                Some((104, 10))
+            ),
+            (
+                (160, 24),
+                Some((91, 10)),
+                " │││█     ".to_string(),
+                152,
+                Some((156, 10))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn inline_form_on_a_selector_sets_no_cursor() {
+    for (term, area) in [
+        ((108, 40), (44, 6, 64, 33)),
+        ((160, 40), (66, 6, 94, 33)),
+        ((108, 24), (44, 3, 64, 14)),
+        ((160, 24), (66, 3, 94, 14)),
+    ] {
+        let modal = inline_modal(FormField::Profile);
+        let (_, cursor) = draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+        assert_eq!(cursor, None, "{term:?}: a selector has no text cursor");
+    }
 }
 
 #[test]

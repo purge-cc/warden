@@ -1,14 +1,6 @@
-//! Settings tab — the configuration as an **administered thing**: the
-//! Tracking form, backup, restore, and the auto-backup status those verbs
-//! produce.
-//!
-//! The TOML *document* lives in [`super::file`]. What is
-//! left here is deliberate: a knob, a backup and the health of the backup
-//! belong together, and none of them is the file's text.
-//!
-//! With the viewer gone this leaf needed a default view — before the split
-//! it had none of its own, rendering either the Tracking form or the
-//! document. `render_landing` is that view.
+//! Settings shows tracking controls, backup and restore actions, and
+//! automatic backup status. `render_landing` draws the default view.
+//! Use `warden config edit` to edit the TOML document from a shell.
 //!
 //! ## Not here
 //! - Keys:  `mod.rs::handle_settings_key` (`t` opens Tracking, `b`/`R` open backup/restore,
@@ -27,6 +19,7 @@ use ratatui::Frame;
 
 use crate::config::settings::LogMode;
 use crate::tui::app::{App, TrackingFocus, TrackingPanelState};
+use crate::tui::detail_panel::detail_value;
 use crate::tui::mouse::{self, MouseAction};
 use crate::tui::theme::{self, T};
 
@@ -270,21 +263,6 @@ fn information_with_width(app: &App, width: u16) -> crate::tui::detail_panel::In
         ITEMS[selected].subtitle,
         lines,
     )
-}
-
-fn detail_value(label: &str, value: impl Into<String>) -> Line<'static> {
-    let value = value.into();
-    Line::from(vec![
-        Span::styled(format!("{label:<14} "), Style::default().fg(T.text_muted)),
-        Span::styled(
-            if value.is_empty() {
-                "—".into()
-            } else {
-                value
-            },
-            Style::default().fg(T.text_primary),
-        ),
-    ])
 }
 
 fn last_archive_detail(

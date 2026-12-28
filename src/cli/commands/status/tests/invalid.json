@@ -1,0 +1,10 @@
+{
+  "config": "{config}",
+  "config_errors": [
+    "parse error: toml parse error: TOML parse error at line 1, column 20\n  |\n1 | schema_version = [\n  |                    ^\ninvalid array\nexpected `]`\n at {config}:2"
+  ],
+  "daemon_state": "not_running",
+  "ipc_error": "No such file or directory (os error 2)",
+  "pid": null,
+  "running": false
+}

@@ -1,7 +1,7 @@
 //! Master render function — draws header, tab bar, active tab, and overlays.
 
 use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -114,13 +114,6 @@ pub fn render(f: &mut Frame, app: &mut App) {
     //
     // `visible_status` only filters an expired message for display
     // here; the tick does the actual dropping.
-    // And NOT only the section-jump
-    // popup — see `tab_dispatched_overlay_open`. The invariant two
-    // paragraphs up ("a modal must draw over the toast") holds for every
-    // overlay dispatched from the modal block below, because those run
-    // after this line. It did not hold for the overlays a *tab* draws
-    // inside `render_active_tab`, because that ran at the top of this
-    // function, before the toast.
     if !tab_dispatched_overlay_open(app)
         && !crate::tui::filter_chips::text_editor_open(app)
         && !crate::tui::filter_chips::choice_editor_open(app)
@@ -356,12 +349,7 @@ fn section_visible(_section: Section, _app: &App) -> bool {
 
 fn render_menu_card(f: &mut Frame, area: Rect, app: &App) {
     let active_section = app.active_leaf.section();
-    let leaves: Vec<Leaf> = active_section
-        .leaves()
-        .iter()
-        .copied()
-        .filter(|leaf| leaf.is_menu_leaf())
-        .collect();
+    let leaves = active_section.leaves();
     f.render_widget(
         Paragraph::new("").style(Style::default().bg(T.bg_main)),
         area,
@@ -572,50 +560,6 @@ pub(crate) fn render_card(
     theme::filled_card(f.buffer_mut(), area, title, subtitle, role)
 }
 
-/// Render a borderless, single-title section card while preserving the legacy
-/// page API. Pages migrate to [`render_card`] as they gain a subtitle.
-pub(crate) fn render_section_chrome(
-    f: &mut Frame,
-    area: Rect,
-    title: &str,
-    title_color: Color,
-) -> Rect {
-    f.render_widget(
-        Paragraph::new("").style(Style::default().bg(T.bg_main)),
-        area,
-    );
-    let surface = Rect::new(
-        area.x.saturating_add(1),
-        area.y.saturating_add(1),
-        area.width.saturating_sub(2),
-        area.height.saturating_sub(2),
-    );
-    if surface.is_empty() {
-        return surface;
-    }
-    f.render_widget(
-        Paragraph::new("").style(Style::default().bg(T.bg_elevated)),
-        surface,
-    );
-    let title_area = Rect::new(surface.x, surface.y, surface.width, 1);
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            title.to_uppercase(),
-            Style::default()
-                .fg(title_color)
-                .add_modifier(Modifier::BOLD),
-        )),
-        title_area,
-    );
-
-    Rect {
-        x: surface.x.saturating_add(1),
-        y: surface.y.saturating_add(1),
-        width: surface.width.saturating_sub(2),
-        height: surface.height.saturating_sub(1),
-    }
-}
-
 /// Paint mid-gap vertical column separators (`│`, muted) across a table
 /// content rect — the Query Log column-divider look. Re-runs ratatui
 /// 0.29's own column layout (`Layout::horizontal(widths).flex(Flex::Start)
@@ -716,9 +660,7 @@ fn render_active_tab(f: &mut Frame, area: Rect, app: &mut App) {
         Leaf::Profiles => tabs::profiles::render(f, area, app),
         Leaf::Lists => tabs::lists::render(f, area, app),
         Leaf::CustomLists => tabs::custom_lists::render(f, area, app),
-        Leaf::Rules => tabs::rules::render(f, area, app),
         Leaf::Settings => tabs::settings::render(f, area, app),
-        Leaf::File => tabs::file::render(f, area, app),
         Leaf::Logs => tabs::logs::render(f, area, app),
         Leaf::Groups => tabs::groups::render(f, area, app),
         Leaf::Labels => tabs::labels::render(f, area, app),
@@ -729,44 +671,9 @@ fn render_active_tab(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 /// True when an overlay drawn **inside `render_active_tab`** is open.
-///
-/// The Settings section-jump popup was once flagged as "the ONE modal
-/// the toast draws over". It is not one; enumerating rather than
-/// trusting that
-/// turns up **six**, none of which `ui.rs` dispatches:
-///
-/// | overlay | drawn at |
-/// |---|---|
-/// | `file.section_jump` | `tabs/file.rs:71` |
-/// | `rules.edit_modal` | `tabs/rules.rs:196` |
-/// | `rules.add_modal` | `tabs/rules.rs:201` |
-/// | `lists.catalog_picker` | `tabs/lists.rs::render_overlays` |
-/// | `lists.kind_confirm` | `tabs/lists.rs::render_overlays` |
-/// | `lists.edit_modal` | `tabs/lists.rs::render_overlays` |
-///
-/// **Why suppress the toast rather than move six dispatches into the
-/// modal block.** Moving them is the tidier end state and is what the
-/// task's own step 2 prefers, but it is six call sites across three tab
-/// modules plus their anchoring rects, and it changes what each overlay
-/// is anchored *to* — `render_overlays` receives the tab's area, the
-/// modal block passes `chunks[2]`. That is a refactor with real
-/// regression surface, and it would not make the outcome any different
-/// for the operator: the invariant being restored is "the modal wins",
-/// and a toast that never paints is indistinguishable from one painted
-/// over. Suppression delivers the invariant without moving anything.
-///
-/// **The cost is a hand-maintained list**, the same trade the project rules
-/// makes for the thirteen hot-path lock sites and for §Neutrality's
-/// benign-hit classes: a predicate wide enough to catch every overlay
-/// automatically would also catch things that are not overlays. A
-/// seventh tab-drawn overlay needs a row here, and
-/// `every_tab_dispatched_overlay_suppresses_the_toast` is what makes
-/// forgetting visible.
+/// A toast painted after the tab would cover these overlays.
 fn tab_dispatched_overlay_open(app: &App) -> bool {
     tabs::query_log::overlay_open(app)
-        || app.file.section_jump.is_some()
-        || app.rules.edit_modal.is_some()
-        || app.rules.add_modal.is_some()
         || app.lists.import_source.is_some()
         || app.lists.catalog_picker.is_some()
         || app.lists.kind_confirm.is_some()
@@ -1064,15 +971,8 @@ fn elide_hints(spans: Vec<Span<'static>>, budget: u16) -> Vec<Span<'static>> {
 /// menu) and the single-input lookups (resolver, tag create/rename) have
 /// no field-to-field focus and no values to cycle, so the form legend
 /// would be wrong for them; they receive the current overlay hints.
-///
-/// `rules.add_modal` **used to be excluded on purpose** and no longer is.
-/// Its handler was a nav-grammar outlier — Up/Down cycled values
-/// and Left/Right was unbound — so advertising the shared grammar there
-/// would have advertised a dead key, and the exclusion was the honest
-/// encoding of that. Converting the
-/// handler to the shared grammar removed the exclusion in the same change.
 fn form_modal_open(app: &App) -> bool {
-    use crate::tui::app::{DeviceModal, EditModalMode, RuleEditMode};
+    use crate::tui::app::{DeviceModal, EditModalMode};
 
     if app
         .devices
@@ -1091,13 +991,6 @@ fn form_modal_open(app: &App) -> bool {
         .as_ref()
         .is_some_and(|m| matches!(m.stage, crate::tui::subnet_modal::Stage::EditingForm(_)))
     {
-        return true;
-    }
-    // Ungated, unlike its neighbours:
-    // `RuleAddModal` has no confirm or picker stage — its only state is
-    // the form — so there is no sub-state in which the shared legend
-    // would advertise a key that does nothing.
-    if app.rules.add_modal.is_some() {
         return true;
     }
     if app
@@ -1159,14 +1052,6 @@ fn form_modal_open(app: &App) -> bool {
                 EditModalMode::ConfirmDelete { .. } | EditModalMode::ConfirmUnsignedAllow { .. }
             )
         })
-    {
-        return true;
-    }
-    if app
-        .rules
-        .edit_modal
-        .as_ref()
-        .is_some_and(|m| matches!(m.mode, RuleEditMode::Edit))
     {
         return true;
     }
@@ -1328,9 +1213,7 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
                 "→ details · ↑↓ select · read-only policy"
             }
             Leaf::Lists => "f filters · ↑↓ select · read-only policy",
-            Leaf::Rules => "f filter · / search · read-only policy",
             Leaf::CustomLists | Leaf::Labels => "←→ panel · ↑↓ select · read-only policy",
-            Leaf::File => "/ jump · read-only policy",
             _ => "read-only policy",
         };
         return compact_hint_spans(hints);
@@ -1411,18 +1294,6 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
             spans.extend(key_span("a", "add"));
             spans.push(Span::raw("  "));
             spans.extend(key_span("d", "remove"));
-        }
-        Leaf::Rules => {
-            // Rules tab is interactive: Enter opens the
-            // edit modal on the focused row, [d] short-circuits to
-            // delete confirm. No collisions with the global cluster
-            // (r/p/?/q/s).
-            //
-            // `[f] filter` left the footer — it still cycles the
-            // chip, it now lives only in `?`.
-            spans.extend(key_span("Enter", "edit"));
-            spans.push(Span::raw("  "));
-            spans.extend(key_span("d", "delete"));
         }
         Leaf::QueryLog => {
             // The main action leads, so it survives the 80-column floor.
@@ -1535,13 +1406,6 @@ fn tab_hints_for(app: &App) -> Vec<Span<'static>> {
             spans.extend(key_span("i", "details"));
             spans.push(Span::raw("  "));
             spans.extend(key_span("d", "remove"));
-        }
-        // The document's own keys. `e` moved here with the
-        // viewer — it edits the file, not a setting.
-        Leaf::File => {
-            spans.extend(key_span("/", "jump"));
-            spans.push(Span::raw("  "));
-            spans.extend(key_span("e", "edit"));
         }
         // The two filter affordances. Scrolling is arrow
         // motion, which needs no footer hint; `R` is documented in
@@ -1816,7 +1680,6 @@ mod tests {
     // The severity styling did not disappear, it moved: it is now
     // the toast's contract, pinned by
     // `toast::tests::toast_styles_success_green_and_error_red`.
-    // ── The toast draws over the section-jump popup ─────────────────────
 
     fn full_frame(app: &mut App, w: u16, h: u16) -> String {
         use ratatui::backend::TestBackend;
@@ -1834,17 +1697,11 @@ mod tests {
         out
     }
 
-    /// The named defect, end to end through the real `render`.
-    ///
-    /// A render test and not a handler test, necessarily: the bug was
-    /// purely an ordering of two draw calls. Every piece of model state
-    /// here — the popup is open, a status is live — is identical before
-    /// and after the fix. Only the buffer differs.
     #[test]
-    fn a_live_toast_does_not_paint_over_the_section_jump_popup() {
+    fn a_live_toast_does_not_paint_over_the_list_editor() {
         let mut app = App::new();
-        app.active_leaf = Leaf::File;
-        app.file.section_jump = Some(String::new());
+        app.active_leaf = Leaf::Lists;
+        app.lists.edit_modal = Some(tabs::lists::build_add_modal());
         app.status_ok("config saved to disk".to_string());
 
         let frame = full_frame(&mut app, 120, 30);
@@ -1859,7 +1716,7 @@ mod tests {
     #[test]
     fn a_live_toast_still_renders_with_no_overlay_open() {
         let mut app = App::new();
-        app.active_leaf = Leaf::File;
+        app.active_leaf = Leaf::Lists;
         app.status_ok("config saved to disk".to_string());
 
         let frame = full_frame(&mut app, 120, 30);
@@ -1870,27 +1727,12 @@ mod tests {
         );
     }
 
-    /// Enumerates all six. The predicate is a hand-maintained list, so
-    /// this is what makes a forgotten seventh visible — a new tab-drawn
-    /// overlay that nobody adds to `tab_dispatched_overlay_open` will not
-    /// fail this test, but a *removed* one will, and the table in that
-    /// function's doc is what a reader checks against.
     /// Names the overlay so a failure says which one, and opens it.
     type OpenOverlay = (&'static str, Box<dyn Fn(&mut App)>);
 
     #[test]
     fn every_tab_dispatched_overlay_suppresses_the_toast() {
         let open: Vec<OpenOverlay> = vec![
-            (
-                "file.section_jump",
-                Box::new(|a: &mut App| a.file.section_jump = Some(String::new())),
-            ),
-            (
-                "rules.add_modal",
-                Box::new(|a: &mut App| {
-                    a.rules.add_modal = Some(crate::tui::rule_add_modal::RuleAddModal::open(a))
-                }),
-            ),
             (
                 "lists.edit_modal",
                 Box::new(|a: &mut App| a.lists.edit_modal = Some(tabs::lists::build_add_modal())),
@@ -2346,27 +2188,6 @@ mod tests {
         );
     }
 
-    /// The inversion of this test IS the deliverable.
-    ///
-    /// It used to assert the opposite — that the Rules ADD modal must
-    /// **not** advertise ←/→, because its handler bound value-cycling to
-    /// Up/Down and left Left/Right dead. That assertion was correct then
-    /// and existed precisely to make the divergence visible rather than
-    /// let it rot silently. So it had to be **flipped, not deleted**:
-    /// deleting it would have removed the only thing watching this modal's
-    /// grammar at the moment the grammar changed.
-    #[test]
-    fn the_converted_add_rule_modal_advertises_the_shared_form_grammar() {
-        let mut app = App::new();
-        app.active_leaf = Leaf::Rules;
-        app.rules.add_modal = Some(crate::tui::rule_add_modal::RuleAddModal::open(&app));
-        let hints = spans_to_string(&tab_hints_for(&app));
-        assert!(
-            hints.contains("change"),
-            "the converted add-rule modal must advertise \u{2190}/\u{2192}; got: {hints}"
-        );
-    }
-
     #[test]
     fn dashboard_footer_only_advertises_overview_navigation() {
         let app = App::known_standalone_for_test();
@@ -2805,29 +2626,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rules_footer_carries_edit_delete_cluster() {
-        // Rules tab was promoted from placeholder to interactive.
-        // Pin the two hints so future refactors can't drop them;
-        // operators rely on the footer to discover the affordances.
-        //
-        // `f filter` left the footer — it still cycles the
-        // chip, it now lives only in `?`.
-        let mut app = App::known_standalone_for_test();
-        app.active_leaf = Leaf::Rules;
-        let rendered = spans_to_string(&tab_hints_for(&app));
-        for hint in ["Enter edit", "d delete"] {
-            assert!(
-                rendered.contains(hint),
-                "Rules footer must surface `{hint}`; got: {rendered}"
-            );
-        }
-        assert!(
-            !rendered.contains("f filter"),
-            "Rules footer must NOT surface `f filter`; got: {rendered}"
-        );
-    }
-
     // ── Unified menu card ────────────────────────────────────────────
 
     #[test]
@@ -3007,7 +2805,6 @@ mod tests {
             Leaf::LocalDns,
             Leaf::Profiles,
             Leaf::Lists,
-            Leaf::Rules,
             // Tags moved to Configuration and took Settings into
             // multi-leaf territory with it. Both belong here now.
             Leaf::Settings,
@@ -3061,14 +2858,6 @@ mod tests {
                 "global cluster must NOT also bind `{pat}` (collides with Settings tab); got: {global}"
             );
         }
-    }
-
-    #[test]
-    fn lc2_c_t6_tags_leaf_reachable_via_t_mnemonic() {
-        // Sprint C T6 of `lists_categories_v2`: pin the `g t` mnemonic
-        // so a future leaf addition can't silently displace Tags from
-        // the table. Lowercase `t` was free pre-T6 (Settings reuses
-        // `e`, Subnets owns `s`) so the natural letter is unambiguous.
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "purge-warden"
-version = "0.45.0"
+version = "0.45.1"
 edition = "2021"
 # Minimum supported Rust version. cargo enforces this at build time even
 # for a `publish = false` crate, so an outsider on an older toolchain gets a
@@ -104,7 +104,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.5", features = ["limit", "util"] }
 tower-http = { version = "0.6", features = ["timeout", "trace"] }
 # MCP server for agent access (`mcp::server`): Streamable HTTP server only.
-rmcp = { version = "=3.6.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 # `IP_FREEBIND` on the API sockets (`api::listener`, `api::node_transport`),
 # so an `api.listen` address assigned after the start does not fail the bind.
 # Already in Cargo.lock, with `all`, through tokio's `net`: no new crate.

@@ -197,24 +197,30 @@ impl Upstream for UpstreamResolver {
         record_type: RecordType,
         ecs: Option<EdnsClientSubnet>,
     ) -> Result<UpstreamResponse, DnsError> {
-        // Try primary
-        match self.primary.lookup(name, record_type, ecs.clone()).await {
+        let error = match self.primary.lookup(name, record_type, ecs.clone()).await {
             Ok(resp) => return Ok(resp),
-            Err(DnsError::CircuitBreakerOpen) => {
-                tracing::debug!(domain = %name.to_ascii(), "primary circuit-breaker open, trying fallback");
-            }
-            Err(e) => {
-                tracing::warn!(domain = %name.to_ascii(), error = %e, "primary upstream failed, trying fallback");
-            }
+            Err(error) => error,
+        };
+        let next = if self.fallback.is_some() {
+            "trying fallback"
+        } else {
+            "no fallback configured"
+        };
+        if matches!(error, DnsError::CircuitBreakerOpen) {
+            tracing::debug!(domain = %name.to_ascii(), "primary circuit-breaker open, {next}");
+        } else {
+            tracing::warn!(domain = %name.to_ascii(), %error, "primary upstream failed, {next}");
         }
 
         // Try fallback
         if let Some(ref fallback) = self.fallback {
             match fallback.lookup(name, record_type, ecs).await {
                 Ok(resp) => return Ok(resp),
+                Err(DnsError::CircuitBreakerOpen) => {
+                    tracing::debug!("fallback circuit-breaker open");
+                }
                 Err(e) => {
                     tracing::warn!(domain = %name.to_ascii(), error = %e, "fallback upstream also failed");
-                    return Err(DnsError::AllUpstreamsFailed);
                 }
             }
         }
@@ -342,6 +348,47 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DnsError::AllUpstreamsFailed));
+    }
+
+    #[tokio::test]
+    async fn failure_reports_distinguish_absent_failed_and_open_fallback() {
+        for configured in [false, true] {
+            let p = Arc::new(AtomicUsize::new(0));
+            let f = Arc::new(AtomicUsize::new(0));
+            let resolver = UpstreamResolver {
+                primary: level(&p, false, 1),
+                fallback: configured.then(|| level(&f, false, 2)),
+            };
+
+            crate::common::log_capture::arm_log_capture();
+            for _ in 0..100 {
+                let err = resolver
+                    .lookup(&name(), RecordType::A, None)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, DnsError::AllUpstreamsFailed));
+            }
+            let events = crate::common::log_capture::take_log_capture();
+            let warnings = |text: &str| {
+                events
+                    .iter()
+                    .filter(|(level, message)| {
+                        *level == tracing::Level::WARN && message.contains(text)
+                    })
+                    .count()
+            };
+            let primary_calls = p.load(Ordering::Relaxed);
+            let fallback_calls = f.load(Ordering::Relaxed);
+            assert!((1..100).contains(&primary_calls));
+            assert_eq!(fallback_calls, if configured { primary_calls } else { 0 });
+            assert_eq!(warnings("trying fallback"), fallback_calls);
+            assert_eq!(
+                warnings("no fallback configured"),
+                primary_calls - fallback_calls
+            );
+            assert_eq!(warnings("fallback upstream also failed"), fallback_calls);
+            assert_eq!(warnings("circuit-breaker open"), 0);
+        }
     }
 
     /// With the `doq` feature on, `mode = "doq"` builds a real DoQ upstream

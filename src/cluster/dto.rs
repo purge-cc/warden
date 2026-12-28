@@ -129,21 +129,6 @@ pub struct HeartbeatRequest {
     pub node_name: Option<String>,
 }
 
-/// `POST /api/cluster/heartbeat` response — the primary's authoritative view.
-/// The secondary compares `config_hash` against its last-applied value
-/// and fetches the bundle only on a mismatch.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HeartbeatResponse {
-    pub config_generation: u64,
-    pub config_hash: String,
-    pub stats: ClusterStats,
-    // `role`/`priority` are echoed to any authenticated peer. Harmless today
-    // (display only), but `priority` becomes security-relevant once failover
-    // logic uses it for split-brain tiebreak — revisit this disclosure then.
-    pub role: ClusterRole,
-    pub priority: u32,
-}
-
 /// `GET /api/cluster/status` response — this node's role / generation / hash
 /// / stats. `peers` is always empty for now (no peer view exists until
 /// heartbeat retention is implemented).

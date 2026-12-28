@@ -29,7 +29,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 
 use crossterm::event::KeyCode;
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table};
@@ -229,10 +229,11 @@ fn render_list_panel(f: &mut Frame, area: Rect, app: &mut App, panel: DeviceList
     let table_area = content_area;
 
     let constraints = device_column_constraints();
-    let columns = solved_table_columns(table_area, &constraints);
+    let columns =
+        crate::tui::ui::table_column_rects(table_area, &constraints, DEVICE_COLUMN_SPACING, 0);
     let sort = app.mouse.sort(Leaf::Devices);
     let header = Row::new(DEVICE_HEADERS.iter().enumerate().map(|(column, label)| {
-        Cell::from(sort_header(label, column, sort)).style(theme::table_heading_style(
+        Cell::from(mouse::sort_label(label, column, sort)).style(theme::table_heading_style(
             sort.is_some_and(|order| order.column == column),
         ))
     }))
@@ -309,24 +310,6 @@ fn device_column_constraints() -> [Constraint; DEVICE_HEADERS.len()] {
         Constraint::Length(8),
         Constraint::Length(9),
     ]
-}
-
-fn solved_table_columns(area: Rect, constraints: &[Constraint]) -> Vec<Rect> {
-    Layout::horizontal(constraints.iter().copied())
-        .flex(Flex::Start)
-        .spacing(DEVICE_COLUMN_SPACING)
-        .split(Rect::new(0, 0, area.width, 1))
-        .iter()
-        .map(|column| Rect::new(area.x.saturating_add(column.x), area.y, column.width, 1))
-        .collect()
-}
-
-fn sort_header(label: &str, column: usize, sort: Option<SortOrder>) -> String {
-    match sort.filter(|sort| sort.column == column) {
-        Some(sort) if sort.descending => format!("{label} ▼"),
-        Some(_) => format!("{label} ▲"),
-        None => label.to_string(),
-    }
 }
 
 fn render_mapped_row<'a>(c: &'a MappedDeviceDto, now_secs: u64) -> Row<'a> {
@@ -969,7 +952,7 @@ fn sort_display_rows(rows: &mut [DeviceRow], sort: Option<SortOrder>) {
 fn compare_device_rows(left: &DeviceRow, right: &DeviceRow, sort: SortOrder) -> Ordering {
     let order = match sort.column {
         0 => device_identity(left).cmp(&device_identity(right)),
-        1 => optional_order(device_ip(left), device_ip(right), sort.descending),
+        1 => mouse::optional_order(device_ip(left), device_ip(right), sort.descending),
         2 => device_profile(left).cmp(&device_profile(right)),
         3 => device_queries_today(left).cmp(&device_queries_today(right)),
         4 => {
@@ -977,7 +960,7 @@ fn compare_device_rows(left: &DeviceRow, right: &DeviceRow, sort: SortOrder) -> 
             let (right_blocked, right_queries) = device_block_rate(right);
             (left_blocked * right_queries).cmp(&(right_blocked * left_queries))
         }
-        5 => optional_order(
+        5 => mouse::optional_order(
             device_last_seen(left),
             device_last_seen(right),
             sort.descending,
@@ -994,22 +977,6 @@ fn compare_device_rows(left: &DeviceRow, right: &DeviceRow, sort: SortOrder) -> 
         order
     };
     order.then_with(|| row_key(left).cmp(&row_key(right)))
-}
-
-fn optional_order<T: Ord>(left: Option<T>, right: Option<T>, descending: bool) -> Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) => {
-            let order = left.cmp(&right);
-            if descending {
-                order.reverse()
-            } else {
-                order
-            }
-        }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
 }
 
 fn device_identity(row: &DeviceRow) -> String {
@@ -1529,17 +1496,6 @@ fn push_id_row(rows: &mut modal_form::FormRows, form: &DeviceFormState) {
     ));
 }
 
-fn form_section(label: &str, width: u16, role: CardRole) -> Line<'static> {
-    let label = modal_form::fit(&label.to_uppercase(), width as usize);
-    Line::styled(
-        crate::tui::text::pad(&label, width as usize),
-        Style::default()
-            .fg(T.text_inverse)
-            .bg(T.card_title_bg(role))
-            .add_modifier(Modifier::BOLD),
-    )
-}
-
 /// Build the Archetype-F body: banded head, three labelled sections, one row
 /// per field, pinned tail. Returns the [`modal_form::ScrollBody`] plus the
 /// real terminal cursor's target, exactly as `tabs/lists.rs::edit_form_body`
@@ -1557,7 +1513,11 @@ fn form_body(form: &DeviceFormState, width: u16) -> (modal_form::ScrollBody, Opt
         .with_value_layout(field_layout(width))
         .with_local_error(form.error_is_local);
 
-    rows.line(form_section("Identity & Network", width, CardRole::Summary));
+    rows.line(modal_form::filled_section_band(
+        "IDENTITY & NETWORK",
+        width,
+        CardRole::Summary,
+    ));
     // `id` is derived, never typed, so it is not in IDENTITY_FIELDS and is
     // pushed as an inert row rather than a focusable one.
     push_id_row(&mut rows, form);
@@ -1571,13 +1531,21 @@ fn form_body(form: &DeviceFormState, width: u16) -> (modal_form::ScrollBody, Opt
     }
 
     rows.spacer();
-    rows.line(form_section("Policy & Labels", width, CardRole::Analytics));
+    rows.line(modal_form::filled_section_band(
+        "POLICY & LABELS",
+        width,
+        CardRole::Analytics,
+    ));
     for (field, label) in POLICY_FIELDS {
         push_field(&mut rows, form, field, label);
     }
 
     rows.spacer();
-    rows.line(form_section("Local DNS & Notes", width, CardRole::History));
+    rows.line(modal_form::filled_section_band(
+        "LOCAL DNS & NOTES",
+        width,
+        CardRole::History,
+    ));
     for (field, label) in LOCAL_DNS_FIELDS {
         push_field(&mut rows, form, field, label);
     }
@@ -1801,9 +1769,8 @@ fn delete_notice(name: &str, focus: usize) -> modal_form::NoticeSpec {
         error: None,
         hint: String::new(),
         hint_rows: None,
-        // Deliberately a one-key confirm, unlike the Rules typed-id gate: a
-        // device mapping is re-derivable from the unmapped list, so the
-        // cost of a mistaken removal is its stats, not authored policy.
+        // A single key confirms removal because the operator can recreate
+        // the mapping from the unmapped list.
         keys: "[y / Enter] remove \u{b7} [n / Esc] cancel".to_string(),
         actions: vec![
             Action::new("  n  Cancel  ", focus == 0, ActionKind::Neutral, "").on_key(KeyCode::Esc),

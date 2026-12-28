@@ -1178,6 +1178,12 @@ fn print_sites(src: &str) -> Vec<String> {
 fn only_the_run_verbs_print() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli/commands/labels.rs");
     let src = std::fs::read_to_string(&path).expect("this module's own source is readable");
+    for seam in ["fn add_inner(", "fn set_inner(", "fn remove_inner("] {
+        assert!(
+            src.contains(seam),
+            "`{seam}` is no longer in labels.rs; scan the file that has it now"
+        );
+    }
     let sites = print_sites(&src);
 
     const PRINTING_VERBS: [&str; 5] = ["run_list", "run_show", "run_add", "run_set", "run_remove"];

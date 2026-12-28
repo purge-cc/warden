@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -96,6 +97,24 @@ pub struct DetailPanelState {
 pub struct SortOrder {
     pub column: usize,
     pub descending: bool,
+}
+
+/// Order two optional keys. Present values follow `descending`; a missing
+/// value sorts after every present one in both directions.
+pub fn optional_order<T: Ord>(left: Option<T>, right: Option<T>, descending: bool) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            let order = left.cmp(&right);
+            if descending {
+                order.reverse()
+            } else {
+                order
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 /// Two presses on one row within this window act as Enter.
@@ -472,9 +491,6 @@ pub fn modal_open(app: &App) -> bool {
         || app.lists.catalog_picker.is_some()
         || app.lists.kind_confirm.is_some()
         || app.lists.edit_modal.is_some()
-        || app.rules.edit_modal.is_some()
-        || app.rules.add_modal.is_some()
-        || app.file.section_jump.is_some()
         // Leaf-gated exactly like their key routing in `handle_key`, and open
         // only while they draw: a missing row leaves no frame to click off.
         || (app.active_leaf == Leaf::Profiles && super::tabs::profiles::info_row(app).is_some())
@@ -948,5 +964,109 @@ mod tests {
             state.press_allowed(11, 5, under, start + Duration::from_millis(100), false),
             "another cell"
         );
+    }
+
+    #[test]
+    fn optional_order_puts_a_missing_value_last_in_both_directions() {
+        for descending in [false, true] {
+            let tag = format!("descending={descending}");
+            assert_eq!(
+                optional_order(Some(1), None, descending),
+                Ordering::Less,
+                "{tag}"
+            );
+            assert_eq!(
+                optional_order(None, Some(1), descending),
+                Ordering::Greater,
+                "{tag}"
+            );
+            assert_eq!(
+                optional_order(None::<u32>, None, descending),
+                Ordering::Equal,
+                "{tag}"
+            );
+            assert_eq!(
+                optional_order(Some(7), Some(7), descending),
+                Ordering::Equal,
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_order_turns_only_two_present_values_around() {
+        assert_eq!(optional_order(Some(1), Some(2), false), Ordering::Less);
+        assert_eq!(optional_order(Some(1), Some(2), true), Ordering::Greater);
+        assert_eq!(optional_order(Some(2), Some(1), false), Ordering::Greater);
+        assert_eq!(optional_order(Some(2), Some(1), true), Ordering::Less);
+    }
+
+    #[test]
+    fn optional_order_sorts_the_keys_the_tabs_use() {
+        fn sorted<T: Ord + Copy>(mut keys: Vec<Option<T>>, descending: bool) -> Vec<Option<T>> {
+            keys.sort_by(|left, right| optional_order(*left, *right, descending));
+            keys
+        }
+
+        // Counts and TTLs.
+        let counts = vec![Some(3_usize), None, Some(1), None, Some(2)];
+        assert_eq!(
+            sorted(counts.clone(), false),
+            [Some(1), Some(2), Some(3), None, None]
+        );
+        assert_eq!(
+            sorted(counts, true),
+            [Some(3), Some(2), Some(1), None, None]
+        );
+        let ttls = vec![None, Some(300_u32), Some(60), Some(300)];
+        assert_eq!(
+            sorted(ttls.clone(), false),
+            [Some(60), Some(300), Some(300), None]
+        );
+        assert_eq!(sorted(ttls, true), [Some(300), Some(300), Some(60), None]);
+
+        // Device addresses: a device with no valid address stays last.
+        let ip = |text: &str| text.parse::<std::net::IpAddr>().ok();
+        let ips = vec![
+            ip("10.0.0.10"),
+            ip("not an address"),
+            ip("10.0.0.9"),
+            ip("::1"),
+        ];
+        assert_eq!(
+            sorted(ips.clone(), false),
+            [ip("10.0.0.9"), ip("10.0.0.10"), ip("::1"), None]
+        );
+        assert_eq!(
+            sorted(ips, true),
+            [ip("::1"), ip("10.0.0.10"), ip("10.0.0.9"), None]
+        );
+
+        // Timestamps: a list never refreshed stays last.
+        let at = |seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok();
+        let stamps = vec![at(200), None, at(100), at(300)];
+        assert_eq!(
+            sorted(stamps.clone(), false),
+            [at(100), at(200), at(300), None]
+        );
+        assert_eq!(sorted(stamps, true), [at(300), at(200), at(100), None]);
+    }
+
+    #[test]
+    fn sort_label_marks_only_the_sorted_column() {
+        let order = |descending| {
+            Some(SortOrder {
+                column: 2,
+                descending,
+            })
+        };
+        assert_eq!(sort_label("NAME", 2, order(false)), "NAME ▲");
+        assert_eq!(sort_label("NAME", 2, order(true)), "NAME ▼");
+        assert_eq!(
+            sort_label("NAME", 1, order(false)),
+            "NAME",
+            "another column"
+        );
+        assert_eq!(sort_label("NAME", 2, None), "NAME", "no sort at all");
     }
 }

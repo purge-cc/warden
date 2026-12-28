@@ -26,17 +26,11 @@
 //! the same patch, with `accept_unsigned_allow = true` on its row — that must
 //! land the override on disk. Two arms, or nothing has been measured.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
-
-use purge_warden::auth::token::hash_token;
 use purge_warden::config::schema::blocklist::ListPolicy;
-use purge_warden::dns::cache::DnsCache;
-use purge_warden::filter::FilterEngine;
 use purge_warden::ipc::protocol::{IpcCommand, IpcResponse, ListPolicyPatch, ProfileUpdatePatch};
 use purge_warden::ipc::socket_client;
-use purge_warden::ipc::socket_server::{spawn_ipc_server, DaemonState};
+
+use super::{spawn_fixture, spawn_fixture_in, Fixture};
 
 /// Three lists spanning the whole gate surface, and two profiles.
 ///
@@ -79,85 +73,6 @@ display_name = "Default"
 [profiles.kids]
 display_name = "Kids"
 "#;
-
-struct Fixture {
-    _tmp: tempfile::TempDir,
-    _server: tokio::task::JoinHandle<()>,
-    socket_path: PathBuf,
-    master: PathBuf,
-    token: String,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self._server.abort();
-    }
-}
-
-async fn spawn_fixture() -> Fixture {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let master = tmp.path().join("config.toml");
-    std::fs::write(&master, MASTER_SEED).expect("seed master config");
-    let socket_path = tmp.path().join("control.sock");
-
-    let token = "test-token-very-secret".to_string();
-    let token_hash = hash_token(&token);
-
-    let cache_config = purge_warden::config::settings::CacheConfig::default();
-    let state = DaemonState {
-        filter: Arc::new(FilterEngine::new()),
-        cache: DnsCache::new(&cache_config),
-        profiles: None,
-        query_load: Default::default(),
-        stats: None,
-        listen_addr: "127.0.0.1:15353".into(),
-        upstream_mode: "plain".into(),
-        upstream_count: 0,
-        upstream_servers: Vec::new(),
-        upstream_runtime: None,
-        list_count: 0,
-        started_at: Instant::now(),
-        shutdown_tx: None,
-        reload_tx: None,
-        api_token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(Some(token_hash))),
-        config_path: Some(master.clone()),
-        config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-        operator_rule_jobs: None,
-        list_statuses: None,
-        list_state: None,
-        local_records_hits: None,
-        log_ring: None,
-        notification_tx: None,
-        reload_coalescer: None,
-        oui_table: None,
-        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
-        list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
-            purge_warden::ipc::socket_server::ListManagerEndpoint::EmptyStable,
-        )),
-        daemon_uid: purge_warden::ipc::socket_server::current_euid(),
-        resource_budget_store: purge_warden::resource_budget::types::new_store(),
-        #[cfg(feature = "cluster")]
-        cluster_observe: None,
-        #[cfg(feature = "cluster")]
-        node_controller: None,
-        mcp: None,
-        dns_allow_from: None,
-        audit: None,
-    };
-
-    let handle = spawn_ipc_server(socket_path.clone(), Arc::new(state))
-        .await
-        .expect("spawn_ipc_server");
-    tokio::task::yield_now().await;
-
-    Fixture {
-        _tmp: tmp,
-        _server: handle,
-        socket_path,
-        master,
-        token,
-    }
-}
 
 fn read_master(fx: &Fixture) -> String {
     std::fs::read_to_string(&fx.master).expect("read master")
@@ -290,7 +205,7 @@ fn plp_s4b_absent_list_policy_is_not_serialised() {
 /// refuse, and only the file can tell them apart.
 #[tokio::test]
 async fn plp_s4b_allow_override_without_consent_is_refused_and_writes_nothing() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     let before = read_master(&fx);
 
     let msg = expect_err(
@@ -331,7 +246,7 @@ async fn plp_s4b_allow_override_without_consent_is_refused_and_writes_nothing() 
 /// fails — so ordering and gating are separated by construction.
 #[tokio::test]
 async fn plp_s4b_allow_override_with_consent_on_the_row_is_written() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
 
     let mut patch = policy_patch(&[("unsigned-with-ack", ListPolicy::Allow)], &[]);
     patch.display_name = Some("Kids Renamed".into());
@@ -365,7 +280,7 @@ async fn plp_s4b_allow_override_with_consent_on_the_row_is_written() {
 /// operator authored themselves has no third party to consent to.
 #[tokio::test]
 async fn plp_s4b_allow_override_on_a_local_list_needs_no_consent() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     expect_ok(
         send(
             &fx,
@@ -390,7 +305,7 @@ async fn plp_s4b_allow_override_on_a_local_list_needs_no_consent() {
 /// would be a different bug wearing the same green.
 #[tokio::test]
 async fn plp_s4b_deny_and_ignore_overrides_are_never_gated() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
 
     expect_ok(
         send(
@@ -432,7 +347,7 @@ async fn plp_s4b_deny_and_ignore_overrides_are_never_gated() {
 /// gate failure can never leave a half-applied override behind.
 #[tokio::test]
 async fn plp_s4b_a_refused_key_takes_the_whole_patch_with_it() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     let before = read_master(&fx);
 
     expect_err(
@@ -466,7 +381,7 @@ async fn plp_s4b_a_refused_key_takes_the_whole_patch_with_it() {
 /// down with the typo.
 #[tokio::test]
 async fn plp_s4b_an_override_naming_an_unknown_list_is_refused_by_name() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     let before = read_master(&fx);
 
     let mut patch = policy_patch(&[("no-such-list", ListPolicy::Deny)], &[]);
@@ -492,7 +407,7 @@ async fn plp_s4b_an_override_naming_an_unknown_list_is_refused_by_name() {
 /// would miss.
 #[tokio::test]
 async fn plp_s4b_a_malformed_id_is_refused_in_both_halves() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     let before = read_master(&fx);
 
     expect_err(
@@ -520,7 +435,7 @@ async fn plp_s4b_a_malformed_id_is_refused_in_both_halves() {
 /// halves ran in the wrong order.
 #[tokio::test]
 async fn plp_s4b_set_is_applied_before_clear_so_a_key_in_both_ends_removed() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
 
     // Seed two overrides so the map survives the clear and the assertion is
     // about the one key, not about the table vanishing.
@@ -568,7 +483,7 @@ async fn plp_s4b_set_is_applied_before_clear_so_a_key_in_both_ends_removed() {
 /// `clear` of a key that was never there is a no-op, not an error.
 #[tokio::test]
 async fn plp_s4b_clearing_an_absent_key_is_a_no_op() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     expect_ok(
         send(&fx, "kids", policy_patch(&[], &["operator-local"])).await,
         "clearing an absent key",
@@ -585,7 +500,7 @@ async fn plp_s4b_clearing_an_absent_key_is_a_no_op() {
 /// edit would carry an empty `ListPolicyPatch` and plant it everywhere.
 #[tokio::test]
 async fn plp_s4b_an_empty_list_policy_patch_writes_no_lists_key() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     expect_ok(
         send(&fx, "kids", policy_patch(&[], &[])).await,
         "an all-empty patch",
@@ -606,7 +521,7 @@ async fn plp_s4b_an_empty_list_policy_patch_writes_no_lists_key() {
 /// for the same reason.
 #[tokio::test]
 async fn plp_s4b_clearing_the_last_override_removes_the_table() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     expect_ok(
         send(
             &fx,
@@ -643,7 +558,7 @@ async fn plp_s4b_clearing_the_last_override_removes_the_table() {
 /// so every `tags = []` this planted would become a config that does not load.
 #[tokio::test]
 async fn plp_s4b_an_empty_tags_patch_plants_no_tags_key() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     expect_ok(
         send(
             &fx,
@@ -708,8 +623,7 @@ display_name = "Kids"
 /// Same daemon, a config split across three files.
 async fn spawn_split_fixture() -> Fixture {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let master = tmp.path().join("config.toml");
-    std::fs::write(&master, SPLIT_MASTER).expect("seed master");
+    std::fs::write(tmp.path().join("config.toml"), SPLIT_MASTER).expect("seed master");
     std::fs::create_dir_all(tmp.path().join("blocklists.d")).expect("blocklists.d");
     std::fs::create_dir_all(tmp.path().join("profiles.d")).expect("profiles.d");
     std::fs::write(
@@ -722,63 +636,7 @@ async fn spawn_split_fixture() -> Fixture {
         SPLIT_PROFILES,
     )
     .expect("seed profiles");
-
-    let socket_path = tmp.path().join("control.sock");
-    let token = "test-token-very-secret".to_string();
-    let token_hash = hash_token(&token);
-    let cache_config = purge_warden::config::settings::CacheConfig::default();
-    let state = DaemonState {
-        filter: Arc::new(FilterEngine::new()),
-        cache: DnsCache::new(&cache_config),
-        profiles: None,
-        query_load: Default::default(),
-        stats: None,
-        listen_addr: "127.0.0.1:15353".into(),
-        upstream_mode: "plain".into(),
-        upstream_count: 0,
-        upstream_servers: Vec::new(),
-        upstream_runtime: None,
-        list_count: 0,
-        started_at: Instant::now(),
-        shutdown_tx: None,
-        reload_tx: None,
-        api_token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(Some(token_hash))),
-        config_path: Some(master.clone()),
-        config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-        operator_rule_jobs: None,
-        list_statuses: None,
-        list_state: None,
-        local_records_hits: None,
-        log_ring: None,
-        notification_tx: None,
-        reload_coalescer: None,
-        oui_table: None,
-        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
-        list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
-            purge_warden::ipc::socket_server::ListManagerEndpoint::EmptyStable,
-        )),
-        daemon_uid: purge_warden::ipc::socket_server::current_euid(),
-        resource_budget_store: purge_warden::resource_budget::types::new_store(),
-        #[cfg(feature = "cluster")]
-        cluster_observe: None,
-        #[cfg(feature = "cluster")]
-        node_controller: None,
-        mcp: None,
-        dns_allow_from: None,
-        audit: None,
-    };
-    let handle = spawn_ipc_server(socket_path.clone(), Arc::new(state))
-        .await
-        .expect("spawn_ipc_server");
-    tokio::task::yield_now().await;
-
-    Fixture {
-        _tmp: tmp,
-        _server: handle,
-        socket_path,
-        master,
-        token,
-    }
+    spawn_fixture_in(tmp).await
 }
 
 /// The profile's `lists` table as the file that actually owns the profile

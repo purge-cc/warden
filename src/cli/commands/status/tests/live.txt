@@ -1,0 +1,12 @@
+purge-warden is running (PID 1)
+
+health:     ok
+listen:     127.0.0.1:15353
+upstream:   plain (1 servers)
+lists:      1/1 sources loaded
+            last refresh OK since startup: 1/1
+domains:    12
+cache:      0 entries
+uptime:     0m
+
+tracking:   not shown, needs the admin token

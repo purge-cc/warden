@@ -1,8 +1,6 @@
 use super::*;
-use crate::filter::rules::RuleAction;
 use crate::tui::app::{
-    App, DeviceFormState, DeviceModal, EditField, EditModalMode, RuleEditFocus, RuleEditModal,
-    RuleEditMode, RuleScope, ScopeChoice, TrackingFocus, TrackingPanelState,
+    App, DeviceFormState, DeviceModal, EditField, EditModalMode, TrackingFocus, TrackingPanelState,
 };
 
 fn k(code: KeyCode) -> KeyEvent {
@@ -21,6 +19,48 @@ fn cfg() -> &'static Path {
 }
 
 // ── focus movement: Down advances, Up returns ────────────────────
+
+#[tokio::test]
+async fn rule_focus_cycles_through_only_the_fields_of_the_open_form() {
+    use custom_list_modal::{BackendRuleRef, CustomListModal, RuleField::*, Stage};
+
+    let target = BackendRuleRef {
+        row_ref: "local:r1:1:hash".into(),
+        line: 1,
+        raw: "||ads.example^$important".into(),
+    };
+    for (modal, order) in [
+        (
+            CustomListModal::open_add_rule("local".into()),
+            &[Domain, Direction, Submit, Cancel][..],
+        ),
+        (
+            CustomListModal::open_edit_raw_rule("local".into(), target),
+            &[Raw, Submit, Cancel][..],
+        ),
+    ] {
+        let mut app = App::new();
+        app.active_leaf = Leaf::CustomLists;
+        app.custom_lists.modal = Some(modal);
+        let focused = |app: &App| match &app.custom_lists.modal.as_ref().unwrap().stage {
+            Stage::AddingRule(form) => form.focused,
+            other => panic!("expected rule editor, got {other:?}"),
+        };
+        assert_eq!(focused(&app), order[0]);
+        for key in [KeyCode::Tab, KeyCode::Down] {
+            for &expected in order[1..].iter().chain(&order[..1]) {
+                handle_custom_list_modal_key(&mut app, k(key), &poller(), cfg()).await;
+                assert_eq!(focused(&app), expected, "{key:?}");
+            }
+        }
+        for key in [KeyCode::BackTab, KeyCode::Up] {
+            for &expected in order.iter().rev() {
+                handle_custom_list_modal_key(&mut app, k(key), &poller(), cfg()).await;
+                assert_eq!(focused(&app), expected, "{key:?}");
+            }
+        }
+    }
+}
 
 #[tokio::test]
 async fn subnets_form_moves_focus_on_up_down() {
@@ -242,143 +282,6 @@ async fn tracking_panel_moves_focus_on_up_down() {
     assert_eq!(focused(&app), start, "Up must move focus back");
 }
 
-/// Build a Rules edit modal without touching disk. Two scope choices
-/// so the Left/Right cycle below has somewhere to go.
-fn rule_edit_modal() -> RuleEditModal {
-    RuleEditModal {
-        rule_id: "r-1".into(),
-        raw_rule: "||ads.example.com^".into(),
-        original_action: RuleAction::Block,
-        original_scope: RuleScope::Default,
-        original_references: Vec::new(),
-        current_action: RuleAction::Block,
-        current_scope_choice: ScopeChoice::Default,
-        scope_options: vec![ScopeChoice::Default, ScopeChoice::Profile("kids".into())],
-        focus: RuleEditFocus::Action,
-        mode: RuleEditMode::Edit,
-        error_message: None,
-        status_message: None,
-        submitting: false,
-    }
-}
-
-#[tokio::test]
-async fn rules_edit_form_moves_focus_on_up_down() {
-    let mut app = App::new();
-    app.rules.edit_modal = Some(rule_edit_modal());
-
-    let focused = |a: &App| a.rules.edit_modal.as_ref().unwrap().focus;
-    let start = focused(&app);
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Down), &poller(), cfg()).await;
-    let after_down = focused(&app);
-    assert_ne!(
-        after_down, start,
-        "Down must move focus in the Rules edit form"
-    );
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Up), &poller(), cfg()).await;
-    assert_eq!(focused(&app), start, "Up must move focus back");
-}
-
-/// §4.65 UX3 (§3.6): D7′ said Save is deliberately not a Tab target
-/// — operators kept tripping over it anyway. This is the extension,
-/// not a reversal: Tab now cycles all the way through Save.
-#[tokio::test]
-async fn rules_edit_form_tab_cycle_reaches_save() {
-    let mut app = App::new();
-    app.rules.edit_modal = Some(rule_edit_modal());
-    let focused = |a: &App| a.rules.edit_modal.as_ref().unwrap().focus;
-    assert_eq!(focused(&app), RuleEditFocus::Action);
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Tab), &poller(), cfg()).await;
-    assert_eq!(focused(&app), RuleEditFocus::Scope);
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Tab), &poller(), cfg()).await;
-    assert_eq!(focused(&app), RuleEditFocus::DeleteButton);
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Tab), &poller(), cfg()).await;
-    assert_eq!(
-        focused(&app),
-        RuleEditFocus::SaveButton,
-        "Tab must reach Save — the operator's actual complaint"
-    );
-
-    // Wraps back to the top, same as every other focus ring.
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Tab), &poller(), cfg()).await;
-    assert_eq!(focused(&app), RuleEditFocus::Action);
-}
-
-/// Enter on the focused Save button must reach the same commit path
-/// as `Ctrl+S` — D7′ extended, not replaced. `poller()`/`cfg()` point
-/// at sockets/paths that cannot exist (see the module doc above), so
-/// both routes deterministically land on `submit_rule_edit_modal`'s
-/// `Err` arm — the "save failed" message is the proof the handler
-/// was actually reached, not that it succeeded. Verified by mutation:
-/// reverting the `KeyCode::Enter if focus == SaveButton` arm to the
-/// old catch-all makes this test fail (no error_message appears,
-/// because Enter on Save becomes a no-op again).
-#[tokio::test]
-async fn rules_edit_form_save_button_enter_takes_the_same_path_as_ctrl_s() {
-    let mut app = App::new();
-    let mut modal = rule_edit_modal();
-    modal.focus = RuleEditFocus::SaveButton;
-    app.rules.edit_modal = Some(modal);
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Enter), &poller(), cfg()).await;
-
-    let after_enter = app
-        .rules
-        .edit_modal
-        .clone()
-        .expect("modal stays open on error");
-    assert!(
-        after_enter
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .starts_with("save failed"),
-        "Enter on Save must reach submit_rule_edit_modal, same as Ctrl+s; got: {:?}",
-        after_enter.error_message
-    );
-}
-
-/// D7′ itself must survive the extension: `Ctrl+S` still commits
-/// from every focus, including from the newly Tab-reachable Save
-/// button and from a field that isn't Save at all.
-#[tokio::test]
-async fn rules_edit_form_ctrl_s_still_commits_from_anywhere() {
-    for focus in [
-        RuleEditFocus::Action,
-        RuleEditFocus::Scope,
-        RuleEditFocus::DeleteButton,
-        RuleEditFocus::SaveButton,
-    ] {
-        let mut app = App::new();
-        let mut modal = rule_edit_modal();
-        modal.focus = focus;
-        app.rules.edit_modal = Some(modal);
-
-        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-        handle_rules_edit_modal_key(&mut app, ctrl_s, &poller(), cfg()).await;
-
-        let after = app
-            .rules
-            .edit_modal
-            .clone()
-            .expect("modal stays open on error");
-        assert!(
-            after
-                .error_message
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with("save failed"),
-            "Ctrl+s must still commit from {focus:?}; got: {:?}",
-            after.error_message
-        );
-    }
-}
-
 #[tokio::test]
 async fn lists_edit_form_moves_focus_on_up_down() {
     let mut app = App::new();
@@ -416,20 +319,6 @@ async fn lists_edit_form_moves_focus_on_up_down() {
 // hold a stale verdict on.
 
 #[tokio::test]
-async fn rules_edit_form_keeps_tab_and_backtab() {
-    let mut app = App::new();
-    app.rules.edit_modal = Some(rule_edit_modal());
-    let focused = |a: &App| a.rules.edit_modal.as_ref().unwrap().focus;
-    let start = focused(&app);
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Tab), &poller(), cfg()).await;
-    assert_ne!(focused(&app), start, "Tab must still move focus forward");
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::BackTab), &poller(), cfg()).await;
-    assert_eq!(focused(&app), start, "BackTab must still move focus back");
-}
-
-#[tokio::test]
 async fn lists_edit_form_keeps_tab_and_backtab() {
     let mut app = App::new();
     app.lists.edit_modal = Some(tabs::lists::build_add_modal());
@@ -444,59 +333,6 @@ async fn lists_edit_form_keeps_tab_and_backtab() {
 }
 
 // ── value cycling relocated onto Left/Right ──────────────────────
-
-#[tokio::test]
-async fn rules_edit_form_cycles_action_on_left_right() {
-    let mut app = App::new();
-    app.rules.edit_modal = Some(rule_edit_modal()); // focus = Action
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Right), &poller(), cfg()).await;
-    assert!(
-        matches!(
-            app.rules.edit_modal.as_ref().unwrap().current_action,
-            RuleAction::Allow
-        ),
-        "Right on Action must flip Block -> Allow"
-    );
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Left), &poller(), cfg()).await;
-    assert!(
-        matches!(
-            app.rules.edit_modal.as_ref().unwrap().current_action,
-            RuleAction::Block
-        ),
-        "Left on Action must flip back"
-    );
-}
-
-#[tokio::test]
-async fn rules_edit_form_cycles_scope_on_left_right() {
-    let mut app = App::new();
-    let mut modal = rule_edit_modal();
-    modal.focus = RuleEditFocus::Scope;
-    app.rules.edit_modal = Some(modal);
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Right), &poller(), cfg()).await;
-    let after_right = app
-        .rules
-        .edit_modal
-        .as_ref()
-        .unwrap()
-        .current_scope_choice
-        .clone();
-    assert_ne!(
-        after_right,
-        ScopeChoice::Default,
-        "Right on Scope must advance the picker"
-    );
-
-    handle_rules_edit_modal_key(&mut app, k(KeyCode::Left), &poller(), cfg()).await;
-    assert_eq!(
-        app.rules.edit_modal.as_ref().unwrap().current_scope_choice,
-        ScopeChoice::Default,
-        "Left on Scope must walk back"
-    );
-}
 
 #[tokio::test]
 async fn lists_edit_form_cycles_nature_on_left_right() {

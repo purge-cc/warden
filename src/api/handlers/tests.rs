@@ -2270,27 +2270,23 @@ fn the_config_write_lock_has_exactly_one_taker() {
 fn every_config_writing_handler_goes_through_mutate_config() {
     let seats = [
         concat!("edit_master_lists", "_sources("),
-        concat!("rules::add", "_inner("),
-        concat!("rules::remove", "_inner("),
         concat!("write_value", "_validated("),
     ];
     let split = concat!("\npub async ", "fn ");
-    let body = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/handlers.rs"),
-    )
-    .expect("handlers.rs readable");
-
-    // Chunk 0 is everything before the first handler — the private
-    // helpers that own the write seats themselves.
-    let chunks: Vec<&str> = body.split(split).skip(1).collect();
-    let writers: Vec<&&str> = chunks
+    let bodies: Vec<String> = api_source_files()
         .iter()
+        .map(|path| std::fs::read_to_string(path).expect("api source readable"))
+        .collect();
+
+    // Chunk 0 of a file is everything before its first handler — the
+    // private helpers that own the write seats themselves.
+    let writers: Vec<&str> = bodies
+        .iter()
+        .flat_map(|body| body.split(split).skip(1))
         .filter(|chunk| seats.iter().any(|seat| chunk.contains(seat)))
         .collect();
     // A scan that matches nothing passes vacuously. Deliberately not a
-    // count of handlers: if this file is split and the mutating
-    // endpoints move out, the scan has to follow them, and going red
-    // here is how that gets noticed.
+    // count of handlers.
     assert!(
         !writers.is_empty(),
         "no config-writing handler found — the scan no longer covers them"

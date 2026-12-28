@@ -384,7 +384,7 @@ impl ListPolicy {
     /// Exists for callers that must stamp several shards with one id. Taking
     /// the id per shard instead was a real defect for the ~2 minutes it
     /// existed: `swap_blocklist(Default::default())` is a production path
-    /// (`cli/commands/start.rs`, the operator removed every list source), and
+    /// (`cli/commands/start/reload.rs`, the operator removed every list source), and
     /// it would have left [`FilterEngine::filter_gen_ids`] reporting 16
     /// different generations for one coherent clear — indistinguishable from
     /// a genuinely torn install.
@@ -479,12 +479,6 @@ impl ListPolicy {
             .get(profile)
             .copied()
             .unwrap_or(self.fallback)
-    }
-
-    /// Direction from each list's own `base`, before per-profile overrides.
-    #[must_use]
-    pub const fn base_masks(&self) -> ProfileMasks {
-        self.base
     }
 
     /// Identity of the publish that minted this policy; `0` for
@@ -1642,10 +1636,7 @@ impl FilterEngine {
     /// Dashboard v2 `block_list_bit` shape. Multi-list attribution
     /// requires a new variant, not a wider `List(u8)` payload.
     ///
-    /// Used by the CNAME walker (`cname::walk_response`) to attribute a
-    /// chain block (the query log list bit) in a single pass — replacing the
-    /// previous second pass via `cname::attribute_block_source` that
-    /// re-walked the same domain after `evaluate` had already decided.
+    /// Tests and benchmarks only; queries use `evaluate_active_operator_policy`.
     /// One walk on the block path; attribution is authoritative, not
     /// heuristic (no defensive fallback).
     ///
@@ -2060,18 +2051,10 @@ impl FilterEngine {
         self.walk_membership(domain, |eng, key| eng.probe_shard(key, profile))
     }
 
-    /// Typed result of the downloaded-list layer for a resolved profile.
-    /// Operator Custom Lists are deliberately absent: their compiled rules
-    /// are evaluated by `CompiledProfile`; this method preserves only the
-    /// existing subscription/direction projection for external lists.
-    #[inline(always)]
-    pub fn external_matches(&self, domain: &str, profile: &ResolvedProfile) -> ExternalMatches {
-        self.external_matches_attributed(domain, profile).0
-    }
-
-    /// Same typed external result plus the historical downloaded-list block
-    /// attribution.  Custom List attribution is emitted by the compiled-rule
-    /// evaluator, never here.
+    /// Typed result of the downloaded-list layer for a resolved profile, plus
+    /// the historical downloaded-list block attribution. Operator Custom
+    /// Lists are deliberately absent: their compiled rules are evaluated by
+    /// `CompiledProfile`, which emits their attribution, never this method.
     #[inline(always)]
     pub fn external_matches_attributed(
         &self,
@@ -2144,7 +2127,7 @@ impl FilterEngine {
     /// published generation never agreed to, which is exactly the state a
     /// stale positional mask used to be able to reach in production.
     ///
-    /// The split is taken from each shard's own [`ListPolicy::base_masks`],
+    /// The split is taken from each shard's own [`ListPolicy::base`],
     /// per shard, so this reproduces the old `allow_mask & list_bitmask` /
     /// `block_mask & list_bitmask` arithmetic exactly — including the
     /// deliberate cross-shard independence of [`Self::probe_shard`].
@@ -2241,12 +2224,7 @@ pub(crate) fn rule_pattern_label(pattern: &RulePattern) -> CompactString {
 
 /// Check if a domain (or any of its parent domains) matches a set.
 /// Same subdomain walk as `list_membership` but against a `HashSet`.
-///
-/// `pub(crate)` so the per-device overlay layer
-/// (`crate::profiles::resolver::overlay_decision_for`) can run the same
-/// subdomain-walk semantics against `DeviceOverlay.allow` /
-/// `DeviceOverlay.deny` without duplicating the byte-scan loop.
-/// Zero-allocation, two probes per query against the overlay sets.
+/// Zero-allocation.
 ///
 /// `domain` must be lowercase ASCII; see the module-level lowercase invariant.
 pub(crate) fn domain_matches_set(domain: &str, set: &HashSet<CompactString, RandomState>) -> bool {

@@ -1,0 +1,66 @@
+[
+  {
+    "type": "status",
+    "pid": 1,
+    "listen": "127.0.0.1:15353",
+    "upstream_mode": "plain",
+    "upstream_count": 1,
+    "domain_count": 12,
+    "cache_entries": 0,
+    "list_count": 1,
+    "uptime_secs": 1,
+    "lists_active": 1,
+    "lists_loaded": 1,
+    "lists_total": 1,
+    "lists_cycle": {
+      "seq": 1,
+      "outcome": "installed",
+      "served_state": "complete"
+    },
+    "health": {
+      "level": "ok",
+      "reasons": []
+    },
+    "tracking_enabled": true,
+    "version": "1.2.3",
+    "upstream_servers": [
+      {
+        "kind": "plain",
+        "address": "192.0.2.1:53"
+      }
+    ],
+    "query_log_drops": {
+      "channel_full": 2,
+      "flush_open_errors": 3,
+      "flush_write_errors": 4
+    }
+  },
+  {
+    "type": "tracking_stats",
+    "queries_total": 101,
+    "blocked_total": 21,
+    "blocked_pct": 20.0,
+    "cache_hit_rate": 85.5,
+    "queries_failed": 3,
+    "refused_security_total": 1,
+    "uptime_secs": 1,
+    "prefetch_pool_size": 5,
+    "prefetch_promotions_total": 8,
+    "prefetch_demotions_total": 3,
+    "top_blocked": [
+      {
+        "domain": "ads.example",
+        "count": 12,
+        "count_24h": 9
+      },
+      {
+        "domain": "metrics.example",
+        "count": 8,
+        "count_24h": 5
+      }
+    ],
+    "top_queried": [],
+    "hourly": [],
+    "daily": []
+  }
+]

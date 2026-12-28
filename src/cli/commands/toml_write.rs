@@ -420,33 +420,11 @@ fn overwrite(target: &mut Table, key: &str, new_item: &Item) {
     }
 }
 
-/// Read `path`, apply `mutate` to it as a formatting-preserving
-/// document, and hand back the rendered text.
-///
-/// This is the seat the three master-table writers share (`token.rs`
-/// once, `cluster.rs` twice). Each previously carried its own
-/// parse-mutate-serialise block, and all three carried the same
-/// comment-destroying serialiser; one of them growing a fix that the
-/// other two did not is exactly how the four writers diverged in the
-/// first place.
-pub fn edit_document<F>(path: &std::path::Path, mutate: F) -> anyhow::Result<String>
-where
-    F: FnOnce(&mut DocumentMut) -> anyhow::Result<()>,
-{
-    let raw =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let mut doc = raw
-        .parse::<DocumentMut>()
-        .with_context(|| format!("cannot parse {} as TOML", path.display()))?;
-    mutate(&mut doc)?;
-    Ok(doc.to_string())
-}
-
 /// Convert a single [`toml::Value`] into a [`toml_edit::Item`] suitable
 /// for insertion into a document.
 ///
-/// The bridge for callers that already hold `toml::Value`s (the cluster
-/// field table is built as one) and only need to place them. Goes
+/// The bridge for callers that already hold `toml::Value`s and only need
+/// to place them. Goes
 /// through `toml_edit`'s serialiser for the same reason [`to_document`]
 /// does: a hand-written type match is a list of TOML types someone has
 /// to keep complete.

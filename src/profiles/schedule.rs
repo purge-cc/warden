@@ -4,6 +4,7 @@
 //! by the background profile-rebuild task. The DNS hot path never touches
 //! this module.
 
+use crate::config::schema::schedule::{parse_days, parse_hours};
 use crate::config::settings::ScheduleConfig;
 
 /// Parsed, validated schedule ready for matching.
@@ -232,55 +233,6 @@ fn convert_libc_tm_components(
             0
         });
     (weekday_iso, hour, minute)
-}
-
-/// Parse day specifications into a bitmask (bit 0=Mon .. bit 6=Sun).
-fn parse_days(specs: &[String]) -> Option<u8> {
-    let mut mask: u8 = 0;
-    for spec in specs {
-        match spec.to_ascii_lowercase().as_str() {
-            "mon" => mask |= 1 << 0,
-            "tue" => mask |= 1 << 1,
-            "wed" => mask |= 1 << 2,
-            "thu" => mask |= 1 << 3,
-            "fri" => mask |= 1 << 4,
-            "sat" => mask |= 1 << 5,
-            "sun" => mask |= 1 << 6,
-            "weekdays" => mask |= 0b0011111, // Mon-Fri
-            "weekends" => mask |= 0b1100000, // Sat-Sun
-            "all" => mask |= 0b1111111,
-            _ => return None,
-        }
-    }
-    if mask == 0 {
-        return None;
-    }
-    Some(mask)
-}
-
-/// Parse "HH:MM-HH:MM" into (start_h, start_m, end_h, end_m).
-fn parse_hours(hours: &str) -> Option<(u8, u8, u8, u8)> {
-    let parts: Vec<&str> = hours.split('-').collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    let (sh, sm) = parse_time(parts[0])?;
-    let (eh, em) = parse_time(parts[1])?;
-    Some((sh, sm, eh, em))
-}
-
-/// Parse "HH:MM" into (hour, minute). Validates ranges.
-fn parse_time(s: &str) -> Option<(u8, u8)> {
-    let parts: Vec<&str> = s.trim().split(':').collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    let h: u8 = parts[0].parse().ok()?;
-    let m: u8 = parts[1].parse().ok()?;
-    if h > 23 || m > 59 {
-        return None;
-    }
-    Some((h, m))
 }
 
 /// Find the active schedule for a given client name at the current time.

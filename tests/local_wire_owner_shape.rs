@@ -44,9 +44,7 @@ use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseI
 use hickory_server::zone_handler::MessageResponse;
 
 use purge_warden::config::schema::{ConfigV1, Device, Id, Profile, TARGET_SCHEMA_VERSION_V5};
-use purge_warden::config::settings::{
-    CacheConfig, LocalDnsConfig, LocalDnsRecord, LocalDnsRecordType,
-};
+use purge_warden::config::settings::{CacheConfig, LocalDnsRecord, LocalDnsRecordType};
 use purge_warden::dns::cache::DnsCache;
 use purge_warden::dns::edns::EdnsClientSubnet;
 use purge_warden::dns::error::DnsError;
@@ -204,28 +202,38 @@ fn request_for(qname: &str, record_type: RecordType) -> Request {
     Request::from_bytes(bytes, src, Protocol::Udp).unwrap()
 }
 
-/// A resolver mapping `CLIENT_IP` to a profile carrying `records` as its
-/// profile-scoped `local_records` (DM4).
-fn resolver_with(records: Vec<LocalDnsRecord>) -> Arc<ProfileResolver> {
-    let profile = Profile {
-        display_name: "demo".into(),
-        local_records: records,
-        ..Default::default()
-    };
+/// A config that maps `CLIENT_IP` to `client_profile`, or to no profile at
+/// all. Each profile record names the profile that holds it (DM4).
+fn config_with(
+    client_profile: Option<&str>,
+    profile_records: Vec<(&str, LocalDnsRecord)>,
+    global_records: Vec<LocalDnsRecord>,
+) -> ConfigV1 {
     let mut config = ConfigV1 {
         schema_version: TARGET_SCHEMA_VERSION_V5,
         ..Default::default()
     };
     config.server.allow_from = vec!["10.0.0.0/8".into()];
-    config.server.default_profile = Some(Id::new("demo").unwrap());
-    config.profiles.insert("demo".to_string(), profile);
+    config.server.default_profile = client_profile.map(|id| Id::new(id).unwrap());
+    config.local_dns.records = global_records;
+    for id in ["demo", "guests"] {
+        let profile = Profile {
+            display_name: id.into(),
+            ..Default::default()
+        };
+        config.profiles.insert(id.to_string(), profile);
+    }
+    for (id, record) in profile_records {
+        let profile = config.profiles.get_mut(id).unwrap();
+        profile.local_records.push(record);
+    }
     config.devices.push(Device {
         id: Id::new("test-dev").unwrap(),
         display_name: "test".into(),
         ip: Some(IpAddr::V4(CLIENT_IP)),
         mac: None,
         mac_aliases: vec![],
-        profile: Some(Id::new("demo").unwrap()),
+        profile: client_profile.map(|id| Id::new(id).unwrap()),
         groups: vec![],
         owner: None,
         device_type: None,
@@ -238,6 +246,11 @@ fn resolver_with(records: Vec<LocalDnsRecord>) -> Arc<ProfileResolver> {
         network_name: None,
         network_name_wildcard: false,
     });
+    config
+}
+
+/// The compiled operator rules of `config`: one empty policy per profile.
+fn rules_for(config: &ConfigV1) -> Arc<CompiledOperatorRules> {
     let mounts: Vec<_> = config
         .profiles
         .keys()
@@ -249,35 +262,29 @@ fn resolver_with(records: Vec<LocalDnsRecord>) -> Arc<ProfileResolver> {
         .collect();
     let limits = RuleCompileLimits::default();
     let admission = CompileAdmission::new(limits.max_compiled_bytes_total, 1).unwrap();
-    let rules = CompiledOperatorRules::compile(&[], &mounts, limits, &admission).unwrap();
+    Arc::new(CompiledOperatorRules::compile(&[], &mounts, limits, &admission).unwrap())
+}
+
+fn resolver_for(config: &ConfigV1) -> Arc<ProfileResolver> {
     Arc::new(ProfileResolver::build_with_operator_rules(
-        &config,
-        Arc::new(rules),
+        config,
+        rules_for(config),
     ))
 }
 
-/// Build a handler with the two local-DNS tables wired independently, so each
-/// `send_local` call site can be driven in isolation (`handler.rs:983` for the
-/// profile scope, `handler.rs:1016` for the global one).
-fn handler_with(
-    profile_records: Vec<LocalDnsRecord>,
-    global_records: Vec<LocalDnsRecord>,
+fn handler_for(
+    resolver: Option<Arc<ProfileResolver>>,
+    own_table: Option<Arc<LocalRecords>>,
     upstream: Arc<TrapUpstream>,
 ) -> ForwardHandler {
-    let global = LocalRecords::build(&LocalDnsConfig {
-        ttl_secs: 3600,
-        dynamic_ttl_secs: 30,
-        nodata_for_missing_types: true,
-        records: global_records,
-    });
     ForwardHandler::new(
         upstream,
         Arc::new(FilterEngine::new()),
         DnsCache::new(&CacheConfig::default()),
-        Some(resolver_with(profile_records)),
+        resolver,
         None,
         None,
-        Some(Arc::new(global)),
+        own_table,
         None,
         None, // allow_from: accept every source
         60,
@@ -285,6 +292,19 @@ fn handler_with(
         0.0,
         16,
     )
+}
+
+/// Build a handler with the two local-DNS tables filled independently, so each
+/// `send_local` call site can be driven in isolation (`handler.rs:983` for the
+/// profile scope, `handler.rs:1016` for the global one).
+fn handler_with(
+    profile_records: Vec<LocalDnsRecord>,
+    global_records: Vec<LocalDnsRecord>,
+    upstream: Arc<TrapUpstream>,
+) -> ForwardHandler {
+    let profile_records = profile_records.into_iter().map(|r| ("demo", r)).collect();
+    let config = config_with(Some("demo"), profile_records, global_records);
+    handler_for(Some(resolver_for(&config)), None, upstream)
 }
 
 /// Drive one query end-to-end and return the parsed response.
@@ -683,4 +703,249 @@ async fn profile_scope_shadows_the_global_table_on_the_wire() {
         "profile-scoped local_records must shadow the global local_dns table"
     );
     assert_eq!(&response.answers[0].name, &name(NAS));
+}
+
+// ── which table answers ─────────────────────────────────────────────────────
+
+/// Without a resolver there is no shared snapshot, so the handler reads the
+/// table it was given.
+#[tokio::test]
+async fn a_handler_without_a_resolver_answers_from_its_own_table() {
+    let upstream = Arc::new(TrapUpstream::new());
+    let config = config_with(None, vec![], vec![nas_a(NAS_IP_GLOBAL)]);
+    let own_table = Arc::new(LocalRecords::build(&config.local_dns));
+    let handler = handler_for(None, Some(own_table), upstream.clone());
+
+    let response = query(&handler, "nas.home.", RecordType::A).await;
+
+    assert_served_locally(&response, &upstream, NAS);
+    assert_eq!(nas_address(&response), NAS_IP_GLOBAL);
+}
+
+#[tokio::test]
+async fn a_name_in_no_table_goes_upstream_once() {
+    let upstream = Arc::new(TrapUpstream::new());
+    let handler = handler_with(
+        vec![nas_a(NAS_IP_PROFILE)],
+        vec![nas_a(NAS_IP_GLOBAL)],
+        upstream.clone(),
+    );
+
+    query(&handler, "printer.home.", RecordType::A).await;
+
+    assert_eq!(upstream.calls(), 1);
+    assert_eq!(upstream.last_query_name().as_deref(), Some("printer.home."));
+}
+
+// ── one reload changes both tables at once ──────────────────────────────────
+
+const NAS_IP_GUESTS: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 52);
+
+fn nas_a(ip: Ipv4Addr) -> LocalDnsRecord {
+    rec(NAS, LocalDnsRecordType::A, &ip.to_string(), false)
+}
+
+/// The address in a one-record answer for [`NAS`].
+fn nas_address(response: &Message) -> IpAddr {
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(response.answers.len(), 1, "{:?}", response.answers);
+    assert_eq!(&response.answers[0].name, &name(NAS));
+    match &response.answers[0].data {
+        RData::A(A(ip)) => IpAddr::V4(*ip),
+        RData::AAAA(AAAA(ip)) => IpAddr::V6(*ip),
+        other => panic!("expected an address record, got {other:?}"),
+    }
+}
+
+/// The TTL of a NODATA answer, which comes from its SOA.
+fn nodata_ttl(response: &Message) -> u32 {
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(response.answers.is_empty(), "{:?}", response.answers);
+    assert_eq!(response.authorities.len(), 1, "NODATA carries the SOA");
+    response.authorities[0].ttl
+}
+
+/// Ask for [`NAS`] three times: before a reload from `old` to `new`, after a
+/// swap of the handler's own table only, and after the resolver swap. Each
+/// answer comes with the number of upstream calls so far.
+///
+/// The second step is the gap that two separate swaps would leave. A value
+/// outside the resolver must not change an answer there.
+async fn ask_across_a_reload(
+    old: &ConfigV1,
+    new: &ConfigV1,
+    record_type: RecordType,
+) -> [(Message, usize); 3] {
+    let upstream = Arc::new(TrapUpstream::new());
+    let resolver = resolver_for(old);
+    let own_table = Arc::new(LocalRecords::build(&old.local_dns));
+    let handler = handler_for(
+        Some(resolver.clone()),
+        Some(own_table.clone()),
+        upstream.clone(),
+    );
+    let ask = || async {
+        let response = query(&handler, "nas.home.", record_type).await;
+        (response, upstream.calls())
+    };
+
+    let before = ask().await;
+    own_table.swap(&new.local_dns);
+    let between = ask().await;
+    resolver.swap_with_operator_rules_and_policy_identity(
+        new,
+        rules_for(new),
+        resolver.active_policy_identity(),
+    );
+    [before, between, ask().await]
+}
+
+/// The old address until the resolver swap, then the new one, and no query
+/// upstream.
+async fn assert_moves(
+    old: ConfigV1,
+    new: ConfigV1,
+    record_type: RecordType,
+    [old_ip, new_ip]: [IpAddr; 2],
+) {
+    let steps = ask_across_a_reload(&old, &new, record_type).await;
+    assert_eq!(
+        steps.each_ref().map(|(_, calls)| *calls),
+        [0, 0, 0],
+        "the name of a local device went upstream"
+    );
+    assert_eq!(
+        steps.each_ref().map(|(response, _)| nas_address(response)),
+        [old_ip, old_ip, new_ip]
+    );
+}
+
+#[tokio::test]
+async fn a_reload_moves_a_global_name_to_a_profile() {
+    assert_moves(
+        config_with(Some("demo"), vec![], vec![nas_a(NAS_IP_GLOBAL)]),
+        config_with(Some("demo"), vec![("demo", nas_a(NAS_IP_PROFILE))], vec![]),
+        RecordType::A,
+        [NAS_IP_GLOBAL.into(), NAS_IP_PROFILE.into()],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_reload_moves_a_profile_name_to_the_global_table() {
+    assert_moves(
+        config_with(Some("demo"), vec![("demo", nas_a(NAS_IP_PROFILE))], vec![]),
+        config_with(Some("demo"), vec![], vec![nas_a(NAS_IP_GLOBAL)]),
+        RecordType::A,
+        [NAS_IP_PROFILE.into(), NAS_IP_GLOBAL.into()],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_reload_moves_an_aaaa_name() {
+    let nas_aaaa = |ip: &str| rec(NAS, LocalDnsRecordType::AAAA, ip, false);
+    assert_moves(
+        config_with(Some("demo"), vec![], vec![nas_aaaa("fd00::1")]),
+        config_with(Some("demo"), vec![("demo", nas_aaaa("fd00::2"))], vec![]),
+        RecordType::AAAA,
+        [V6.into(), "fd00::2".parse().unwrap()],
+    )
+    .await;
+}
+
+/// The client changes its profile in the same edit. The new profile and the
+/// old one hold different addresses, so the answer names the table.
+#[tokio::test]
+async fn a_reload_moves_a_name_and_puts_the_client_on_another_profile() {
+    let moved = vec![
+        ("demo", nas_a(NAS_IP_PROFILE)),
+        ("guests", nas_a(NAS_IP_GUESTS)),
+    ];
+    assert_moves(
+        config_with(Some("demo"), vec![], vec![nas_a(NAS_IP_GLOBAL)]),
+        config_with(Some("guests"), moved, vec![]),
+        RecordType::A,
+        [NAS_IP_GLOBAL.into(), NAS_IP_GUESTS.into()],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_reload_moves_a_name_and_gives_the_client_its_first_profile() {
+    assert_moves(
+        config_with(None, vec![], vec![nas_a(NAS_IP_GLOBAL)]),
+        config_with(Some("demo"), vec![("demo", nas_a(NAS_IP_PROFILE))], vec![]),
+        RecordType::A,
+        [NAS_IP_GLOBAL.into(), NAS_IP_PROFILE.into()],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_reload_moves_a_name_and_takes_the_client_off_its_profile() {
+    assert_moves(
+        config_with(Some("demo"), vec![("demo", nas_a(NAS_IP_PROFILE))], vec![]),
+        config_with(None, vec![], vec![nas_a(NAS_IP_GLOBAL)]),
+        RecordType::A,
+        [NAS_IP_PROFILE.into(), NAS_IP_GLOBAL.into()],
+    )
+    .await;
+}
+
+/// The `network_name` of a device is the third place for a local name. A client
+/// without a profile gets these answers too.
+#[tokio::test]
+async fn a_reload_moves_a_device_name_to_the_global_table() {
+    for client_profile in [Some("demo"), None] {
+        let mut old = config_with(client_profile, vec![], vec![]);
+        old.devices[0].network_name = Some(NAS.into());
+        assert_moves(
+            old,
+            config_with(client_profile, vec![], vec![nas_a(NAS_IP_GLOBAL)]),
+            RecordType::A,
+            [CLIENT_IP.into(), NAS_IP_GLOBAL.into()],
+        )
+        .await;
+    }
+}
+
+/// The edit moves a device name to an AAAA record and turns NODATA off. Both
+/// configs answer AAAA locally, but the old device with the new flag would send
+/// the query upstream.
+#[tokio::test]
+async fn a_reload_moves_a_device_name_to_an_aaaa_record_and_turns_nodata_off() {
+    for client_profile in [Some("demo"), None] {
+        let mut old = config_with(client_profile, vec![], vec![]);
+        old.devices[0].network_name = Some(NAS.into());
+        old.local_dns.dynamic_ttl_secs = 77;
+        let record = rec(NAS, LocalDnsRecordType::AAAA, &V6.to_string(), false);
+        let mut new = config_with(client_profile, vec![], vec![record]);
+        new.local_dns.nodata_for_missing_types = false;
+        new.local_dns.dynamic_ttl_secs = 300;
+
+        let steps = ask_across_a_reload(&old, &new, RecordType::AAAA).await;
+
+        assert_eq!(steps.each_ref().map(|(_, calls)| *calls), [0, 0, 0]);
+        let [(before, _), (between, _), (after, _)] = &steps;
+        assert_eq!([before, between].map(nodata_ttl), [77, 77]);
+        assert_eq!(nas_address(after), IpAddr::V6(V6));
+    }
+}
+
+/// The global table answers NODATA for a type it does not hold. A profile never
+/// does: it lets the query through, so only the new policy may send it upstream.
+#[tokio::test]
+async fn a_reload_keeps_nodata_for_a_moved_name_until_the_profile_holds_it() {
+    let steps = ask_across_a_reload(
+        &config_with(Some("demo"), vec![], vec![nas_a(NAS_IP_GLOBAL)]),
+        &config_with(Some("demo"), vec![("demo", nas_a(NAS_IP_PROFILE))], vec![]),
+        RecordType::AAAA,
+    )
+    .await;
+
+    assert_eq!(steps.each_ref().map(|(_, calls)| *calls), [0, 0, 1]);
+    for (response, _) in &steps[..2] {
+        nodata_ttl(response);
+    }
 }

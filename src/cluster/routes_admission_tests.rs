@@ -1179,3 +1179,110 @@ async fn a_heartbeat_without_a_published_corpus_is_acknowledged_and_named() {
         "{named:?}"
     );
 }
+
+/// The offered endpoint must carry the peer's own address, compared in the
+/// folded form. A dual-stack listener shows an IPv4 peer as
+/// `::ffff:a.b.c.d`; the old IPv4-compatible `::a.b.c.d` is another address.
+/// An accepted address goes on to the membership lookup, which refuses this
+/// unknown node with 503, so 400 is the refusal at the address check alone.
+#[tokio::test]
+async fn a_management_offer_is_compared_with_the_peer_address_folded() {
+    let primary = Primary::new();
+    let answer = |peer: &str, endpoint: &str| {
+        let state = primary.state.clone();
+        let offer = ManagementOffer {
+            endpoint: endpoint.parse().unwrap(),
+            fingerprint: "b".repeat(64),
+            incoming_credential: SecretString("wrong".into()),
+        };
+        let peer: SocketAddr = peer.parse().unwrap();
+        async move {
+            super::management_capability(
+                State(state),
+                ConnectInfo(peer),
+                Some(Extension(AuthenticatedNode {
+                    node_id: membership::random_id(),
+                })),
+                Json(ManagementCapabilityRequest { offer }),
+            )
+            .await
+            .status()
+        }
+    };
+    assert_eq!(
+        answer("[::ffff:192.0.2.7]:40000", "192.0.2.7:8053").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a mapped peer is the IPv4 address it carries"
+    );
+    assert_eq!(
+        answer("[2001:db8::7]:40000", "[2001:db8::7]:8053").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a plain IPv6 peer is compared as written"
+    );
+    assert_eq!(
+        answer("[::192.0.2.7]:40000", "192.0.2.7:8053").await,
+        StatusCode::BAD_REQUEST,
+        "an IPv4-compatible peer is not the IPv4 address"
+    );
+    assert_eq!(
+        answer("192.0.2.7:40000", "192.0.2.8:8053").await,
+        StatusCode::BAD_REQUEST,
+        "another address is refused"
+    );
+}
+
+/// A primary with no membership keeps each peer under its own address, and a
+/// dual-stack listener shows an IPv4 peer as `::ffff:a.b.c.d`. The peer is
+/// stored as the IPv4 address, or it appears under a second address once it
+/// connects over IPv4.
+#[tokio::test]
+async fn a_heartbeat_without_a_node_identity_is_recorded_under_the_folded_address() {
+    let directory = tempfile::tempdir().unwrap();
+    let master = directory.path().join("config.toml");
+    std::fs::write(
+        &master,
+        "schema_version=5\n[server]\ndefault_profile='home'\n[profiles.home]\ndisplay_name='Home'\n[upstream]\nservers=['192.0.2.1:53']\n",
+    )
+    .unwrap();
+    let cluster = ClusterState::new(ClusterRole::Primary, 1, String::new(), Vec::new());
+    let snapshot = crate::cluster::state::tests::snapshot(&master);
+    cluster
+        .update_policy(&acquire_for_migration(&master).unwrap(), snapshot)
+        .unwrap();
+    let policy = cluster.policy();
+    let manifest = policy.manifest.as_deref().unwrap();
+    let beat = HeartbeatV2Request {
+        artifact_format: manifest.artifact_format,
+        schema_version: manifest.schema_version,
+        operator_rule_grammar: manifest.operator_rule_grammar.clone(),
+        compiled_cost_version: manifest.compiled_cost_version,
+        node_name: None,
+        stats: ClusterStats::default(),
+        persisted: Some(crate::cluster::dto::ArtifactIdentity::from(manifest)),
+        active: None,
+        persisted_corpus: None,
+        active_corpus: None,
+    };
+    let state = Arc::into_inner(crate::api::handlers::tests::test_state_with_stats()).unwrap();
+    let state = Arc::new(ApiState {
+        cluster: Some(Arc::new(cluster)),
+        config_path: master,
+        ..state
+    });
+
+    let response = super::heartbeat_v2(
+        State(state.clone()),
+        ConnectInfo("[::ffff:192.0.2.7]:40000".parse().unwrap()),
+        None,
+        Json(beat),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let peers = state
+        .cluster
+        .as_deref()
+        .unwrap()
+        .peer_acknowledgements(Instant::now(), Duration::from_secs(45));
+    let recorded: Vec<std::net::IpAddr> = peers.iter().map(|peer| peer.ip).collect();
+    assert_eq!(recorded, ["192.0.2.7".parse::<std::net::IpAddr>().unwrap()]);
+}

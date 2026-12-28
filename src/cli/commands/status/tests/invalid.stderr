@@ -1,0 +1,8 @@
+cannot load config {config} (1 error(s)):
+  - parse error: toml parse error: TOML parse error at line 1, column 20
+  |
+1 | schema_version = [
+  |                    ^
+invalid array
+expected `]`
+ at {config}:2

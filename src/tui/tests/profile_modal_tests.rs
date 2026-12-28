@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::schema::blocklist::BlocklistBase;
+use crate::tui::modal_form::inline_form_checks::{column_symbols, draw_inline, save_column};
 
 use crate::config::schema::BlocklistTrust;
 
@@ -2249,6 +2250,124 @@ fn a_focused_mount_row_keeps_its_marker_and_its_value() {
         row.contains(CUSTOM_LIST_MOUNTED),
         "and the value they wrap is whole: {row:?}"
     );
+}
+
+// ── Inline form: the cursor cell and the scrollbar column ─────────────
+//
+// The page hands the form the detail column: its x, y, width, height for a
+// terminal 108 or 160 columns wide, at 50 rows (the whole form fits, with the
+// Advanced section open) and at the 24-row minimum (it scrolls).
+
+/// An Add form with three lists, two custom lists and the Advanced section
+/// open, so that the last text field (the ECS IPv6 prefix) sits far down.
+fn inline_modal(focus: FormField) -> ProfileModal {
+    let mut modal = ProfileModal::open_add_full(mk_lists(), mk_custom_lists());
+    let form = modal.form_mut().unwrap();
+    form.id = "kids".into();
+    form.ecs_v6_input = "48".into();
+    form.advanced_expanded = true;
+    form.focused = focus;
+    modal
+}
+
+#[test]
+fn inline_form_that_fits_sets_the_cursor_and_draws_no_scrollbar() {
+    // Per terminal: the cursor after "kids" in the id field, the symbols of the
+    // last body column (the section rules reach it, no bar), the column where
+    // `Save` starts, and the cursor in a prefix value longer than its cell.
+    let mut got = Vec::new();
+    for (term, area, bar_x, rows, save_y) in [
+        ((108, 50), (44, 6, 64, 43), 105, 9..48, 47),
+        ((160, 50), (66, 6, 94, 43), 157, 9..48, 47),
+    ] {
+        let mut modal = inline_modal(FormField::Id);
+        let (buf, cursor) =
+            draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+        let column = column_symbols(&buf, bar_x, rows.start, rows.end);
+        let save = save_column(&buf, save_y);
+        let form = modal.form_mut().unwrap();
+        form.focused = FormField::EcsPrefixV6;
+        form.ecs_v6_input = "9".repeat(80);
+        let (_, long) = draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+        got.push((term, cursor, column, save, long));
+    }
+    assert_eq!(
+        got,
+        [
+            (
+                (108, 50),
+                Some((70, 12)),
+                " ─    ─     ─   ─      ─     ─         ".to_string(),
+                101,
+                Some((105, 29))
+            ),
+            (
+                (160, 50),
+                Some((92, 12)),
+                " ─    ─     ─   ─      ─     ─         ".to_string(),
+                153,
+                Some((157, 29))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn inline_form_that_scrolls_sets_the_cursor_and_draws_the_scrollbar() {
+    // Per terminal: the cursor after "48" in the ECS IPv6 prefix field (only
+    // visible once scrolled), the symbols of the last body column (one empty
+    // head row, the bar over the field rows, the tail rows: nothing else is
+    // drawn there), the column where `Save` starts (the rows are built one
+    // column narrower than when the form fits), and the cursor in a prefix
+    // value longer than its cell (it stops one cell earlier than when the form
+    // fits).
+    let mut got = Vec::new();
+    for (term, area, bar_x, rows, save_y) in [
+        ((108, 24), (44, 3, 64, 20), 105, 6..22, 21),
+        ((160, 24), (66, 3, 94, 20), 157, 6..22, 21),
+    ] {
+        let mut modal = inline_modal(FormField::EcsPrefixV6);
+        let (buf, cursor) =
+            draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+        let column = column_symbols(&buf, bar_x, rows.start, rows.end);
+        let save = save_column(&buf, save_y);
+        modal.form_mut().unwrap().ecs_v6_input = "9".repeat(80);
+        let (_, long) = draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+        got.push((term, cursor, column, save, long));
+    }
+    assert_eq!(
+        got,
+        [
+            (
+                (108, 24),
+                Some((68, 15)),
+                " │││██││││      ".to_string(),
+                100,
+                Some((104, 15))
+            ),
+            (
+                (160, 24),
+                Some((90, 15)),
+                " │││██││││      ".to_string(),
+                152,
+                Some((156, 15))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn inline_form_on_a_selector_sets_no_cursor() {
+    for (term, area) in [
+        ((108, 50), (44, 6, 64, 43)),
+        ((160, 50), (66, 6, 94, 43)),
+        ((108, 24), (44, 3, 64, 20)),
+        ((160, 24), (66, 3, 94, 20)),
+    ] {
+        let modal = inline_modal(FormField::BlockResponse);
+        let (_, cursor) = draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+        assert_eq!(cursor, None, "{term:?}: a selector has no text cursor");
+    }
 }
 
 #[test]

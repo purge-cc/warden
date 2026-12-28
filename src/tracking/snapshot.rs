@@ -2,8 +2,11 @@
 //!
 //! Write path: serialize stats → write temp file → atomic rename.
 //! Load path: read JSON → validate → merge into engine.
-//! Background task writes every `snapshot_interval_secs` (default 120s).
+//! Background task checks for changes every `snapshot_interval_secs` (default 120s).
 
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -111,6 +114,35 @@ fn zero_per_type() -> [u64; TYPE_BUCKET_COUNT] {
     [0; TYPE_BUCKET_COUNT]
 }
 
+// An idle tick can avoid both fsyncs. Compare with the file itself so deletion
+// or corruption triggers a repair without retaining device and domain data.
+fn snapshot_matches(path: &Path, json: &[u8]) -> std::io::Result<bool> {
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(false);
+    }
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = options.read(true).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != json.len() as u64 {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    if meta.nlink() != 1 {
+        return Ok(false);
+    }
+
+    let mut buf = [0; 8192];
+    for chunk in json.chunks(buf.len()) {
+        file.read_exact(&mut buf[..chunk.len()])?;
+        if chunk != &buf[..chunk.len()] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl StatsSnapshot {
     /// Capture current engine state into a snapshot.
     pub fn capture(engine: &StatsEngine) -> Self {
@@ -164,13 +196,25 @@ impl StatsSnapshot {
     /// primitive `lists/{manager,status}.rs` route through, so the
     /// atomicity guarantee is consistent across modules.
     pub fn write_to_file(&self, path: &Path) -> anyhow::Result<()> {
-        let json = serde_json::to_string_pretty(self)?;
+        self.persist(path, None).map(|_| ())
+    }
+
+    fn persist(&self, path: &Path, previous_queries: Option<u64>) -> anyhow::Result<bool> {
+        let json = serde_json::to_vec_pretty(self)?;
+        // Query traffic always changes the JSON. Even with no new queries,
+        // counters, device baselines and rolling windows can still change.
+        if previous_queries == Some(self.total_queries)
+            && snapshot_matches(path, &json).unwrap_or(false)
+        {
+            return Ok(false);
+        }
         crate::config::atomic_write::hardened_atomic_write(
             path,
-            json.as_bytes(),
+            &json,
             crate::config::atomic_write::AtomicWriteOpts::default(),
         )
-        .map_err(|e| anyhow::anyhow!("{e}"))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(true)
     }
 
     /// Load snapshot from a JSON file. Returns None if file doesn't exist.
@@ -288,15 +332,19 @@ pub fn spawn_snapshot_task(
         // prefetch_worker).
         let mut ticker = tokio::time::interval(interval.max(Duration::from_secs(1)));
         ticker.tick().await; // skip first immediate tick
+        let mut previous_queries = None;
         loop {
             ticker.tick().await;
-            // `capture` walks the device shards and `write_to_file` fsyncs
+            // `capture` walks the device shards and a changed snapshot fsyncs
             // the temp file + parent dir; on SD-class storage that fsync can
             // block tens-to-hundreds of ms. Run it on the blocking pool so
             // it never stalls a tokio worker that may be polling a DNS
             // future (a thread parked in fsync can't be work-stolen).
             let engine_c = Arc::clone(&engine);
             let path_c = path.clone();
+            // A failed directory fsync can leave matching bytes after
+            // rename. Any error must force a fresh write on the next tick.
+            let last_queries = previous_queries.take();
             let result = tokio::task::spawn_blocking(move || {
                 // Seed each device's "today" baseline to the current UTC
                 // day *before* capturing, so the anchor exists near real
@@ -310,12 +358,18 @@ pub fn spawn_snapshot_task(
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 engine_c.roll_today_baselines(now_secs);
-                StatsSnapshot::capture(&engine_c).write_to_file(&path_c)
+                let snapshot = StatsSnapshot::capture(&engine_c);
+                snapshot
+                    .persist(&path_c, last_queries)
+                    .map(|wrote| (snapshot.total_queries, wrote))
             })
             .await;
             match result {
-                Ok(Ok(())) => {
-                    tracing::debug!(path = %path.display(), "stats snapshot written");
+                Ok(Ok((queries, wrote))) => {
+                    previous_queries = Some(queries);
+                    if wrote {
+                        tracing::debug!(path = %path.display(), "stats snapshot written");
+                    }
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(error = %e, "failed to write stats snapshot");
@@ -363,6 +417,85 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!handle.is_finished(), "task died on zero interval");
         handle.abort();
+    }
+
+    #[test]
+    fn idle_tick_skips_only_matching_snapshots() {
+        let engine = StatsEngine::new(&TrackingConfig::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.json");
+        let snapshot = StatsSnapshot::capture(&engine);
+        assert!(snapshot.persist(&path, None).unwrap());
+        let previous = Some(snapshot.total_queries);
+        assert!(!snapshot.persist(&path, previous).unwrap());
+
+        engine.record_failed_lookup();
+        let changed = StatsSnapshot::capture(&engine);
+        assert!(changed.persist(&path, previous).unwrap());
+        let loaded = StatsSnapshot::load_from_file(&path).unwrap().unwrap();
+        assert_eq!(loaded.total_failed, 1);
+        assert!(!changed.persist(&path, previous).unwrap());
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(changed.persist(&path, previous).unwrap());
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] = b'!';
+        std::fs::write(&path, bytes).unwrap();
+        assert!(changed.persist(&path, previous).unwrap());
+        let repaired = StatsSnapshot::load_from_file(&path).unwrap().unwrap();
+        assert_eq!(repaired.total_failed, 1);
+    }
+
+    #[test]
+    fn idle_tick_persists_day_rollover() {
+        let engine = StatsEngine::new(&TrackingConfig::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.json");
+        let ip = Ipv4Addr::LOCALHOST.into();
+        engine.record_query(
+            ip,
+            "test.example",
+            None,
+            None,
+            RecordType::A,
+            false,
+            false,
+            None,
+        );
+        engine.roll_today_baselines(86_400);
+        let snapshot = StatsSnapshot::capture(&engine);
+        snapshot.write_to_file(&path).unwrap();
+
+        engine.roll_today_baselines(2 * 86_400);
+        let changed = StatsSnapshot::capture(&engine);
+        assert!(changed
+            .persist(&path, Some(snapshot.total_queries))
+            .unwrap());
+        let loaded = StatsSnapshot::load_from_file(&path).unwrap().unwrap();
+        assert_eq!(loaded.devices[0].today_day_index, 2);
+        assert_eq!(loaded.devices[0].queries_today_baseline, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_tick_replaces_symlink_and_retries_failed_writes() {
+        let engine = StatsEngine::new(&TrackingConfig::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.json");
+        let target = dir.path().join("other.json");
+        let snapshot = StatsSnapshot::capture(&engine);
+        snapshot.write_to_file(&target).unwrap();
+        let previous = Some(snapshot.total_queries);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(snapshot.persist(&path, previous).unwrap());
+        assert!(path.symlink_metadata().unwrap().is_file());
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(snapshot.persist(&path, previous).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(snapshot.persist(&path, None).unwrap());
+        assert!(!snapshot.persist(&path, previous).unwrap());
     }
 
     #[test]

@@ -734,14 +734,15 @@ fn signed_nsec3(
     types: &[RecordType],
 ) -> (Record, Record) {
     const TTL: u32 = 3600;
-    let nsec3 = NSEC3::new(
+    let nsec3 = NSEC3::try_new(
         Nsec3HashAlgorithm::SHA1,
         opt_out,
         iterations,
         NSEC3_SALT.to_vec(),
         next_hash,
         types.iter().copied(),
-    );
+    )
+    .unwrap();
     let nsec3_record =
         Record::from_rdata(owner.clone(), TTL, RData::DNSSEC(DNSSECRData::NSEC3(nsec3)));
     let key_tag = signer.calculate_key_tag().unwrap();
@@ -920,14 +921,17 @@ fn no_ds_nsec3_out_of_scope_algorithm_is_insecure_not_unsigned() {
     let nsec3 = Record::from_rdata(
         owner.clone(),
         3600,
-        RData::DNSSEC(DNSSECRData::NSEC3(NSEC3::new(
-            Nsec3HashAlgorithm::SHA1,
-            false,
-            NSEC3_ITERS,
-            NSEC3_SALT.to_vec(),
-            vec![0xff; 20],
-            [RecordType::NS, RecordType::RRSIG],
-        ))),
+        RData::DNSSEC(DNSSECRData::NSEC3(
+            NSEC3::try_new(
+                Nsec3HashAlgorithm::SHA1,
+                false,
+                NSEC3_ITERS,
+                NSEC3_SALT.to_vec(),
+                vec![0xff; 20],
+                [RecordType::NS, RecordType::RRSIG],
+            )
+            .unwrap(),
+        )),
     );
     let rrsig = Record::from_rdata(
         owner.clone(),
@@ -1011,14 +1015,17 @@ fn no_ds_nsec3_injected_over_cap_record_does_not_fail_walk() {
     let junk = Record::from_rdata(
         nsec3_owner(&[0x11u8; 20], &parent),
         3600,
-        RData::DNSSEC(DNSSECRData::NSEC3(NSEC3::new(
-            Nsec3HashAlgorithm::SHA1,
-            false,
-            200,
-            NSEC3_SALT.to_vec(),
-            vec![0xff; 20],
-            [RecordType::NS, RecordType::RRSIG],
-        ))),
+        RData::DNSSEC(DNSSECRData::NSEC3(
+            NSEC3::try_new(
+                Nsec3HashAlgorithm::SHA1,
+                false,
+                200,
+                NSEC3_SALT.to_vec(),
+                vec![0xff; 20],
+                [RecordType::NS, RecordType::RRSIG],
+            )
+            .unwrap(),
+        )),
     );
 
     let caps = DnssecConfig {

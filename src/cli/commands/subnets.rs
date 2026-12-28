@@ -7,7 +7,7 @@
 //! # Single-seat
 //!
 //! The public `run_*` helpers are thin async wrappers over sync
-//! `*_inner` cores. Mirror of [`super::rules::add_inner`].
+//! `*_inner` cores.
 //! CLI dispatch (the binary's `main` via clap) and the TUI submit
 //! path call the same `*_inner` so the validate-or-revert / TOCTOU
 //! re-check / friendly error UX lives in one place. Only the wrappers
@@ -30,7 +30,7 @@ use crate::config::cidr::Cidr;
 use crate::config::loader::{load_config_for_schema_under_guard, load_current_config};
 use crate::config::schema::{Id, Subnet, TARGET_SCHEMA_VERSION_V5};
 use crate::config::write_lock::{acquire_for_write, ConfigWriteLock};
-use crate::policy_write::SubnetOp;
+use crate::policy_write::{find_id_entry_mut, SubnetOp};
 
 // ── Reports & outcomes ─────────────────────────────────────────────────
 //
@@ -582,30 +582,6 @@ fn canonicalise_cidrs(cidrs: &[String]) -> anyhow::Result<Vec<String>> {
         }
     }
     Ok(out)
-}
-
-fn find_id_entry_mut<'a>(
-    doc: &'a mut Value,
-    key: &str,
-    find_value: &str,
-) -> anyhow::Result<Option<&'a mut Value>> {
-    let table = doc
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("config root is not a TOML table"))?;
-    let Some(array) = table.get_mut(key) else {
-        return Ok(None);
-    };
-    let arr = array
-        .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("`{key}` must be an array of tables"))?;
-    for item in arr.iter_mut() {
-        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-            if id == find_value {
-                return Ok(Some(item));
-            }
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]

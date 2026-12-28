@@ -1,3 +1,4 @@
+use super::reload::*;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -696,13 +697,17 @@ fn foreground_writeback_is_read_only_while_the_daemon_persists() {
 /// constructor defaults each of them, so a site that omits one fails
 /// neither the compiler nor the suite — it just degrades, silently,
 /// from the first reload on. Pinning that each appears exactly once
-/// in this file, inside `ManagerWiring::apply`, and never in the
-/// foreground refresh, is what makes the next omission impossible
-/// rather than merely discouraged.
+/// in `start.rs` and `reload.rs` together, inside `ManagerWiring::apply`,
+/// and never in the foreground refresh, is what makes the next omission
+/// impossible rather than merely discouraged.
 #[test]
 fn shared_manager_setters_have_exactly_one_call_site() {
-    let start_src = include_str!("../start.rs");
+    let daemon_src = [include_str!("../start.rs"), include_str!("reload.rs")].concat();
     let update_src = include_str!("../update.rs");
+    assert!(
+        update_src.contains("async fn refresh_foreground_filter("),
+        "the foreground refresh left update.rs; scan the file that has it now"
+    );
     for setter in [
         "local_bridge",
         "list_policy",
@@ -717,7 +722,7 @@ fn shared_manager_setters_have_exactly_one_call_site() {
         // the source text it is scanning.
         let needle = format!("mgr.set_{setter}(");
         assert_eq!(
-            start_src.matches(&needle).count(),
+            daemon_src.matches(&needle).count(),
             1,
             "{needle} must have exactly one call site, inside ManagerWiring::apply"
         );
@@ -1021,6 +1026,89 @@ fn blocklist_flag_refusal_names_the_flag_and_the_replacement() {
     );
 }
 
+/// What a reload reads in these tests: no runtime, resolver, stats, security
+/// layer or cluster. The audit log is `audit.log` beside the config.
+struct ReloadFixture {
+    config_path: PathBuf,
+    client: reqwest::Client,
+    filter: Arc<FilterEngine>,
+    candidate_runtime: Arc<crate::operator_rules::PolicyCandidateRuntime>,
+    audit_writer: AuditWriter,
+    api_token_hash: Arc<arc_swap::ArcSwap<Option<String>>>,
+    acl_handle: Arc<arc_swap::ArcSwapOption<Vec<crate::config::cidr::Cidr>>>,
+    registry: Arc<ListStatusRegistry>,
+    notification_tx: tokio::sync::broadcast::Sender<crate::ipc::protocol::IpcNotification>,
+    list_cmd_tx_swap: Arc<arc_swap::ArcSwap<ListManagerEndpoint>>,
+}
+
+impl ReloadFixture {
+    fn new(config_path: PathBuf) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            filter: Arc::new(FilterEngine::new()),
+            candidate_runtime: test_compile_admission(),
+            audit_writer: AuditWriter::open(config_path.with_file_name("audit.log")).unwrap(),
+            api_token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            acl_handle: Arc::new(arc_swap::ArcSwapOption::empty()),
+            registry: Arc::new(ListStatusRegistry::new(&[])),
+            notification_tx: tokio::sync::broadcast::channel(8).0,
+            list_cmd_tx_swap: Arc::new(arc_swap::ArcSwap::from_pointee(
+                ListManagerEndpoint::EmptyStable,
+            )),
+            config_path,
+        }
+    }
+
+    fn inputs(&self) -> ReloadInputs<'_> {
+        ReloadInputs {
+            config_path: &self.config_path,
+            list_client: &self.client,
+            runtime_reload: None,
+            filter: &self.filter,
+            profiles: None,
+            candidate_runtime: &self.candidate_runtime,
+            audit_writer: &self.audit_writer,
+            api_token_hash: &self.api_token_hash,
+            acl_handle: &self.acl_handle,
+            stats: None,
+            list_status_registry: Some(&self.registry),
+            notification_tx: &self.notification_tx,
+            list_cmd_tx_swap: &self.list_cmd_tx_swap,
+            #[cfg(feature = "cluster")]
+            cluster_state: None,
+            #[cfg(not(feature = "cluster"))]
+            cluster_state: std::marker::PhantomData,
+            security: None,
+        }
+    }
+}
+
+/// The signal loop on `fixture`, with no operator jobs and no managed restart.
+async fn run_signal_loop(
+    fixture: &ReloadFixture,
+    state: &mut ReloadState,
+    ipc_shutdown_rx: &mut mpsc::Receiver<Option<u32>>,
+    ipc_reload_rx: &mut mpsc::Receiver<crate::ipc::ReloadBatch>,
+    activation_rx: &mut mpsc::Receiver<ActivationRequest>,
+    sigterm: &mut Signal,
+    sighup: &mut Signal,
+) -> anyhow::Result<SignalLoopExit> {
+    #[cfg(feature = "cluster")]
+    let (_managed_restart, mut managed_restart_rx) = crate::cluster::managed_restart::channel(1);
+    #[cfg(not(feature = "cluster"))]
+    let mut managed_restart_rx = std::marker::PhantomData;
+    let sources = SignalSources {
+        ipc_shutdown_rx,
+        ipc_reload_rx,
+        activation_rx,
+        operator_jobs_handle: &mut None,
+        managed_restart_rx: &mut managed_restart_rx,
+        sigterm,
+        sighup,
+    };
+    signal_loop(fixture.inputs(), state, sources, false, false).await
+}
+
 // Minimal current-schema master with a distinguishable `token_hash`
 // and an empty list set, so a reload either (a) aborts at the secrets gate
 // before the auth-hash store, or (b) reaches the relocated store via the
@@ -1060,44 +1148,13 @@ async fn reload_rejected_secrets_leaves_token_hash_unchanged() {
     perm.set_mode(0o644);
     std::fs::set_permissions(&secrets_path, perm).unwrap();
 
-    let api_token_hash = Arc::new(arc_swap::ArcSwap::from_pointee(Some("OLDHASH".to_string())));
-    let acl_handle: Arc<arc_swap::ArcSwapOption<Vec<crate::config::cidr::Cidr>>> =
-        Arc::new(arc_swap::ArcSwapOption::empty());
-    let filter = Arc::new(FilterEngine::new());
-    let audit_writer = AuditWriter::open(dir.path().join("audit.log")).unwrap();
-    let (notification_tx, _rx) = tokio::sync::broadcast::channel(8);
-    let list_cmd_tx_swap = Arc::new(arc_swap::ArcSwap::from_pointee(
-        crate::ipc::socket_server::ListManagerEndpoint::EmptyStable,
-    ));
-    let mut refresh_handle: Option<crate::lists::manager::ListManagerTask> = None;
-    let mut current_files: Vec<PathBuf> = Vec::new();
-    let mut current_hash: Option<String> = None;
-    let compile_admission = test_compile_admission();
-
-    let verdict = handle_reload(
-        &config_path,
-        &reqwest::Client::new(),
-        None,
-        &filter,
-        None,
-        &compile_admission,
-        &mut refresh_handle,
-        &mut None,
-        &audit_writer,
-        &mut current_files,
-        &mut current_hash,
-        &api_token_hash,
-        &acl_handle,
-        None,
-        None,
-        &notification_tx,
-        &list_cmd_tx_swap,
-        None,
-        std::marker::PhantomData,
-        None,
-    )
-    .await
-    .unwrap();
+    let fixture = ReloadFixture::new(config_path);
+    fixture
+        .api_token_hash
+        .store(Arc::new(Some("OLDHASH".to_string())));
+    let verdict = handle_reload(fixture.inputs(), &mut ReloadState::default(), None)
+        .await
+        .unwrap();
 
     // The caller reads the same reason the audit record keeps.
     let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
@@ -1112,7 +1169,7 @@ async fn reload_rejected_secrets_leaves_token_hash_unchanged() {
     assert_eq!(verdict.has_schedules(), None);
 
     assert_eq!(
-        api_token_hash.load_full().as_ref(),
+        fixture.api_token_hash.load_full().as_ref(),
         &Some("OLDHASH".to_string()),
         "a reload rejected at the secrets gate must NOT rotate the token hash"
     );
@@ -1120,7 +1177,7 @@ async fn reload_rejected_secrets_leaves_token_hash_unchanged() {
     // must leave the ACL untouched (still empty here) even though the
     // on-disk config carries an `allow_from`.
     assert!(
-        acl_handle.load().is_none(),
+        fixture.acl_handle.load().is_none(),
         "a reload rejected at the secrets gate must NOT swap the source ACL"
     );
 }
@@ -1135,46 +1192,15 @@ async fn reload_accepted_rotates_token_hash() {
     let config_path = write_reload_master(dir.path());
     // No secrets file → `load_secrets` returns Ok(empty); the gate passes.
 
-    let api_token_hash = Arc::new(arc_swap::ArcSwap::from_pointee(Some("OLDHASH".to_string())));
-    // P0-5: start empty so the assertion below proves the accepted reload
-    // itself derived + swapped the ACL from the on-disk `allow_from`.
-    let acl_handle: Arc<arc_swap::ArcSwapOption<Vec<crate::config::cidr::Cidr>>> =
-        Arc::new(arc_swap::ArcSwapOption::empty());
-    let filter = Arc::new(FilterEngine::new());
-    let audit_writer = AuditWriter::open(dir.path().join("audit.log")).unwrap();
-    let (notification_tx, _rx) = tokio::sync::broadcast::channel(8);
-    let list_cmd_tx_swap = Arc::new(arc_swap::ArcSwap::from_pointee(
-        crate::ipc::socket_server::ListManagerEndpoint::EmptyStable,
-    ));
-    let mut refresh_handle: Option<crate::lists::manager::ListManagerTask> = None;
-    let mut current_files: Vec<PathBuf> = Vec::new();
-    let mut current_hash: Option<String> = None;
-    let compile_admission = test_compile_admission();
-
-    let verdict = handle_reload(
-        &config_path,
-        &reqwest::Client::new(),
-        None,
-        &filter,
-        None,
-        &compile_admission,
-        &mut refresh_handle,
-        &mut None,
-        &audit_writer,
-        &mut current_files,
-        &mut current_hash,
-        &api_token_hash,
-        &acl_handle,
-        None,
-        None,
-        &notification_tx,
-        &list_cmd_tx_swap,
-        None,
-        std::marker::PhantomData,
-        None,
-    )
-    .await
-    .unwrap();
+    // P0-5: the ACL starts empty, so the assertion below proves the accepted
+    // reload itself derived + swapped it from the on-disk `allow_from`.
+    let fixture = ReloadFixture::new(config_path);
+    fixture
+        .api_token_hash
+        .store(Arc::new(Some("OLDHASH".to_string())));
+    let verdict = handle_reload(fixture.inputs(), &mut ReloadState::default(), None)
+        .await
+        .unwrap();
 
     assert_eq!(
         verdict,
@@ -1184,14 +1210,15 @@ async fn reload_accepted_rotates_token_hash() {
         }
     );
     assert_eq!(
-        api_token_hash.load_full().as_ref(),
+        fixture.api_token_hash.load_full().as_ref(),
         &Some("NEWHASH".to_string()),
         "a fully-accepted reload must still rotate the token hash"
     );
     // P0-5 hot-reload: the accepted reload must live-swap the ACL from the
     // config's `allow_from = ["10.0.0.0/24"]` — the fix for the pre-sprint
     // "ACL is restart-only" bug.
-    let acl = acl_handle
+    let acl = fixture
+        .acl_handle
         .load_full()
         .expect("accepted reload must set the ACL");
     assert_eq!(
@@ -1207,24 +1234,8 @@ async fn a_failed_copy_refresh_keeps_the_reload_and_a_later_success_clears_the_r
     let config_path = write_reload_master(dir.path());
     let blocker = dir.path().join(last_good::DIR_NAME);
 
-    let api_token_hash = Arc::new(arc_swap::ArcSwap::from_pointee(None));
-    let acl_handle: Arc<arc_swap::ArcSwapOption<Vec<crate::config::cidr::Cidr>>> =
-        Arc::new(arc_swap::ArcSwapOption::empty());
-    let filter = Arc::new(FilterEngine::new());
-    let audit_writer = AuditWriter::open(dir.path().join("audit.log")).unwrap();
-    let (notification_tx, _rx) = tokio::sync::broadcast::channel(8);
-    let list_cmd_tx_swap = Arc::new(arc_swap::ArcSwap::from_pointee(
-        crate::ipc::socket_server::ListManagerEndpoint::EmptyStable,
-    ));
-    let mut refresh_handle: Option<crate::lists::manager::ListManagerTask> = None;
-    let mut current_files: Vec<PathBuf> = Vec::new();
-    let mut current_hash: Option<String> = None;
-    let compile_admission = test_compile_admission();
-    let registry = Arc::new(ListStatusRegistry::new(&[]));
-    #[cfg(feature = "cluster")]
-    let cluster: ClusterReloadHandle<'_> = None;
-    #[cfg(not(feature = "cluster"))]
-    let cluster: ClusterReloadHandle<'_> = std::marker::PhantomData;
+    let fixture = ReloadFixture::new(config_path);
+    let mut state = ReloadState::default();
 
     for blocked in [true, false] {
         if blocked {
@@ -1232,32 +1243,12 @@ async fn a_failed_copy_refresh_keeps_the_reload_and_a_later_success_clears_the_r
         } else {
             std::fs::remove_file(&blocker).unwrap();
         }
-        api_token_hash.store(Arc::new(None));
+        fixture.api_token_hash.store(Arc::new(None));
+        let hash_before = state.current_hash.clone();
 
-        let verdict = handle_reload(
-            &config_path,
-            &reqwest::Client::new(),
-            None,
-            &filter,
-            None,
-            &compile_admission,
-            &mut refresh_handle,
-            &mut None,
-            &audit_writer,
-            &mut current_files,
-            &mut current_hash,
-            &api_token_hash,
-            &acl_handle,
-            None,
-            Some(&registry),
-            &notification_tx,
-            &list_cmd_tx_swap,
-            None,
-            cluster,
-            None,
-        )
-        .await
-        .unwrap();
+        let verdict = handle_reload(fixture.inputs(), &mut state, None)
+            .await
+            .unwrap();
 
         assert_eq!(
             verdict,
@@ -1267,19 +1258,107 @@ async fn a_failed_copy_refresh_keeps_the_reload_and_a_later_success_clears_the_r
             }
         );
         assert_eq!(
-            api_token_hash.load_full().as_ref(),
+            fixture.api_token_hash.load_full().as_ref(),
             &Some("NEWHASH".to_string()),
             "the activation stands whatever the copy does"
         );
         assert_eq!(
-            registry
+            fixture
+                .registry
                 .health()
                 .copy_refresh_failed
                 .load(std::sync::atomic::Ordering::Relaxed),
             blocked
         );
+        // The record goes from the old hash to the new one, and the next
+        // record starts from there.
+        let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+        let record: serde_json::Value =
+            serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+        assert!(state.current_hash.is_some());
+        assert_eq!(record["pre_hash"], serde_json::json!(hash_before));
+        assert_eq!(record["post_hash"], serde_json::json!(state.current_hash));
     }
-    assert!(last_good::read_copy(&config_path).unwrap().is_some());
+    assert!(last_good::read_copy(&fixture.config_path)
+        .unwrap()
+        .is_some());
+}
+
+/// The peers of a primary get a reloaded policy last: after it serves here, and
+/// after the refresh of the copy that a restart boots on. Here the refresh works.
+/// If it fails, the previous copy stays in use and the peers still get the policy.
+#[cfg(feature = "cluster")]
+#[test]
+fn a_reload_gives_the_policy_to_the_peers_after_its_copy_is_on_disk() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = ReloadFixture::new(write_reload_master(dir.path()));
+        let captured = capture_operator_policy(
+            &fixture.config_path,
+            "daemon-test",
+            &fixture.candidate_runtime,
+            AuditWarningEmission::Quiet,
+        )
+        .unwrap();
+        let revision = captured.identity.config_revision.clone();
+        let resolver = Arc::new(ProfileResolver::build_with_operator_rules(
+            &captured.projected,
+            Arc::clone(&captured.compiled),
+        ));
+        let state = Arc::new(crate::cluster::ClusterState::new(
+            crate::config::schema::ClusterRole::Primary,
+            1,
+            "a".repeat(64),
+            Vec::new(),
+        ));
+        let cluster = prepare_cluster_policy(
+            &fixture.config_path,
+            Some(&state),
+            captured.cluster_snapshot,
+        )
+        .await
+        .unwrap();
+        let inputs = ReloadInputs {
+            profiles: Some(&resolver),
+            cluster_state: Some(&state),
+            ..fixture.inputs()
+        };
+        let prepared = PreparedReload {
+            config: &captured.projected,
+            upstream: None,
+            acl: None,
+            listener: None,
+            compiled: captured.compiled,
+            identity: captured.identity,
+            policy_snapshot: captured.policy_snapshot,
+            cluster,
+        };
+
+        // The copy needs the only blocking thread, which this task holds.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || held.recv());
+        let mut publish = std::pin::pin!(publish_reload(inputs, prepared));
+        tokio::select! {
+            biased;
+            _ = &mut publish => panic!("the copy must hold the publication"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(resolver.active_policy_identity().config_revision, revision);
+        assert!(state.policy().manifest.is_none());
+
+        drop(release);
+        publish.await;
+        assert!(last_good::read_copy(&fixture.config_path)
+            .unwrap()
+            .is_some());
+        let manifest = state.policy().manifest.clone().unwrap();
+        assert_eq!(manifest.config_revision, revision);
+    });
 }
 
 #[cfg(not(feature = "cluster"))]
@@ -1300,10 +1379,17 @@ async fn reload_replacement_worker_panic_is_fatal_to_signal_loop_and_audited() {
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let filter = Arc::new(FilterEngine::new());
+    let attempted_hash = audit::tree_hash(collect_loaded_files(&config_path).iter()).unwrap();
+    let mut state = ReloadState {
+        current_files: vec![config_path.clone()],
+        current_hash: Some("last-complete-config".to_string()),
+        ..ReloadState::default()
+    };
+    let mut fixture = ReloadFixture::new(config_path.clone());
+    fixture.client = client;
     let mut old_manager = ListManager::new(
-        client.clone(),
-        filter.clone(),
+        fixture.client.clone(),
+        fixture.filter.clone(),
         vec![],
         Catalog::fallback(),
         Duration::from_secs(3600),
@@ -1314,20 +1400,10 @@ async fn reload_replacement_worker_panic_is_fatal_to_signal_loop_and_audited() {
     );
     let (old_tx, old_rx) = mpsc::channel(8);
     old_manager.set_command_channel(old_rx);
-    let mut refresh_handle = Some(old_manager.spawn_refresh_loop_after_refresh());
-    let endpoint = Arc::new(arc_swap::ArcSwap::from_pointee(
-        ListManagerEndpoint::running(old_tx.clone()),
-    ));
-    let mut fingerprint = None;
-    let audit_path = dir.path().join("audit.log");
-    let audit_writer = AuditWriter::open(audit_path.clone()).unwrap();
-    let mut files = vec![config_path.clone()];
-    let mut hash = Some("last-complete-config".to_string());
-    let attempted_hash = audit::tree_hash(collect_loaded_files(&config_path).iter()).unwrap();
-    let token_hash = Arc::new(arc_swap::ArcSwap::from_pointee(None));
-    let acl = Arc::new(arc_swap::ArcSwapOption::empty());
-    let registry = Arc::new(ListStatusRegistry::new(&[]));
-    let (notifications, _) = tokio::sync::broadcast::channel(8);
+    state.refresh_handle = Some(old_manager.spawn_refresh_loop_after_refresh());
+    fixture
+        .list_cmd_tx_swap
+        .store(Arc::new(ListManagerEndpoint::running(old_tx.clone())));
     let (_shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let (_activation_tx, mut activation_rx) = mpsc::channel(1);
@@ -1335,40 +1411,18 @@ async fn reload_replacement_worker_panic_is_fatal_to_signal_loop_and_audited() {
         .send(crate::ipc::ReloadBatch::unanswered(Some(1234)))
         .await
         .unwrap();
-    let compile_admission = test_compile_admission();
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         PANIC_RELOAD_WORKER.scope(
             true,
-            signal_loop(
-                &config_path,
-                &client,
-                None,
-                &filter,
-                None,
-                &compile_admission,
-                &mut refresh_handle,
-                &mut fingerprint,
-                false,
+            run_signal_loop(
+                &fixture,
+                &mut state,
                 &mut shutdown_rx,
                 &mut reload_rx,
                 &mut activation_rx,
-                &audit_writer,
-                &mut files,
-                &mut hash,
-                &token_hash,
-                &acl,
-                None,
-                Some(&registry),
-                &notifications,
-                &endpoint,
-                std::marker::PhantomData,
-                None,
-                &mut None,
-                &mut std::marker::PhantomData,
                 &mut signal(SignalKind::terminate()).unwrap(),
                 &mut signal(SignalKind::hangup()).unwrap(),
-                false,
             ),
         ),
     )
@@ -1382,19 +1436,19 @@ async fn reload_replacement_worker_panic_is_fatal_to_signal_loop_and_audited() {
         .downcast_ref::<tokio::task::JoinError>()
         .unwrap()
         .is_panic());
-    assert!(refresh_handle.is_none());
+    assert!(state.refresh_handle.is_none());
     assert!(old_tx.is_closed());
-    assert!(fingerprint.is_none());
+    assert!(state.lists_fingerprint.is_none());
     assert!(matches!(
-        endpoint.load().as_ref(),
+        fixture.list_cmd_tx_swap.load().as_ref(),
         ListManagerEndpoint::Transitioning
     ));
     assert!(
-        hash.is_none(),
+        state.current_hash.is_none(),
         "a half-applied config has no known live tree hash"
     );
-    assert_eq!(registry.cycle().seq, 0);
-    let records: Vec<serde_json::Value> = std::fs::read_to_string(audit_path)
+    assert_eq!(fixture.registry.cycle().seq, 0);
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(dir.path().join("audit.log"))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -1455,13 +1509,19 @@ async fn stop_a_held_reload(
         .timeout(Duration::from_secs(timeout))
         .build()
         .unwrap();
-    let filter = Arc::new(FilterEngine::new());
-    filter.swap_blocklist(
+    let mut state = ReloadState {
+        current_files: vec![config_path.clone()],
+        current_hash: Some("last-complete-config".to_string()),
+        ..ReloadState::default()
+    };
+    let mut fixture = ReloadFixture::new(config_path.clone());
+    fixture.client = client;
+    fixture.filter.swap_blocklist(
         std::iter::once(compact_str::CompactString::from("blocked.example")).collect(),
     );
     let mut old_manager = ListManager::new(
-        client.clone(),
-        filter.clone(),
+        fixture.client.clone(),
+        fixture.filter.clone(),
         vec![],
         Catalog::fallback(),
         Duration::from_secs(3600),
@@ -1472,18 +1532,10 @@ async fn stop_a_held_reload(
     );
     let (old_tx, old_rx) = mpsc::channel(8);
     old_manager.set_command_channel(old_rx);
-    let mut refresh_handle = Some(old_manager.spawn_refresh_loop_after_refresh());
-    let endpoint = Arc::new(arc_swap::ArcSwap::from_pointee(
-        ListManagerEndpoint::running(old_tx),
-    ));
-    let audit_path = dir.path().join("audit.log");
-    let audit_writer = AuditWriter::open(audit_path.clone()).unwrap();
-    let mut files = vec![config_path.clone()];
-    let mut hash = Some("last-complete-config".to_string());
-    let token_hash = Arc::new(arc_swap::ArcSwap::from_pointee(None));
-    let acl = Arc::new(arc_swap::ArcSwapOption::empty());
-    let registry = Arc::new(ListStatusRegistry::new(&[]));
-    let (notifications, _) = tokio::sync::broadcast::channel(8);
+    state.refresh_handle = Some(old_manager.spawn_refresh_loop_after_refresh());
+    fixture
+        .list_cmd_tx_swap
+        .store(Arc::new(ListManagerEndpoint::running(old_tx)));
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let (activation_tx, mut activation_rx) = mpsc::channel(1);
@@ -1493,17 +1545,6 @@ async fn stop_a_held_reload(
     if let Some(request) = activation {
         activation_tx.send(request).await.unwrap();
     }
-    let compile_admission = test_compile_admission();
-    let mut fingerprint = None;
-    let mut operator_jobs = None;
-    #[cfg(feature = "cluster")]
-    let (_restart_handle, mut restart_rx, cluster) = {
-        let (handle, receiver) = crate::cluster::managed_restart::channel(1);
-        (handle, receiver, None)
-    };
-    #[cfg(not(feature = "cluster"))]
-    let (_restart_handle, mut restart_rx, cluster) =
-        ((), std::marker::PhantomData, std::marker::PhantomData);
 
     let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
     // Dropping the sender lets the worker go, so a failed test cannot hang.
@@ -1540,35 +1581,14 @@ async fn stop_a_held_reload(
         tokio::join!(
             RELOAD_WORKER_HOOK.scope(
                 std::cell::RefCell::new(Some(hook)),
-                signal_loop(
-                    &config_path,
-                    &client,
-                    None,
-                    &filter,
-                    None,
-                    &compile_admission,
-                    &mut refresh_handle,
-                    &mut fingerprint,
-                    false,
+                run_signal_loop(
+                    &fixture,
+                    &mut state,
                     &mut shutdown_rx,
                     &mut reload_rx,
                     &mut activation_rx,
-                    &audit_writer,
-                    &mut files,
-                    &mut hash,
-                    &token_hash,
-                    &acl,
-                    None,
-                    Some(&registry),
-                    &notifications,
-                    &endpoint,
-                    cluster,
-                    None,
-                    &mut operator_jobs,
-                    &mut restart_rx,
                     sigterm,
                     sighup,
-                    false,
                 ),
             ),
             stop,
@@ -1592,20 +1612,23 @@ async fn stop_a_held_reload(
     }
 
     // Nothing the reload had not finished may look live, and the map stays.
-    assert_eq!(hash.as_deref(), Some("last-complete-config"));
-    assert_eq!(files, [config_path]);
-    assert!(filter.is_blocked("blocked.example"));
+    assert_eq!(state.current_hash.as_deref(), Some("last-complete-config"));
+    assert_eq!(state.current_files, [config_path]);
+    assert!(fixture.filter.is_blocked("blocked.example"));
     // A cluster build prepares the corpus beside the live manager, so the
     // shutdown still retires that one; a plain build retired it first.
-    assert_eq!(refresh_handle.is_some(), cfg!(feature = "cluster"));
+    assert_eq!(state.refresh_handle.is_some(), cfg!(feature = "cluster"));
     assert_eq!(
-        matches!(endpoint.load().as_ref(), ListManagerEndpoint::Transitioning),
+        matches!(
+            fixture.list_cmd_tx_swap.load().as_ref(),
+            ListManagerEndpoint::Transitioning
+        ),
         !cfg!(feature = "cluster")
     );
-    if let Some(manager) = refresh_handle.take() {
+    if let Some(manager) = state.refresh_handle.take() {
         manager.retire().await.unwrap();
     }
-    let audit = std::fs::read_to_string(audit_path).unwrap();
+    let audit = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
     let records: Vec<serde_json::Value> = audit
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -2455,24 +2478,17 @@ async fn drive_gate_reload(dir: &Path, seed_body: &str, reload_body: &str) -> Ga
     );
     let (_seed_tx, seed_rx) = tokio::sync::mpsc::channel(1);
     seed_manager.set_command_channel(seed_rx);
-    let mut refresh_handle = Some(seed_manager.spawn_refresh_loop());
+    let mut state = ReloadState {
+        refresh_handle: Some(seed_manager.spawn_refresh_loop()),
+        lists_fingerprint: Some(seed_fp),
+        ..ReloadState::default()
+    };
     let (list_cmd_tx, _list_cmd_rx) = tokio::sync::mpsc::channel(16);
     let seeded_tx = Arc::new(crate::ipc::socket_server::ListManagerEndpoint::running(
         list_cmd_tx,
     ));
-    let list_cmd_tx_swap = Arc::new(arc_swap::ArcSwap::from(seeded_tx.clone()));
-    let mut lists_fingerprint = Some(seed_fp);
-
-    let api_token_hash = Arc::new(arc_swap::ArcSwap::from_pointee(None));
-    let acl_handle: Arc<arc_swap::ArcSwapOption<Vec<crate::config::cidr::Cidr>>> =
-        Arc::new(arc_swap::ArcSwapOption::empty());
-    let filter = Arc::new(FilterEngine::new());
-    let audit_path = dir.join("audit.log");
-    let audit_writer = AuditWriter::open(audit_path.clone()).unwrap();
-    let (notification_tx, _rx) = tokio::sync::broadcast::channel(8);
-    let mut current_files: Vec<PathBuf> = Vec::new();
-    let mut current_hash: Option<String> = None;
-    let compile_admission = test_compile_admission();
+    let mut fixture = ReloadFixture::new(config_path);
+    fixture.list_cmd_tx_swap.store(seeded_tx.clone());
 
     // Every reload with sources fetches the catalog before the skip gate.
     // This client's proxy is a bound socket that never listens, so the fetch
@@ -2482,41 +2498,20 @@ async fn drive_gate_reload(dir: &Path, seed_body: &str, reload_body: &str) -> Ga
     // of a hang, and the skip path returns in ~1 ms.
     let refuser = tokio::net::TcpSocket::new_v4().unwrap();
     refuser.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let refusing_client = reqwest::Client::builder()
+    fixture.client = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(format!("http://{}", refuser.local_addr().unwrap())).unwrap())
         .build()
         .unwrap();
     let returned = tokio::time::timeout(
         Duration::from_secs(20),
-        handle_reload(
-            &config_path,
-            &refusing_client,
-            None,
-            &filter,
-            None,
-            &compile_admission,
-            &mut refresh_handle,
-            &mut lists_fingerprint,
-            &audit_writer,
-            &mut current_files,
-            &mut current_hash,
-            &api_token_hash,
-            &acl_handle,
-            None,
-            None,
-            &notification_tx,
-            &list_cmd_tx_swap,
-            None,
-            std::marker::PhantomData,
-            None,
-        ),
+        handle_reload(fixture.inputs(), &mut state, None),
     )
     .await
     .expect("skip path must not reach the network: handle_reload did not return promptly")
     .expect("reload must not fail fatally")
     .has_schedules();
 
-    let audit_ok_records = std::fs::read_to_string(&audit_path)
+    let audit_ok_records = std::fs::read_to_string(dir.join("audit.log"))
         .unwrap_or_default()
         .lines()
         .filter(|l| l.contains("\"result\":\"ok\""))
@@ -2524,15 +2519,18 @@ async fn drive_gate_reload(dir: &Path, seed_body: &str, reload_body: &str) -> Ga
 
     GateOutcome {
         returned,
-        refresh_alive: refresh_handle.as_ref().is_some_and(|h| !h.is_finished()),
-        cmd_tx_preserved: Arc::ptr_eq(&seeded_tx, &list_cmd_tx_swap.load_full()),
+        refresh_alive: state
+            .refresh_handle
+            .as_ref()
+            .is_some_and(|h| !h.is_finished()),
+        cmd_tx_preserved: Arc::ptr_eq(&seeded_tx, &fixture.list_cmd_tx_swap.load_full()),
         cmd_tx_open: matches!(
-            list_cmd_tx_swap.load().as_ref(),
+            fixture.list_cmd_tx_swap.load().as_ref(),
             crate::ipc::socket_server::ListManagerEndpoint::Running { sender, .. }
             if !sender.is_closed()
         ),
         audit_ok_records,
-        hash_written: current_hash.is_some(),
+        hash_written: state.current_hash.is_some(),
     }
 }
 
@@ -3302,7 +3300,7 @@ fn shutdown_unpublishes_list_manager_immediately_after_signal_loop() {
 /// later one rejects the reload. The list pipeline comes long after.
 #[test]
 fn a_reload_applies_agent_credentials_before_the_checks_that_can_reject_it() {
-    let source = include_str!("../start.rs");
+    let source = include_str!("reload.rs");
     let find = |anchor: &str| {
         source
             .find(anchor)
@@ -3355,9 +3353,9 @@ fn a_reload_rejected_after_the_credential_block_names_what_applied() {
 /// through the one helper; the records of the checks before it do not.
 #[test]
 fn every_reload_rejected_after_the_credential_block_says_what_applied() {
-    let source = include_str!("../start.rs");
+    let source = include_str!("reload.rs");
     let body = source
-        .split_once("\nasync fn handle_reload(")
+        .split_once("\npub(super) async fn handle_reload(")
         .and_then(|(_, rest)| rest.split_once("\n}\n"))
         .expect("handle_reload must remain present")
         .0;
@@ -3365,10 +3363,10 @@ fn every_reload_rejected_after_the_credential_block_says_what_applied() {
         .split_once("context.hub.reload(&config.api);")
         .expect("the credential block must remain in handle_reload");
     let helper = "credentials_applied(";
-    assert!(before.contains("AuditResult::Rejected"));
+    assert!(before.contains("reject_reload("));
     assert!(!before.contains(helper), "{before}");
-    let rejected = after.matches("AuditResult::Rejected").count()
-        + after.matches("reject_node_reload(").count();
+    let rejected =
+        after.matches("AuditResult::Rejected").count() + after.matches("reject_reload(").count();
     assert!(rejected > 0);
     assert_eq!(after.matches(helper).count(), rejected);
 }
@@ -4255,8 +4253,9 @@ async fn a_failed_retry_logs_at_error_only_when_its_reason_changes() {
 /// flag and not by the listener status.
 #[test]
 fn the_api_retry_arm_runs_only_on_the_health_flag() {
-    assert!(include_str!("../start.rs")
-        .contains("api_retry_tick.tick(), if runtime_reload.is_some_and(api_listener_down) =>"));
+    assert!(include_str!("../start.rs").contains(
+        "api_retry_tick.tick(), if inputs.runtime_reload.is_some_and(api_listener_down) =>"
+    ));
 }
 
 /// A boot on the copy has no node corpus, so without this arm it fetches every
@@ -4442,4 +4441,26 @@ fn a_managed_restart_stands_over_a_failed_dns_server() {
         start_outcome(Ok(exit), Some("socket gone".into())),
         Ok(StartOutcome::ManagedRestart(_))
     ));
+}
+
+#[cfg(feature = "cluster")]
+#[test]
+fn pinned_parse_ignores_only_resolved_credentials() {
+    use crate::config::secrets::{load_secrets, Secrets};
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    writeln!(file, "fixture = \"example\"").unwrap();
+    let mut config = ConfigV1::test_scaffold();
+    let mut source = wiring_blocklist("private", "https://lists.example.test/private", true);
+    source.auth_token_ref = Some("fixture".to_owned());
+    config.blocklists = vec![source];
+    let prepared = ListsFingerprint::from_config(&config, &Secrets::empty(), dir.path());
+    let secrets = load_secrets(file.path()).unwrap();
+    let resolved = ListsFingerprint::from_config(&config, &secrets, dir.path());
+    assert_ne!(prepared, resolved);
+    assert!(resolved.matches_pinned_inputs(&prepared));
+    config.blocklists[0].auth_token_ref = None;
+    let changed = ListsFingerprint::from_config(&config, &secrets, dir.path());
+    assert!(!changed.matches_pinned_inputs(&prepared));
 }

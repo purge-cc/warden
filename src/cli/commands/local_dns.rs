@@ -190,7 +190,7 @@ pub struct LocalRecordSpec {
 
 impl LocalRecordSpec {
     fn record_type_str(&self) -> &'static str {
-        record_type_to_str(self.record_type)
+        self.record_type.as_str()
     }
 
     /// Convert into the schema struct so the validator pre-flight can
@@ -436,7 +436,7 @@ pub(crate) fn remove_inner_locked(
     let op = LocalDnsOp::Remove {
         domain: canonical_domain.clone(),
         profile: scope.profile_id(),
-        record_type: record_type_filter.map(|rt| record_type_to_str(rt).to_string()),
+        record_type: record_type_filter.map(|rt| rt.as_str().to_string()),
     };
     let (mut doc, _) = read_or_empty_locked(guard, config_path, &target_path)?;
     let n_dropped = op.stage(&mut doc)?;
@@ -448,7 +448,7 @@ pub(crate) fn remove_inner_locked(
     let scope_tag = scope.as_tag();
     let target_id_for_audit = scope.target_id().to_string();
     let domain_for_audit = canonical_domain.clone();
-    let rt_for_audit = record_type_filter.map(record_type_to_str);
+    let rt_for_audit = record_type_filter.map(|rt| rt.as_str());
     let single_pre_removal = (pre_removal.len() == 1).then(|| pre_removal[0].clone());
     persist_cli_mutation_audit(config_path, move || {
         let mut rec = AuditRecord::new(AuditEvent::CliMutation, AuditResult::Ok)
@@ -735,14 +735,6 @@ fn parse_record_type(s: &str) -> anyhow::Result<LocalDnsRecordType> {
     }
 }
 
-fn record_type_to_str(rt: LocalDnsRecordType) -> &'static str {
-    match rt {
-        LocalDnsRecordType::A => "A",
-        LocalDnsRecordType::AAAA => "AAAA",
-        LocalDnsRecordType::CNAME => "CNAME",
-    }
-}
-
 fn records_byte_equal(a: &LocalDnsRecord, b: &LocalDnsRecord) -> bool {
     a.domain.eq_ignore_ascii_case(&b.domain)
         && a.record_type == b.record_type
@@ -778,7 +770,7 @@ fn print_record_table(records: &[LocalDnsRecord]) {
         println!(
             "  {:<32}  {:<5}  {:<24}  {:<10}  {}",
             r.domain,
-            record_type_to_str(r.record_type),
+            r.record_type.as_str(),
             r.value,
             if r.match_subdomains { "true" } else { "false" },
             ttl,
@@ -790,7 +782,7 @@ fn print_record_detail(r: &LocalDnsRecord, scope: &str) {
     println!("record:");
     println!("  scope: {scope}");
     println!("  domain: {}", r.domain);
-    println!("  type: {}", record_type_to_str(r.record_type));
+    println!("  type: {}", r.record_type.as_str());
     println!("  value: {}", r.value);
     println!("  match_subdomains: {}", r.match_subdomains);
     match r.ttl_secs {

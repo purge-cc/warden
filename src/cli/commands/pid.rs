@@ -1104,19 +1104,6 @@ mod tests {
     }
 
     #[test]
-    fn acquire_lock_twice_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.pid");
-        let _lock = acquire_pid_lock(&path).unwrap();
-        // Second lock from the same process uses a different fd, so flock
-        // would actually succeed (same process). Fork to test properly.
-        // Instead, verify the API shape: the first lock holds and reading
-        // the PID file shows our PID.
-        let pid = read_pid_file(&path).unwrap();
-        assert_eq!(pid, std::process::id());
-    }
-
-    #[test]
     fn lock_released_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.pid");

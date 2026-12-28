@@ -1,11 +1,14 @@
 //! Bounded pairing transport with exact-leaf authentication and no redirects.
 
 use super::membership::{Invitation, SecretString};
+use super::store::PrivateStore;
+use crate::config::write_lock::MigrationWriteLock;
+use crate::private_store::FileStamp;
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,7 +23,7 @@ pub(crate) struct EnrollmentRequest {
 }
 
 /// Node-local credential; never projected into status or roster DTOs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SecondaryCredential {
     pub cluster_id: String,
@@ -288,7 +291,7 @@ pub(crate) async fn fetch_join_corpus(
     .await
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CachedRoster {
     pub cluster_id: String,
     pub primary_node_id: String,
@@ -297,9 +300,129 @@ pub(crate) struct CachedRoster {
     pub peers: Vec<super::membership::MemberView>,
 }
 
+const ROSTER: &str = "roster-cache.json";
+
+// One secondary per daemon. A cold reader uses the last durable observation.
+// Leave headroom inside the 45s stale window for the next poll and jitter.
+const MAX_CHECKPOINT_LAG: u64 = 18;
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(15);
+pub(super) static ROSTER_CACHE: RosterCache = RosterCache(Mutex::new(None));
+
+#[derive(Default)]
+pub(super) struct RosterCache(Mutex<Option<Observation>>);
+
+struct Observation {
+    master: PathBuf,
+    association: FileStamp,
+    checkpoint: FileStamp,
+    saved: CachedRoster,
+    deferred: Option<CachedRoster>,
+}
+
+impl Observation {
+    fn current(&self, guard: &MigrationWriteLock) -> bool {
+        self.master == guard.canonical_master()
+            && self.association.is_current()
+            && self.checkpoint.is_current()
+    }
+
+    fn latest(&self) -> &CachedRoster {
+        self.deferred.as_ref().unwrap_or(&self.saved)
+    }
+
+    fn can_defer(&self, next: &CachedRoster, interval: Duration) -> bool {
+        let elapsed = next.observed_at.saturating_sub(self.saved.observed_at);
+        if interval > MAX_POLL_INTERVAL
+            || next.observed_at < self.latest().observed_at
+            || elapsed > MAX_CHECKPOINT_LAG
+        {
+            return false;
+        }
+        // Only numeric ages may drift. Losing or gaining a confirmation,
+        // like any other change to the roster, needs an immediate checkpoint.
+        let mut previous = self.saved.clone();
+        previous.observed_at = next.observed_at;
+        for (old, new) in previous.peers.iter_mut().zip(&next.peers) {
+            if let (Some(age), Some(fresh)) =
+                (old.last_confirmation_secs, new.last_confirmation_secs)
+            {
+                if age.saturating_add(elapsed).abs_diff(fresh) > MAX_CHECKPOINT_LAG {
+                    return false;
+                }
+                old.last_confirmation_secs = Some(fresh);
+            }
+        }
+        previous == *next
+    }
+}
+
+impl RosterCache {
+    pub(super) fn read(&self, guard: &MigrationWriteLock) -> anyhow::Result<Option<CachedRoster>> {
+        let files = PrivateStore::open(guard, super::membership::STORE)?;
+        let Some(bytes) = files.read(ROSTER, 128 * 1024)? else {
+            return Ok(None);
+        };
+        let saved: CachedRoster = serde_json::from_slice(&bytes)?;
+        let held = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(latest) = held
+            .as_ref()
+            .filter(|entry| entry.saved == saved && entry.current(guard))
+            .and_then(|entry| entry.deferred.as_ref())
+        {
+            return Ok(Some(latest.clone()));
+        }
+        Ok(Some(saved))
+    }
+
+    fn record(
+        &self,
+        master: &Path,
+        credential: &SecondaryCredential,
+        roster: CachedRoster,
+        interval: Option<Duration>,
+    ) -> anyhow::Result<()> {
+        let guard = crate::config::write_lock::acquire_for_migration(master)?;
+        let files = PrivateStore::open(&guard, super::membership::STORE)?;
+        let current: SecondaryCredential = serde_json::from_slice(
+            &files
+                .read("secondary.json", 8192)?
+                .context("association ended while roster was fetched")?,
+        )?;
+        ensure!(
+            current == *credential
+                && current.cluster_id == roster.cluster_id
+                && current.primary_node_id == roster.primary_node_id,
+            "association changed while roster was fetched"
+        );
+        let mut held = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let (Some(recent), Some(interval)) = (held.as_mut(), interval) {
+            if recent.current(&guard) && recent.can_defer(&roster, interval) {
+                recent.deferred = Some(roster);
+                return Ok(());
+            }
+        }
+        files.write(ROSTER, &serde_json::to_vec(&roster)?)?;
+        *held = Some(Observation {
+            master: guard.canonical_master().to_owned(),
+            association: files.stamp("secondary.json")?,
+            checkpoint: files.stamp(ROSTER)?,
+            saved: roster,
+            deferred: None,
+        });
+        Ok(())
+    }
+}
+
 pub(crate) async fn refresh_roster(
     credential: &SecondaryCredential,
     master: &Path,
+    interval: Option<Duration>,
 ) -> anyhow::Result<()> {
     #[derive(Deserialize)]
     struct Status {
@@ -354,23 +477,13 @@ pub(crate) async fn refresh_roster(
         peers: status.peers,
     };
     let path = master.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let guard = crate::config::write_lock::acquire_for_migration(&path)?;
-        let files = super::store::PrivateStore::open(&guard, super::membership::STORE)?;
-        let current: SecondaryCredential = serde_json::from_slice(
-            &files
-                .read("secondary.json", 8192)?
-                .context("association ended while roster was fetched")?,
-        )?;
-        ensure!(
-            current.cluster_id == roster.cluster_id
-                && current.primary_node_id == roster.primary_node_id,
-            "association changed while roster was fetched"
-        );
-        files.write("roster-cache.json", &serde_json::to_vec(&roster)?)
-    })
-    .await?
+    let credential = credential.clone();
+    tokio::task::spawn_blocking(move || ROSTER_CACHE.record(&path, &credential, roster, interval))
+        .await?
 }
+
+#[cfg(test)]
+mod roster_tests;
 
 #[cfg(test)]
 mod tests {

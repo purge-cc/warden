@@ -11,13 +11,14 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
-use ratatui::widgets::{Gauge, Paragraph, Widget};
+use ratatui::widgets::{Paragraph, Widget};
 
 use crate::ipc::protocol::TimeBucketDto;
 use crate::tracking::query_type::TypeBucket;
 use crate::tracking::time_series::hour_in_24h_window;
 use crate::tui::app::App;
 use crate::tui::format;
+use crate::tui::tabs::percentage_bar;
 use crate::tui::text::{fit, fit_tail, pad, width};
 use crate::tui::theme::{self, T};
 
@@ -488,25 +489,6 @@ fn block_bar_color(index: usize, width: usize) -> Color {
         T.gauge_high
     } else {
         T.gauge_critical
-    }
-}
-
-fn percentage_bar(buf: &mut Buffer, area: Rect, ratio: f64, color: Color) {
-    let ratio = ratio.clamp(0.0, 1.0);
-    Gauge::default()
-        .ratio(ratio)
-        .label("")
-        .use_unicode(true)
-        .gauge_style(Style::default().fg(color).bg(T.border_default))
-        .render(area, buf);
-    let full_cells = (f64::from(area.width) * ratio).floor() as u16;
-    for y in area.y..area.bottom() {
-        for x in area.x..area.x + full_cells {
-            buf[(x, y)]
-                .set_symbol("░")
-                .set_fg(color)
-                .set_bg(T.border_default);
-        }
     }
 }
 

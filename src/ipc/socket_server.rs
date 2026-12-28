@@ -118,7 +118,7 @@ pub struct DaemonState {
     /// Wrapped in an `Arc<ArcSwap<_>>` so that `warden token regenerate`'s
     /// IPC reload flow can swap in the new hash atomically, without a
     /// daemon restart. `handle_reload` in
-    /// `cli::commands::start` stores the reloaded config's hash after
+    /// `cli::commands::start::reload` stores the reloaded config's hash after
     /// every successful reload; authentication reads through the swap
     /// with `state.api_token_hash.load().as_deref()`.
     pub api_token_hash: Arc<arc_swap::ArcSwap<Option<String>>>,
@@ -136,11 +136,8 @@ pub struct DaemonState {
     /// test construction. The manager updates it atomically on each refresh.
     pub list_statuses: Option<Arc<ListStatusRegistry>>,
     /// Shared handle to the retry state machine (`data/list_state.toml`).
-    /// `None` when no list manager exists. The
-    /// `IpcCommand::Status` handler walks `lists.values()` to derive
-    /// the per-state counts surfaced as `ListDiagnostics`. The list
-    /// manager updates the inner map atomically on every refresh
-    /// transition.
+    /// Includes history for retired IDs. Status counts the configured
+    /// representatives that have a retry record.
     pub list_state: Option<Arc<std::sync::Mutex<crate::config::list_state::ListState>>>,
     /// Shared handle to the per-record `LocalRecordsHits` counter.
     /// `None` only in tests that don't exercise the local-DNS hits path;
@@ -1679,6 +1676,37 @@ fn auth_error_for(
     }
 }
 
+fn list_retry_diagnostics(state: &DaemonState) -> crate::ipc::protocol::ListDiagnostics {
+    use crate::config::list_state::ListStatus;
+
+    let mut counts = crate::ipc::protocol::ListDiagnostics::default();
+    let (Some(registry), Some(handle)) = (&state.list_statuses, &state.list_state) else {
+        return counts;
+    };
+
+    // The ledger survives removals and renames. Resolve one primary ID per
+    // configured source from a single routing generation, including aliases.
+    let sources = registry.snapshot_with_ids();
+    let stale_cutoff = time::OffsetDateTime::now_utc() - time::Duration::days(7);
+    let history = handle.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, id, _) in &sources {
+        let Some(entry) = id.as_ref().and_then(|id| history.lists.get(id)) else {
+            continue;
+        };
+        match entry.status {
+            ListStatus::Active => {
+                counts.active += 1;
+                if entry.last_success.is_some_and(|ts| ts < stale_cutoff) {
+                    counts.stale_over_7d += 1;
+                }
+            }
+            ListStatus::Pending => counts.pending += 1,
+            ListStatus::Failed => counts.failed += 1,
+        }
+    }
+    counts
+}
+
 async fn handle_status(state: &DaemonState) -> IpcResponse {
     // Query-log silent-drop counters. `None` when tracking
     // is off or no writer is currently attached — keeps the CLI's
@@ -1720,47 +1748,7 @@ async fn handle_status(state: &DaemonState) -> IpcResponse {
         || state.filter.domain_count(),
         |snapshot| snapshot.domain_count,
     );
-    // Walk the retry state machine and tally per-state counts. The walk
-    // runs under the existing `Mutex` so a concurrent `record_blocklist_*`
-    // call serialises through the same lock. `None` (no list_state
-    // wired) renders as zeros in the response, and the CLI omits
-    // the "Lists" diagnostic section accordingly.
-    let lc2_list_diagnostics = match &state.list_state {
-        Some(handle) => {
-            let now = time::OffsetDateTime::now_utc();
-            let stale_cutoff = now - time::Duration::days(7);
-            // Recover rather than panic on a poisoned lock: a prior panic
-            // elsewhere must not turn a ReadOnly `Status` query into a dropped
-            // connection. The snapshot is cloned out immediately, tolerating a
-            // possibly-torn read.
-            let snap = handle.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut active = 0u32;
-            let mut pending = 0u32;
-            let mut failed = 0u32;
-            let mut stale_over_7d = 0u32;
-            for entry in snap.lists.values() {
-                match entry.status {
-                    crate::config::list_state::ListStatus::Active => {
-                        active += 1;
-                        if let Some(ts) = entry.last_success {
-                            if ts < stale_cutoff {
-                                stale_over_7d += 1;
-                            }
-                        }
-                    }
-                    crate::config::list_state::ListStatus::Pending => pending += 1,
-                    crate::config::list_state::ListStatus::Failed => failed += 1,
-                }
-            }
-            crate::ipc::protocol::ListDiagnostics {
-                active,
-                pending,
-                failed,
-                stale_over_7d,
-            }
-        }
-        None => crate::ipc::protocol::ListDiagnostics::default(),
-    };
+    let lc2_list_diagnostics = list_retry_diagnostics(state);
     // `Arc<Option<...>>` → owned `Option<...>`. Deref once
     // through the `Arc`; `Option<ResourceBudgetSnapshot>` is `Copy` so
     // we move it out by value without allocating.
@@ -2579,8 +2567,8 @@ fn handle_tracking_stats(state: &DaemonState) -> IpcResponse {
 
     let blocked_pct = crate::tracking::engine::net_blocked_pct(total, blocked, refused);
     // The cache can only ever be consulted by queries
-    // that survive the block check (handler.rs: evaluate_with_overlay
-    // runs before cache.lookup_keyed), and blocked responses are never
+    // that survive the block check (handler.rs: the policy check runs
+    // before cache.lookup_keyed), and blocked responses are never
     // cached (they're instant to generate). A blocked query is
     // therefore a structural non-hit, not an incidental one; counting it
     // in this denominator only ever understated cache effectiveness, and
@@ -3966,7 +3954,7 @@ pub(crate) fn promoted_client(
 /// surgery on the master's `[tracking]` table, promote through the
 /// overlay-validating `write_value_validated_locked` (layout-preserving — see
 /// writer-01), trigger reload through the shared `reload_tx` channel so
-/// `apply_query_log_reload` in `start.rs` sees the flip and attaches /
+/// `apply_query_log_reload` in `start/reload.rs` sees the flip and attaches /
 /// detaches the writer accordingly.
 async fn handle_tracking_config_update(
     state: &DaemonState,

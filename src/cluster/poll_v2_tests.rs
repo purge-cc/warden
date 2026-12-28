@@ -622,21 +622,35 @@ async fn poll_modern(
     observe: Option<&ClusterObserve>,
 ) -> anyhow::Error {
     let (reload_tx, _reload_rx) = mpsc::channel(1);
+    poll_with_wait(node, peer, observe, &reload_tx, &mut None, None, &mut None)
+        .await
+        .unwrap_err()
+}
+
+async fn poll_with_wait(
+    node: &SettledNode,
+    peer: &Peer,
+    observe: Option<&ClusterObserve>,
+    reload_tx: &mpsc::Sender<Option<u32>>,
+    wait: &mut Option<super::ActivationWait>,
+    profiles: Option<&crate::profiles::ProfileResolver>,
+    last_hash: &mut Option<String>,
+) -> anyhow::Result<()> {
     super::poll_once_v2_observed(
         &reqwest::Client::builder().no_proxy().build().unwrap(),
         &peer.url,
         "fixture-token",
         &node.master,
-        &reload_tx,
-        &mut None,
+        reload_tx,
+        last_hash,
         None,
         None,
-        None,
+        profiles,
         &candidate_runtime(),
         observe,
+        wait,
     )
     .await
-    .unwrap_err()
 }
 
 fn corpus_requests(requests: &Mutex<Vec<String>>) -> Vec<String> {
@@ -739,6 +753,182 @@ async fn poll_installs_a_new_generation() {
     let pair = node.store.pair_state().unwrap();
     assert_eq!(pair.persisted, Some(next.generation));
     assert_eq!(pair.active, Some(node.corpus.generation.clone()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn overrun_waits_a_full_interval_and_short_polls_keep_their_cadence() {
+    let interval = Duration::from_secs(15);
+    let start = tokio::time::Instant::now();
+    let first = super::next_poll(None, interval).await;
+    assert_eq!(first, start);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let second = super::next_poll(Some(first), interval).await;
+    assert_eq!(second, first + interval);
+    tokio::time::advance(Duration::from_secs(73)).await;
+    let completed = tokio::time::Instant::now();
+    let third = super::next_poll(Some(second), interval).await;
+    assert_eq!(third, completed + interval);
+}
+
+#[tokio::test]
+async fn pending_generation_keeps_heartbeats_and_retries_only_after_the_deadline() {
+    use super::ActivationNotice;
+    use std::os::unix::fs::MetadataExt;
+
+    let node = settled_node().await;
+    let next = CorpusManifest::new(node.corpus.artifact.clone(), Vec::new(), Vec::new()).unwrap();
+    let replies = offering(&next);
+    let requests = Arc::clone(&replies.requests);
+    let peer = Peer::start(replies).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut wait = None;
+    let mut last_hash = Some("last-confirmed".to_owned());
+    let observe = Some(&node.observe);
+
+    let error = poll_with_wait(&node, &peer, observe, &tx, &mut wait, None, &mut last_hash)
+        .await
+        .unwrap_err();
+    assert!(error.is::<super::ActivationPending>());
+    assert_eq!(
+        wait.as_mut().unwrap().take_notice(),
+        ActivationNotice::Started
+    );
+    // The consumer has dequeued the request but activation is still in flight.
+    assert_eq!(rx.try_recv().unwrap(), None);
+    let object = node
+        .store
+        .object_path(&node.corpus.sources[0].body.sha256)
+        .unwrap();
+    let pair_path = object.parent().unwrap().parent().unwrap().join("pair.json");
+    let pair = std::fs::File::open(&pair_path).unwrap();
+    for _ in 0..5 {
+        let error = poll_with_wait(&node, &peer, observe, &tx, &mut wait, None, &mut last_hash)
+            .await
+            .unwrap_err();
+        assert!(error.is::<super::ActivationPending>());
+        assert_eq!(
+            wait.as_mut().unwrap().take_notice(),
+            ActivationNotice::Waiting
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+    assert_eq!(
+        std::fs::metadata(pair_path).unwrap().ino(),
+        pair.metadata().unwrap().ino()
+    );
+    assert_eq!(corpus_requests(&requests), [CORPUS_MANIFEST_REQUEST]);
+    assert_eq!(requests.lock().unwrap().len(), 7);
+    assert_eq!(last_hash.as_deref(), Some("last-confirmed"));
+
+    let pending = wait.as_mut().unwrap();
+    pending.requested_at -= super::ACTIVATION_RETRY;
+    pending.started_at -= super::ACTIVATION_RETRY;
+    let error = poll_with_wait(&node, &peer, observe, &tx, &mut wait, None, &mut last_hash)
+        .await
+        .unwrap_err();
+    assert!(error.is::<super::ActivationPending>());
+    assert_eq!(
+        wait.as_mut().unwrap().take_notice(),
+        ActivationNotice::Overdue
+    );
+    assert_eq!(
+        wait.as_mut().unwrap().take_notice(),
+        ActivationNotice::Waiting
+    );
+    assert_eq!(rx.try_recv().unwrap(), None);
+
+    let ledger = crate::cluster::apply::load_persisted(&node.master)
+        .unwrap()
+        .unwrap();
+    let resolver = crate::profiles::ProfileResolver::build_with_policy_identity(
+        &crate::config::schema::ConfigV1::test_scaffold(),
+        &crate::config::custom_list::CustomListStore::new(),
+        crate::operator_rules::activation::ActivePolicyIdentity {
+            daemon_instance_id: "secondary-instance".into(),
+            config_revision: ledger.config_revision,
+            operator_policy_hash: ledger.manifest.operator_policy_hash,
+            resolver_generation: 1,
+        },
+    );
+    node.store
+        .mark_active(&next.generation, &next.artifact)
+        .unwrap();
+    node.observe
+        .record_active_pair(next.artifact.clone(), next.generation.clone());
+    let mut acknowledged = offering(&next);
+    acknowledged.heartbeat = serde_json::to_vec(&HeartbeatV2Response {
+        desired: next.artifact.clone(),
+        active_acknowledged: true,
+        desired_corpus: Some(next.generation.clone()),
+        corpus_acknowledged: true,
+    })
+    .unwrap();
+    let peer = Peer::start(acknowledged).await;
+    poll_with_wait(
+        &node,
+        &peer,
+        observe,
+        &tx,
+        &mut wait,
+        Some(&resolver),
+        &mut last_hash,
+    )
+    .await
+    .unwrap();
+    assert_eq!(last_hash, Some(next.artifact.artifact_hash));
+    assert!(wait.is_none());
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn pending_activation_preserves_failures_and_never_delays_a_changed_target() {
+    let node = settled_node().await;
+    let next = CorpusManifest::new(node.corpus.artifact.clone(), Vec::new(), Vec::new()).unwrap();
+    let peer = Peer::start(offering(&next)).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut wait = None;
+    let observe = Some(&node.observe);
+    let error = poll_with_wait(&node, &peer, observe, &tx, &mut wait, None, &mut None)
+        .await
+        .unwrap_err();
+    assert!(error.is::<super::ActivationPending>());
+    assert_eq!(rx.try_recv().unwrap(), None);
+
+    let mut failed = offering(&next);
+    failed.heartbeat_status = StatusCode::SERVICE_UNAVAILABLE;
+    failed.heartbeat = b"CorpusActivationPending".to_vec();
+    let peer = Peer::start(failed).await;
+    let error = poll_with_wait(&node, &peer, observe, &tx, &mut wait, None, &mut None)
+        .await
+        .unwrap_err();
+    assert!(!error.is::<super::ActivationPending>());
+    assert!(error.to_string().contains("503"));
+    assert!(wait.is_some());
+
+    let changed = corpus_of(&node.corpus.artifact, CORPUS_BODY, 1_800_000_060);
+    let peer = Peer::start(offering(&changed)).await;
+    let error = poll_with_wait(&node, &peer, observe, &tx, &mut wait, None, &mut None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("CorpusSourcePlanMismatch"),
+        "{error:#}"
+    );
+    assert!(wait.is_none());
+    let pair = node.store.pair_state().unwrap();
+    assert_eq!(pair.desired, Some(changed.generation));
+    assert_eq!(pair.persisted, Some(next.generation));
+    assert_eq!(pair.active, Some(node.corpus.generation));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 /// The list-only path: the policy is the same, so the store's pointer still
@@ -1023,6 +1213,10 @@ fn persisted_artifact_retries_activation_after_a_rejected_reload_without_reapply
         &reload_tx,
     )
     .is_err());
+    assert!(matches!(
+        reload_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
     assert!(super::ensure_active_convergence(
         Some(&desired),
         Some(&active),

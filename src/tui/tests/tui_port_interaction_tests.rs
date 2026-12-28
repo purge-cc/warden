@@ -612,7 +612,7 @@ async fn policy_navigation_preserves_the_hidden_draft_and_recovery_dialog() {
         prefix_outcome: None,
         discard_operations: None,
     });
-    let expected_leaf = next_visible_leaf(&app);
+    let expected_leaf = app.active_leaf.next();
     assert!(
         !handle_key(
             &mut app,

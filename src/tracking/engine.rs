@@ -921,9 +921,8 @@ impl StatsEngine {
             );
             // Per-bit blocked counter. Pre-seeded at start.rs so the
             // hot path is `get` + `Relaxed::fetch_add`.
-            // Bits not pre-seeded (anonymous overlay sources, future
-            // legacy configs) are silently ignored — never lock a shard
-            // at runtime.
+            // Bits not pre-seeded are silently ignored — never lock a
+            // shard at runtime.
             if let Some(bit) = block_list_bit {
                 if let Some(counter) = self.list_blocked.get(&bit) {
                     counter.fetch_add(1, Ordering::Relaxed);

@@ -197,7 +197,6 @@ fn read_string(blob: &[u8], offset: u32) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     /// Build a fixture pair of files inside a tempdir using the
     /// `oui-pack` layout, then open it and exercise lookups.
@@ -326,15 +325,5 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let err = OuiTable::open(tmp.path()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    }
-
-    /// Side-effect test used to keep `Write` imported when the doctest
-    /// path is otherwise unused — silences the unused-import warning
-    /// without `#[allow]` on the import itself.
-    #[test]
-    fn _io_write_is_in_scope() {
-        let mut v: Vec<u8> = Vec::new();
-        v.write_all(b"x").unwrap();
-        assert_eq!(v, b"x");
     }
 }

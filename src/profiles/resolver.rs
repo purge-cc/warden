@@ -66,6 +66,8 @@ use crate::config::cidr::Cidr;
 use crate::config::custom_list::CustomListStore;
 use crate::config::list_state::ListState;
 use crate::config::schema::{AdminRule, ConfigV1, Group, Id, ScheduleTargetType};
+use crate::config::settings::LocalDnsConfig;
+use crate::dns::local::{build_data, LocalData};
 use crate::filter::operator_rules::CompiledOperatorRules;
 use crate::ipc::protocol::{MacDropDto, MacDropReason, MappedDeviceDto};
 use crate::lists::source_key::SourceBitMap;
@@ -122,12 +124,16 @@ pub struct Resolution {
     pub matched_subnet: Option<Id>,
     /// Schedule id that overrode at level 2.
     pub matched_schedule: Option<Id>,
-    /// Resolver generation acquired with the profile and overlay.
+    /// Resolver generation acquired with the profile.
     pub policy_generation: u64,
+    /// The map that gave every field above. The global records and the device
+    /// names of one query come from it too, also for a refused source, so a
+    /// reload in the middle of a query cannot hide a name from both.
+    map: Arc<ResolverMap>,
 }
 
 impl Resolution {
-    fn refused(policy_generation: u64) -> Self {
+    fn refused(map: Arc<ResolverMap>) -> Self {
         Self {
             profile: None,
             level: None,
@@ -136,8 +142,39 @@ impl Resolution {
             matched_group: None,
             matched_subnet: None,
             matched_schedule: None,
-            policy_generation,
+            policy_generation: map.policy_identity.resolver_generation,
+            map,
         }
+    }
+
+    /// The global `[local_dns]` table.
+    pub(crate) fn global_records(&self) -> &LocalData {
+        &self.map.global_records
+    }
+
+    /// The `[local_dns]` section that the map was built from.
+    pub(crate) fn local_dns(&self) -> &LocalDnsConfig {
+        &self.map.source_config.local_dns
+    }
+
+    /// Existence-only probe: is `qname` a configured `network_name` (exact
+    /// or via some device's wildcard), regardless of whether that device is
+    /// currently reachable?
+    ///
+    /// Exists so the DNS handler can tell "not one of our names — fall
+    /// through to the normal query path" apart from "one of our names, but
+    /// the device is offline — answer NXDOMAIN". Both cases return `None`
+    /// from [`ProfileResolver::resolve_network_name`], so that method alone
+    /// cannot distinguish them.
+    pub fn network_name_is_configured(&self, qname: &str) -> bool {
+        // Same zero-alloc fast path as resolve_network_name — this is the
+        // method dns/handler.rs calls on EVERY A query, so the allocation
+        // avoided here is the one that actually sits on the hot path.
+        if self.map.network_names.is_empty() && self.map.network_name_wildcards.is_empty() {
+            return false;
+        }
+        let qname_lower = qname.to_ascii_lowercase();
+        ProfileResolver::network_name_device_id(&self.map, &qname_lower).is_some()
     }
 }
 
@@ -230,6 +267,9 @@ struct ResolverMap {
     source_config: Arc<ConfigV1>,
     source_custom_lists: Arc<CustomListStore>,
     source_operator_rules: Option<Arc<CompiledOperatorRules>>,
+    /// The global `[local_dns]` table. It is here so that one swap changes it
+    /// together with the profiles and their records.
+    global_records: Arc<LocalData>,
     /// Every profile referenced by the config, pre-resolved. Shared as
     /// `Arc<ResolvedProfile>` so each indexed entry just clones a handle.
     /// Retained on the map even though every hot-path lookup goes
@@ -238,7 +278,7 @@ struct ResolverMap {
     /// introspection CLIs to list every profile the daemon knows about.
     #[allow(dead_code)]
     profiles: HashMap<Id, Arc<ResolvedProfile>>,
-    /// Devices keyed by their pinned IP, always in [`canonical_ip`] form.
+    /// Devices keyed by their pinned IP, always folded with `to_canonical`.
     /// Both sides of every probe must agree on one spelling per address,
     /// or an IPv4 pin is unreachable from a dual-stack listener.
     devices_by_ip: HashMap<IpAddr, Arc<DeviceIndex>>,
@@ -296,6 +336,15 @@ struct ResolverMap {
     /// [`ProfileResolver::resolve_network_name`]'s suffix scan — mirrors
     /// `dns/local.rs`'s `suffix_index` pattern at 1/10th the scale.
     network_name_wildcards: Vec<(CompactString, Id)>,
+}
+
+/// The generation only: a log line must never print the config or a table.
+impl std::fmt::Debug for ResolverMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolverMap")
+            .field("generation", &self.policy_identity.resolver_generation)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -403,6 +452,7 @@ impl ProfileResolver {
             None,
             ActivePolicyIdentity::default(),
             &arp_by_ip,
+            Arc::new(build_data(&config.local_dns)),
             MapBuild::Policy,
         );
         Self {
@@ -451,6 +501,7 @@ impl ProfileResolver {
             Some(rules),
             identity,
             &arp_by_ip,
+            Arc::new(build_data(&config.local_dns)),
             MapBuild::Policy,
         );
         Self {
@@ -465,12 +516,6 @@ impl ProfileResolver {
         }
     }
 
-    /// Atomically replace projected runtime data and its compiled V5 policy.
-    pub fn swap_with_operator_rules(&self, config: &ConfigV1, rules: Arc<CompiledOperatorRules>) {
-        let identity = self.inner.load().policy_identity.clone();
-        self.swap_with_operator_rules_and_policy_identity(config, rules, identity);
-    }
-
     /// Atomically replace projected data, compiled V5 policy, and its
     /// externally-captured identity.  The swap loop derives only the
     /// monotonic resolver generation; all semantic identity comes from the
@@ -482,6 +527,7 @@ impl ProfileResolver {
         mut identity: ActivePolicyIdentity,
     ) -> ActivePolicyIdentity {
         let source_config = Arc::new(config.clone());
+        let global_records = Arc::new(build_data(&config.local_dns));
         let arp_by_ip = self.publish_arp_read(build_arp_snapshot);
         loop {
             let current = self.inner.load_full();
@@ -496,6 +542,7 @@ impl ProfileResolver {
                 Some(Arc::clone(&rules)),
                 identity.clone(),
                 &arp_by_ip.by_ip,
+                Arc::clone(&global_records),
                 MapBuild::Policy,
             );
             let previous = self.inner.compare_and_swap(&current, Arc::new(map));
@@ -546,6 +593,7 @@ impl ProfileResolver {
             None,
             identity,
             &arp_by_ip,
+            Arc::new(build_data(&config.local_dns)),
             MapBuild::Policy,
         );
         Self {
@@ -569,6 +617,7 @@ impl ProfileResolver {
     ) -> ActivePolicyIdentity {
         let source_config = Arc::new(config.clone());
         let source_custom_lists = Arc::new(custom_lists.clone());
+        let global_records = Arc::new(build_data(&config.local_dns));
         let arp_by_ip = self.publish_arp_read(build_arp_snapshot);
         loop {
             let current = self.inner.load_full();
@@ -583,6 +632,7 @@ impl ProfileResolver {
                 None,
                 identity.clone(),
                 &arp_by_ip.by_ip,
+                Arc::clone(&global_records),
                 MapBuild::Policy,
             );
             let previous = self.inner.compare_and_swap(&current, Arc::new(map));
@@ -635,6 +685,7 @@ impl ProfileResolver {
                 current.source_operator_rules.clone(),
                 identity.clone(),
                 &arp_by_ip.by_ip,
+                Arc::clone(&current.global_records),
                 MapBuild::ScheduleTick,
             );
             let previous = self.inner.compare_and_swap(&current, Arc::new(map));
@@ -647,7 +698,7 @@ impl ProfileResolver {
     /// Resolve a query source IP through the 5-level chain. Each level
     /// short-circuits on the first match.
     ///
-    /// Reads only the current `ArcSwap` guards — the schedule level is
+    /// Reads only the current map and ARP snapshot — the schedule level is
     /// pre-computed at config swap (and on every 60s schedule tick), so
     /// this fn never consults the wall clock directly.
     pub fn resolve(&self, ip: &IpAddr) -> Resolution {
@@ -661,15 +712,17 @@ impl ProfileResolver {
     }
 
     fn resolve_with(&self, ip: &IpAddr, audit: bool) -> Resolution {
-        let map = self.inner.load();
+        let map = self.inner.load_full();
         let arp = self.arp_by_ip.load();
 
         // Normalise once and probe everything below with it. Doing it
         // per-lookup is how the levels drift apart: a mapped source that
         // hit the device index but missed the IPv4-keyed ARP snapshot
         // would take the "no ARP entry, trust the pin" arm and skip MAC
-        // enforcement entirely.
-        let ip = canonical_ip(*ip);
+        // enforcement entirely. Only the IPv4-*mapped* `::ffff:a.b.c.d` folds:
+        // the deprecated IPv4-*compatible* `::a.b.c.d` is a different address
+        // and `to_ipv4` would wrongly fold it.
+        let ip = ip.to_canonical();
 
         // Identify the device. An operator can pin the device by IP
         // (direct lookup) OR by MAC (ARP-based lookup). Under MAC
@@ -758,6 +811,7 @@ impl ProfileResolver {
                     matched_subnet: None,
                     matched_schedule: Some(sched_hit.id.clone()),
                     policy_generation: map.policy_identity.resolver_generation,
+                    map,
                 };
             }
 
@@ -772,6 +826,7 @@ impl ProfileResolver {
                     matched_subnet: None,
                     matched_schedule: None,
                     policy_generation: map.policy_identity.resolver_generation,
+                    map,
                 };
             }
 
@@ -790,6 +845,7 @@ impl ProfileResolver {
                         matched_subnet: None,
                         matched_schedule: None,
                         policy_generation: map.policy_identity.resolver_generation,
+                        map,
                     };
                 }
             }
@@ -797,11 +853,7 @@ impl ProfileResolver {
 
         // Level 4 — subnet longest-prefix match. Applies both to devices
         // that have no group / direct / schedule mapping AND to anonymous
-        // sources that matched no device row. When a device IS matched
-        // here (the source IP belongs to a configured device whose own
-        // 1-3 levels didn't fire), its overlay still applies — the
-        // operator's per-device exception ought to bind regardless of
-        // which resolver level produced the profile.
+        // sources that matched no device row.
         //
         // Scaling: this is an O(n_subnets) linear scan per DNS query.
         // `map.subnets` is sorted prefix-DESC at build time so the first
@@ -838,6 +890,7 @@ impl ProfileResolver {
                     matched_subnet: Some(sn.id.clone()),
                     matched_schedule: None,
                     policy_generation: map.policy_identity.resolver_generation,
+                    map,
                 };
             }
         }
@@ -853,8 +906,9 @@ impl ProfileResolver {
                 matched_subnet: None,
                 matched_schedule: None,
                 policy_generation: map.policy_identity.resolver_generation,
+                map,
             },
-            None => Resolution::refused(map.policy_identity.resolver_generation),
+            None => Resolution::refused(map),
         }
     }
 
@@ -902,7 +956,7 @@ impl ProfileResolver {
         self.inner
             .load()
             .devices_by_ip
-            .get(&canonical_ip(*ip))
+            .get(&ip.to_canonical())
             .map(|d| d.display_name.clone())
     }
 
@@ -1025,11 +1079,11 @@ impl ProfileResolver {
         }
     }
 
-    /// Shared name → device-id lookup behind [`Self::resolve_network_name`]
-    /// and [`Self::network_name_is_configured`]: exact match first, then a
+    /// Shared name → device-id lookup behind [`Self::resolve_network_name`] and
+    /// [`Resolution::network_name_is_configured`]: exact match first, then a
     /// depth-descending suffix walk of the wildcard apexes.
     ///
-    /// Takes the caller's already-loaded [`ResolverMap`] guard rather than
+    /// Takes the caller's already-loaded [`ResolverMap`] rather than
     /// re-reading the `ArcSwap`, so a caller that needs both the id and the
     /// `DeviceIndex` behind it sees one consistent snapshot.
     ///
@@ -1062,7 +1116,8 @@ impl ProfileResolver {
         })
     }
 
-    /// Resolve a `network_name` query to that device's current IP.
+    /// Resolve a `network_name` query to that device's current IP. The name
+    /// and the device come from the map of `resolution`, the query's own.
     /// Exact match first, then (if the config declared
     /// `network_name_wildcard = true` for some device) a depth-descending
     /// suffix walk of `network_name_wildcards` — same longest-match
@@ -1085,9 +1140,9 @@ impl ProfileResolver {
     /// `None` means either the name isn't configured, or it is but the
     /// device has neither a pinned IP nor a current ARP entry (never
     /// observed / offline). Callers that must tell those apart use
-    /// [`Self::network_name_is_configured`].
-    pub fn resolve_network_name(&self, qname: &str) -> Option<IpAddr> {
-        let map = self.inner.load();
+    /// [`Resolution::network_name_is_configured`].
+    pub fn resolve_network_name(&self, resolution: &Resolution, qname: &str) -> Option<IpAddr> {
+        let map = &resolution.map;
         // Zero-alloc fast path for the ~100% of operators not using this
         // feature (and the ~100% of queries, for those who are): skip the
         // to_ascii_lowercase() heap allocation below when no device has a
@@ -1099,7 +1154,7 @@ impl ProfileResolver {
         }
         let qname_lower = qname.to_ascii_lowercase();
 
-        let device_id = Self::network_name_device_id(&map, &qname_lower)?;
+        let device_id = Self::network_name_device_id(map, &qname_lower)?;
         let dev = map.devices_by_id.get(&device_id)?;
 
         if let Some(ip) = dev.configured_ip {
@@ -1129,27 +1184,6 @@ impl ProfileResolver {
         // whatever order the ARP HashMap happened to iterate in.
         candidates.sort();
         candidates.first().copied()
-    }
-
-    /// Existence-only probe: is `qname` a configured `network_name` (exact
-    /// or via some device's wildcard), regardless of whether that device is
-    /// currently reachable?
-    ///
-    /// Exists so the DNS handler can tell "not one of our names — fall
-    /// through to the normal query path" apart from "one of our names, but
-    /// the device is offline — answer NXDOMAIN". Both cases return `None`
-    /// from [`Self::resolve_network_name`], so that method alone cannot
-    /// distinguish them.
-    pub fn network_name_is_configured(&self, qname: &str) -> bool {
-        let map = self.inner.load();
-        // Same zero-alloc fast path as resolve_network_name — this is the
-        // method dns/handler.rs calls on EVERY A query, so the allocation
-        // avoided here is the one that actually sits on the hot path.
-        if map.network_names.is_empty() && map.network_name_wildcards.is_empty() {
-            return false;
-        }
-        let qname_lower = qname.to_ascii_lowercase();
-        Self::network_name_device_id(&map, &qname_lower).is_some()
     }
 
     /// Test-only: inject a synthetic ARP snapshot so MAC-verification
@@ -1376,6 +1410,9 @@ fn build_resolver_map(
     policy_identity: ActivePolicyIdentity,
     // The caller's one ARP read, which it also stores as the snapshot.
     arp_by_ip: &HashMap<IpAddr, CompactString>,
+    // Built from `source_config` by a start or a reload, and handed on by the
+    // schedule tick.
+    global_records: Arc<LocalData>,
     reason: MapBuild,
 ) -> ResolverMap {
     let config = source_config.as_ref();
@@ -1456,7 +1493,6 @@ fn build_resolver_map(
     let mut devices_by_ip: HashMap<IpAddr, Arc<DeviceIndex>> = HashMap::new();
     let mut devices_by_mac: HashMap<CompactString, Arc<DeviceIndex>> = HashMap::new();
     let mut devices_by_id: HashMap<Id, Arc<DeviceIndex>> = HashMap::new();
-    // Per-device overlays parallel the device index. Only
     // Device-network-name indexes. Both are config-static; the IP
     // behind a name is looked up at query time against the
     // independently-refreshed ARP snapshot.
@@ -1512,7 +1548,7 @@ fn build_resolver_map(
         }
 
         if let Some(ip) = dev.ip {
-            devices_by_ip.insert(canonical_ip(ip), index.clone());
+            devices_by_ip.insert(ip.to_canonical(), index.clone());
         }
         if let Some(ref pin) = mac_pin {
             devices_by_mac.insert(pin.clone(), index.clone());
@@ -1535,7 +1571,7 @@ fn build_resolver_map(
                 // One canonical binding, so the guard below and the insert
                 // cannot disagree on the key and let an ARP-learned address
                 // clobber another device's configured pin.
-                let arp_ip = canonical_ip(arp_ip);
+                let arp_ip = arp_ip.to_canonical();
                 if devices_by_ip.contains_key(&arp_ip) {
                     continue;
                 }
@@ -1729,10 +1765,6 @@ fn build_resolver_map(
     // Level 2 resolution returns the active schedule's profile,
     // specialised for the device that will actually consume it — which
     // means `unfiltered` and nothing else.
-    let mut schedule_id_to_profile_id: HashMap<&Id, &Id> = HashMap::new();
-    for sc in &config.schedules {
-        schedule_id_to_profile_id.insert(&sc.id, &sc.profile);
-    }
     let mut active_schedule_by_device: HashMap<Id, Arc<ScheduleMatch>> =
         HashMap::with_capacity(raw_active_schedule.len());
     for (dev_id, sched_match) in raw_active_schedule {
@@ -1793,6 +1825,7 @@ fn build_resolver_map(
         source_config,
         source_custom_lists,
         source_operator_rules,
+        global_records,
     }
 }
 
@@ -1841,192 +1874,6 @@ fn cidr_prefix_len(cidr: &Cidr) -> u8 {
     match cidr {
         Cidr::V4 { prefix, .. } => *prefix,
         Cidr::V6 { prefix, .. } => *prefix,
-    }
-}
-
-// ── per-device overlay decision (truth table) ───────────────────
-
-/// Which side of the `apply_overlay` decision was responsible
-/// for the verdict. Mirrors `crate::tracking::RuleSource` at the type
-/// level but stays attribution-only — the caller turns this enum plus
-/// the live profile / device ids into a `RuleSource` for tracking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttribSource {
-    /// Profile-level allow/deny matched.
-    Profile,
-    /// Device-level allow/deny matched (or override allowed past a
-    /// profile deny, truth table row 7).
-    Device,
-}
-
-/// Outcome of `apply_overlay`. The caller maps each
-/// variant to the per-query bool + `RuleSource` attribution; the
-/// pure fn stays decoupled from the live entity ids so the truth
-/// table can be unit-tested without setting up a full resolver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverlayDecision {
-    /// Forward the query (allow). Carries the layer attribution and
-    /// whether the `[OVERRIDE]` badge applies (row 7).
-    Allow {
-        source: AttribSource,
-        override_used: bool,
-    },
-    /// Block the query (deny). Carries the layer attribution.
-    Block { source: AttribSource },
-    /// No overlay-or-profile-allow/deny rule matched at this layer.
-    /// Caller falls through to `FilterEngine::evaluate` — bitmask +
-    /// advanced rules + default Forward.
-    FallThrough,
-}
-
-/// Per-query layer probe results, fed into [`apply_overlay`].
-///
-/// One boolean per decision-relevant layer keeps `apply_overlay` a pure fn
-/// over the flags + the override switch. The DNS handler computes these by
-/// calling `crate::filter::engine::domain_matches_set` on the device's
-/// overlay sets and the profile's deny set — two probes for the overlay
-/// plus the profile-deny probe the evaluator already does internally.
-///
-/// There is no `profile_allow_hit` field: no reader would consult it
-/// (every FallThrough row ignores profile-allow, and the fall-through
-/// caller's `filter.evaluate` re-derives it), so computing it would be a
-/// dead per-query HashSet walk on the hot path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LayerHits {
-    pub profile_deny_hit: bool,
-    pub device_allow_hit: bool,
-    pub device_deny_hit: bool,
-}
-
-/// Enforce the truth table below — the **single** decision seat for
-/// combining profile-level and device-level allow/deny hits.
-///
-/// Pure function: same inputs → same `OverlayDecision`. The 9-row truth
-/// table is unit-tested across every combination in the resolver test
-/// module.
-///
-/// The 9 rows (PA = profile.allow, PD = profile.deny, DA = device.allow,
-/// DD = device.deny, OVR = `Device.override_profile_deny`). PA is shown
-/// for completeness but is **not** an `apply_overlay` input: it never
-/// changes a Result versus its PA=– twin — the FallThrough rows delegate
-/// profile-allow to the caller's `filter.evaluate` — so the field was
-/// dropped from [`LayerHits`].
-///
-/// | # | PA | PD | DA | DD | OVR | Result | Source |
-/// |---|----|----|----|----|----|--------|--------|
-/// | 0 | – | – | – | – | – | FallThrough | (none) |
-/// | 1 | ✓ | – | – | – | – | FallThrough | Profile (caller) |
-/// | 2 | – | ✓ | – | – | – | FallThrough | Profile (caller) |
-/// | 3 | – | – | ✓ | – | – | Allow      | Device |
-/// | 4 | – | – | – | ✓ | – | Block      | Device |
-/// | 5 | ✓ | – | – | ✓ | – | Block      | Device (additive deny) |
-/// | 6 | – | ✓ | ✓ | – | F | Block      | Profile (refused at edit time; defensive on drift) |
-/// | 7 | – | ✓ | ✓ | – | T | Allow      | Device \[OVERRIDE\] |
-/// | 8 | – | ✓ | – | ✓ | – | Block      | Profile (Device adds nothing) |
-///
-/// **Why rows 1 / 2 return `FallThrough`:** when no device-side rule
-/// fires, the truth table delegates to the profile evaluator. The pure
-/// fn doesn't have the bitmask / advanced-rule layers in scope; rather
-/// than re-implementing them here, the caller runs `filter.evaluate` on
-/// `FallThrough`, which already handles profile.allow_domains /
-/// profile.deny_domains / the generation's per-profile list policy /
-/// advanced rules in one pass.
-/// This keeps the byte-identical baseline for empty overlays trivial:
-/// when both DA/DD are false the function always returns `FallThrough`,
-/// regardless of PA/PD — same code path as a device with no overlay.
-///
-/// **Why row 6 defensively chooses Profile-wins on drift:** the CLI /
-/// TUI refuses the `device.allow X + profile.deny X + override=false`
-/// combination at edit time, so the daemon should never see this row
-/// on a fresh config. If the operator hand-edits the master TOML to
-/// produce drift, the safer fallback is "profile-wins" (the default
-/// profile must be restrictive) rather than letting the per-device
-/// allow silently punch through a profile-level block.
-///
-/// This function performs ZERO HashSet probes — the caller has already
-/// done them. Compiles to a small chain of `if` statements; no
-/// allocations.
-pub fn apply_overlay(hits: LayerHits, override_profile_deny: bool) -> OverlayDecision {
-    // profile-allow is not an input. Truth-table rows 0/1/2 — any case
-    // with no device-side hit — return `FallThrough` regardless of
-    // profile-allow, and the caller then runs `filter.evaluate`, which
-    // re-derives profile-allow itself.
-    let LayerHits {
-        profile_deny_hit,
-        device_allow_hit,
-        device_deny_hit,
-    } = hits;
-
-    // Row 7 / 6: device.allow + profile.deny — the OVERRIDE branch.
-    // Probed FIRST among device-touching rows because this is the
-    // operator's most ergonomically important case (the TUI scope-menu
-    // surfaces it explicitly). The override flag decides ALLOW vs
-    // defensive DENY.
-    if device_allow_hit && profile_deny_hit {
-        if override_profile_deny {
-            return OverlayDecision::Allow {
-                source: AttribSource::Device,
-                override_used: true,
-            };
-        }
-        // Row 6 (drift defensive): profile-wins — see fn-doc reasoning.
-        return OverlayDecision::Block {
-            source: AttribSource::Profile,
-        };
-    }
-
-    // Row 8: device.deny + profile.deny → DENY, attribution Profile
-    // (Device adds nothing — the profile would deny the domain anyway,
-    // so the audit log + query log surface the higher-up layer).
-    if device_deny_hit && profile_deny_hit {
-        return OverlayDecision::Block {
-            source: AttribSource::Profile,
-        };
-    }
-
-    // Rows 4 / 5: device.deny alone (or with profile.allow on the same
-    // domain). Device.deny is "additive deny" — wins over profile.allow
-    // because a per-device exception to deny a normally-allowed domain
-    // is the operator's explicit intent.
-    if device_deny_hit {
-        return OverlayDecision::Block {
-            source: AttribSource::Device,
-        };
-    }
-
-    // Row 3: device.allow alone (no profile-level deny on the same
-    // domain). Pure per-device allow — operator pinned this exception.
-    if device_allow_hit {
-        return OverlayDecision::Allow {
-            source: AttribSource::Device,
-            override_used: false,
-        };
-    }
-
-    // Rows 0 / 1 / 2: device-side silent. Caller falls through to
-    // `filter.evaluate` which handles profile.allow / profile.deny /
-    // bitmask / advanced rules.
-    OverlayDecision::FallThrough
-}
-
-/// One spelling per address. `::ffff:10.0.0.5` and `10.0.0.5` are the same
-/// host, so every index and every compare here has to agree on which of the
-/// two it means.
-///
-/// A dual-stack listener (`listen = "[::]:53"`) hands every IPv4 peer as
-/// `::ffff:a.b.c.d` while the operator pins `10.0.0.5`; without this the
-/// device is unreachable, and `Cidr::contains` being family-strict makes the
-/// subnet level miss too.
-///
-/// Only the IPv4-*mapped* prefix folds. The deprecated IPv4-*compatible*
-/// `::a.b.c.d` is a different address and `to_ipv4` would wrongly fold it.
-///
-/// Branch-only, `Copy` in and out: this runs per DNS query.
-#[inline]
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
     }
 }
 
@@ -2194,7 +2041,7 @@ fn mac_drop_at(
     map: &ResolverMap,
     arp: &HashMap<IpAddr, CompactString>,
 ) -> Option<MacDropDto> {
-    let ip = canonical_ip(pinned);
+    let ip = pinned.to_canonical();
     let (reason, owner) = match match_device(map, arp, ip) {
         DeviceMatch::Accepted(_) | DeviceMatch::NoDevice => return None,
         DeviceMatch::NoMac { .. } => (MacDropReason::NoMac, None),
@@ -2377,7 +2224,7 @@ fn address_profile_name(
         // Same normalisation `resolve` applies to the query source, or a pin
         // written in mapped form is shown the global default while the
         // resolver actually hands that device the subnet's profile.
-        let ip = canonical_ip(ip);
+        let ip = ip.to_canonical();
         for sn in &map.subnets {
             if sn.cidr.contains(ip) {
                 return sn.profile.filtered.name.to_string();
@@ -2401,7 +2248,10 @@ mod policy_snapshot_tests {
     use super::*;
     use crate::config::custom_list::CompiledCustomList;
     use crate::config::schema::Profile;
+    use crate::config::settings::{LocalDnsRecord, LocalDnsRecordType};
+    use hickory_proto::rr::{RData, RecordType};
     use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
 
     fn identity(revision: &str) -> ActivePolicyIdentity {
         ActivePolicyIdentity {
@@ -2431,6 +2281,24 @@ mod policy_snapshot_tests {
             },
         )]);
         (config, store)
+    }
+
+    fn global_nas(ip: Ipv4Addr) -> Vec<LocalDnsRecord> {
+        vec![LocalDnsRecord {
+            domain: "nas.home".into(),
+            record_type: LocalDnsRecordType::A,
+            value: ip.to_string(),
+            match_subdomains: false,
+            ttl_secs: None,
+        }]
+    }
+
+    fn nas_in(table: &LocalData) -> Option<Ipv4Addr> {
+        let records = table.lookup("nas.home", RecordType::A).hit()?;
+        match records[0].data {
+            RData::A(ref a) => Some(a.0),
+            ref other => panic!("expected an A record, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2471,6 +2339,10 @@ mod policy_snapshot_tests {
             assert!(Arc::ptr_eq(
                 &retained.source_custom_lists,
                 &current.source_custom_lists
+            ));
+            assert!(Arc::ptr_eq(
+                &retained.global_records,
+                &current.global_records
             ));
             let current_pack = &current.source_custom_lists[&pack_id];
             assert_eq!(retained_pack.allow.as_ptr(), current_pack.allow.as_ptr());
@@ -2526,6 +2398,94 @@ mod policy_snapshot_tests {
     }
 
     #[test]
+    fn a_resolution_keeps_the_global_records_of_its_own_map() {
+        let (old_ip, new_ip) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        let client = "192.0.2.55".parse().unwrap();
+        // With a profile and refused.
+        for default_profile in [Some(Id::new("default").unwrap()), None] {
+            let (mut config, store) = policy();
+            config.server.default_profile = default_profile;
+            config.local_dns.records = global_nas(old_ip);
+            let resolver =
+                ProfileResolver::build_with_policy_identity(&config, &store, identity("a"));
+            let old = resolver.resolve(&client);
+            config.local_dns.records = global_nas(new_ip);
+            resolver.swap_with_policy_identity(&config, &store, identity("b"));
+
+            assert_eq!(
+                old.profile.is_some(),
+                config.server.default_profile.is_some()
+            );
+            assert_eq!(nas_in(old.global_records()), Some(old_ip));
+            let new = resolver.resolve(&client);
+            assert_eq!(nas_in(new.global_records()), Some(new_ip));
+        }
+    }
+
+    /// The name moves from a device to a global record, and back. Each
+    /// resolution must find it in the one place where its own config has it,
+    /// with the `[local_dns]` values of that config.
+    #[test]
+    fn a_resolution_keeps_the_device_names_of_its_own_map() {
+        let (record_ip, device_ip) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        let client = "192.0.2.55".parse().unwrap();
+        let device = format!(
+            "id = 'nas'\ndisplay_name = 'NAS'\nip = '{device_ip}'\nnetwork_name = 'nas.home'"
+        );
+        // With a profile and refused.
+        for default_profile in [Some(Id::new("default").unwrap()), None] {
+            let (mut with_record, store) = policy();
+            with_record.server.default_profile = default_profile;
+            let mut with_device = with_record.clone();
+            with_record.local_dns.records = global_nas(record_ip);
+            with_record.local_dns.nodata_for_missing_types = false;
+            with_record.local_dns.dynamic_ttl_secs = 300;
+            with_device.local_dns.dynamic_ttl_secs = 77;
+            with_device.devices.push(toml::from_str(&device).unwrap());
+            let device_ip = Some(IpAddr::V4(device_ip));
+            let in_global = (&with_record, (Some(record_ip), false, None, false, 300));
+            let in_device = (&with_device, (None, true, device_ip, true, 77));
+
+            for ((old_config, old_place), (new_config, new_place)) in
+                [(in_device, in_global), (in_global, in_device)]
+            {
+                let resolver =
+                    ProfileResolver::build_with_policy_identity(old_config, &store, identity("a"));
+                let place = |resolution: &Resolution| {
+                    let local_dns = resolution.local_dns();
+                    (
+                        nas_in(resolution.global_records()),
+                        resolution.network_name_is_configured("nas.home"),
+                        resolver.resolve_network_name(resolution, "nas.home"),
+                        local_dns.nodata_for_missing_types,
+                        local_dns.dynamic_ttl_secs,
+                    )
+                };
+                let old = resolver.resolve(&client);
+                resolver.swap_with_policy_identity(new_config, &store, identity("b"));
+                let new = resolver.resolve(&client);
+
+                let has_profile = old_config.server.default_profile.is_some();
+                assert_eq!(old.profile.is_some(), has_profile);
+                assert_eq!(new.profile.is_some(), has_profile);
+                assert_eq!(place(&old), old_place);
+                assert_eq!(place(&new), new_place);
+            }
+        }
+    }
+
+    #[test]
+    fn debug_output_of_a_map_is_its_generation() {
+        let (mut config, store) = policy();
+        config.local_dns.records = global_nas(Ipv4Addr::new(192, 0, 2, 1));
+        let resolver = ProfileResolver::build_with_policy_identity(&config, &store, identity("a"));
+        assert_eq!(
+            format!("{:?}", resolver.inner.load_full()),
+            "ResolverMap { generation: 1, .. }"
+        );
+    }
+
+    #[test]
     fn uncaptured_compatibility_swap_cannot_retain_a_known_identity() {
         let (config, store) = policy();
         let resolver = ProfileResolver::build_with_policy_identity(&config, &store, identity("a"));
@@ -2535,7 +2495,8 @@ mod policy_snapshot_tests {
 
     #[test]
     fn concurrent_schedule_and_policy_swaps_never_lose_a_generation() {
-        let (config, store) = policy();
+        let (mut config, store) = policy();
+        config.local_dns.records = global_nas(Ipv4Addr::new(192, 0, 2, 100));
         let resolver = Arc::new(ProfileResolver::build_with_policy_identity(
             &config,
             &store,
@@ -2548,10 +2509,18 @@ mod policy_snapshot_tests {
             tick_barrier.wait();
             for _ in 0..30 {
                 tick_resolver.refresh_schedules();
+                // A tick that lost the race must not bring back an older table.
+                let map = tick_resolver.inner.load_full();
+                let configured: Ipv4Addr = map.source_config.local_dns.records[0]
+                    .value
+                    .parse()
+                    .unwrap();
+                assert_eq!(nas_in(&map.global_records), Some(configured));
             }
         });
         barrier.wait();
-        for _ in 0..30 {
+        for reload in 0..30 {
+            config.local_dns.records = global_nas(Ipv4Addr::new(192, 0, 2, reload));
             resolver.swap_with_policy_identity(&config, &store, identity("b"));
         }
         ticks.join().unwrap();

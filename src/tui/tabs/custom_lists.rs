@@ -56,13 +56,10 @@ use crate::config::custom_list::CompiledCustomList;
 use crate::config::loader::LoadedConfig;
 #[cfg(test)]
 use crate::config::schema::CustomList;
-#[cfg(test)]
-use crate::config::schema::Id;
-#[cfg(test)]
-use crate::config::write_lock::ConfigWriteLock;
 use crate::operator_rules::RuleAction;
 use crate::tui::app::{App, CustomListCounts, CustomListInfoTarget, CustomListsFocus, Leaf};
 use crate::tui::custom_list_modal::{BackendRuleRef, CustomListModal};
+use crate::tui::detail_panel;
 use crate::tui::jobs::ReadResource;
 use crate::tui::mouse::{self, MouseAction, SortOrder};
 use crate::tui::theme::{self, CardRole, T};
@@ -311,9 +308,9 @@ fn sort_display_rows(rows: &mut [CustomListRow], sort: Option<SortOrder>) {
                 .display_name
                 .to_lowercase()
                 .cmp(&right.display_name.to_lowercase()),
-            2 => optional_order(left.allow_count, right.allow_count, sort.descending),
-            3 => optional_order(left.deny_count, right.deny_count, sort.descending),
-            4 => optional_order(left.skipped_count, right.skipped_count, sort.descending),
+            2 => mouse::optional_order(left.allow_count, right.allow_count, sort.descending),
+            3 => mouse::optional_order(left.deny_count, right.deny_count, sort.descending),
+            4 => mouse::optional_order(left.skipped_count, right.skipped_count, sort.descending),
             5 => left
                 .mounted_profiles
                 .len()
@@ -329,22 +326,6 @@ fn sort_display_rows(rows: &mut [CustomListRow], sort: Option<SortOrder>) {
         };
         order.then_with(|| left.id.cmp(&right.id))
     });
-}
-
-fn optional_order<T: Ord>(left: Option<T>, right: Option<T>, descending: bool) -> Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) => {
-            let order = left.cmp(&right);
-            if descending {
-                order.reverse()
-            } else {
-                order
-            }
-        }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
 }
 
 pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
@@ -374,23 +355,10 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let cols = proportional_columns(area);
+    let cols = detail_panel::split(area);
 
     render_lists_pane(f, cols[0], app, &rows);
     render_rules_pane(f, cols[1], app, selected_display_row(app, &rows));
-}
-
-fn proportional_columns(area: Rect) -> [Rect; 2] {
-    let left = (u32::from(area.width) * 42 / 100) as u16;
-    [
-        Rect::new(area.x, area.y, left, area.height),
-        Rect::new(
-            area.x + left.saturating_sub(1),
-            area.y,
-            area.width.saturating_sub(left).saturating_add(1),
-            area.height,
-        ),
-    ]
 }
 
 // ── Right pane: the selected list's file ─────────────────────────────
@@ -527,11 +495,6 @@ fn render_rules_table(
         .as_ref()
         .filter(|(list_id, _)| *list_id == selected_list.id)
         .and_then(|(_, row_ref)| rows.iter().position(|row| rule_row_key(row) == row_ref))
-        .or_else(|| {
-            app.custom_lists
-                .selected_line
-                .and_then(|line| rows.iter().position(|row| row.line == line))
-        })
         .or_else(|| (!rows.is_empty()).then_some(0));
     let table = Table::new(
         rows.iter().map(backend_rule_row).collect::<Vec<_>>(),
@@ -582,9 +545,9 @@ fn render_lists_pane(f: &mut Frame, area: Rect, app: &mut App, rows: &[CustomLis
     let columns = crate::tui::ui::table_column_rects(content, &constraints, COLUMN_SPACING, 0);
     let sort = app.mouse.sort(Leaf::CustomLists);
     let header = Row::new(visible_columns.iter().map(|&index| {
-        Cell::from(sort_header(LIST_HEADERS[index], index, sort)).style(theme::table_heading_style(
-            sort.is_some_and(|order| order.column == index),
-        ))
+        Cell::from(mouse::sort_label(LIST_HEADERS[index], index, sort)).style(
+            theme::table_heading_style(sort.is_some_and(|order| order.column == index)),
+        )
     }))
     .style(theme::table_heading_style(false));
 
@@ -670,14 +633,6 @@ fn count_text(value: Option<usize>) -> String {
         .unwrap_or_else(|| "—".to_string())
 }
 
-fn sort_header(label: &str, index: usize, sort: Option<SortOrder>) -> String {
-    match sort.filter(|sort| sort.column == index) {
-        Some(sort) if sort.descending => format!("{label} ▼"),
-        Some(_) => format!("{label} ▲"),
-        None => label.to_string(),
-    }
-}
-
 /// Nonzero skipped is a defect the operator should see; zero is the
 /// ordinary case and must not shout.
 fn skipped_style(skipped: usize) -> Style {
@@ -694,121 +649,6 @@ pub fn used_by_text(used_by: usize) -> String {
     } else {
         used_by.to_string()
     }
-}
-
-// ── Writing a pack ───────────────────────────────────────────────────
-
-/// Why a pack could not be reached or written.
-#[cfg(test)]
-#[derive(Debug, thiserror::Error)]
-pub enum PackAccessError {
-    #[error(transparent)]
-    Write(#[from] crate::config::custom_list::PackWriteError),
-    /// Another writer holds the tree, or the config directory is not
-    /// writable. Carries the message flattened rather than the error:
-    /// it names the lock path and what to check, which an operator
-    /// hitting it needs, and `anyhow::Error` is not a `std` error so it
-    /// cannot be a `#[source]`.
-    #[error("{0}")]
-    Lock(String),
-}
-
-/// The operator's own ceiling on a pack file.
-///
-/// Read from the config, never assumed: a write above the configured cap
-/// produces a file `read_pack` then refuses, and `build_store` is
-/// all-or-nothing — so the next reload fails the whole config, not just
-/// this list.
-#[cfg(test)]
-pub fn max_pack_bytes(loaded: &LoadedConfig) -> u64 {
-    loaded.config.custom_list_limits.max_file_bytes
-}
-
-/// Claim the config tree for one pack write. **The only seat that takes
-/// this lock for a pack.**
-///
-/// The lock covers the config **directory**, so a pack write and a
-/// `[[custom_lists]]` promotion serialise against each other rather than
-/// only against their own kind.
-///
-/// A caller may retain the guard through a matching config promotion, but
-/// must end its synchronous guarded scope before any await or reload.
-#[cfg(test)]
-pub fn claim_tree(master: &std::path::Path) -> Result<ConfigWriteLock, PackAccessError> {
-    crate::config::write_lock::acquire_for_write(master)
-        .map_err(|e| PackAccessError::Lock(format!("{e:#}")))
-}
-
-/// Derive a managed pack path from the pinned canonical config root.
-///
-/// `loaded` is a freshly guarded UI snapshot. It contributes the declared
-/// id/cap at the call site, but never its master-parent path: an alias used
-/// to launch the TUI must not redirect pack writes beside the alias.
-#[cfg(test)]
-pub(crate) fn pack_file_locked(
-    guard: &ConfigWriteLock,
-    loaded: &LoadedConfig,
-    id: &Id,
-) -> Result<std::path::PathBuf, PackAccessError> {
-    guard
-        .verify_master(&loaded.master_path)
-        .map_err(|e| PackAccessError::Lock(format!("{e:#}")))?;
-    Ok(crate::config::custom_list::pack_path(
-        &guard.identity().root,
-        id,
-    ))
-}
-
-/// Append one rule while the caller retains the tree guard. **The only way
-/// this leaf grows a pack.**
-///
-/// The choke point is the point. `write_pack` validates every line and
-/// rejects the whole file on the first bad one, so a surface that rebuilt a
-/// pack from what it had drawn would either refuse a file that loaded
-/// cleanly or silently drop the operator's comments and every line the
-/// reader had skipped. `add_rule` appends and touches nothing else.
-///
-/// Serialised on the tree write lock, because the append is a
-/// read-modify-write: two of them reading the same pre-state each rewrite
-/// from it, and the second drops the first operator's rule silently.
-#[cfg(test)]
-pub(crate) fn append_rule_locked(
-    guard: &ConfigWriteLock,
-    loaded: &LoadedConfig,
-    id: &Id,
-    domain: &str,
-    allow: bool,
-) -> Result<crate::config::custom_list::AddOutcome, PackAccessError> {
-    let path = pack_file_locked(guard, loaded, id)?;
-    Ok(crate::config::custom_list::add_rule(
-        guard,
-        &path,
-        domain,
-        allow,
-        max_pack_bytes(loaded),
-    )?)
-}
-
-/// Drop `domain` from a pack — **in both directions**.
-///
-/// `remove_rule` matches on the domain alone, so a domain present as both
-/// an allow and a deny loses both lines in one call. Every confirm that
-/// reaches here has to say so: the row under the cursor shows one direction
-/// and nothing on it hints at the other.
-#[cfg(test)]
-pub(crate) fn delete_rule_locked(
-    guard: &ConfigWriteLock,
-    loaded: &LoadedConfig,
-    id: &Id,
-    domain: &str,
-) -> Result<bool, PackAccessError> {
-    let path = pack_file_locked(guard, loaded, id)?;
-    Ok(crate::config::custom_list::remove_rule(
-        guard,
-        &path,
-        domain,
-        max_pack_bytes(loaded),
-    )?)
 }
 
 // ── Empty / error states ─────────────────────────────────────────────
@@ -853,7 +693,7 @@ fn render_empty_master_detail(f: &mut Frame, area: Rect, app: &App) {
         render_empty(f, content);
         return;
     }
-    let cols = proportional_columns(area);
+    let cols = detail_panel::split(area);
     let content = theme::filled_card(
         f.buffer_mut(),
         cols[0],
@@ -1168,14 +1008,6 @@ mod tests {
     use crate::tui::operator_policy::{PolicyCatalog, PolicyRules};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
-
-    fn entity(id: &str) -> CustomList {
-        CustomList {
-            id: Id::new(id).unwrap(),
-            display_name: String::new(),
-            description: String::new(),
-        }
-    }
 
     fn loaded(
         entities: Vec<CustomList>,
@@ -1736,180 +1568,6 @@ mod tests {
         assert!(
             out.contains("USED BY"),
             "USED BY must be readable at the declared floor; got:\n{out}"
-        );
-    }
-
-    /// A `LoadedConfig` rooted in a real directory, so `packs/` and the
-    /// tree write lock both resolve under `dir`.
-    ///
-    /// Built as a struct literal rather than through `load_config`: the
-    /// writers below read only `master_path` and the byte cap, and a TOML
-    /// fixture would tie these tests to schema fields they never touch.
-    fn loaded_at(dir: &std::path::Path) -> LoadedConfig {
-        let mut l = loaded(vec![entity("videogames")], vec![], vec![]);
-        l.master_path = dir.join("config.toml");
-        l
-    }
-
-    /// An empty pack for `videogames`, plus the comment line a real one
-    /// carries — appends must not eat it.
-    fn seed_pack(dir: &std::path::Path) -> std::path::PathBuf {
-        std::fs::create_dir_all(dir.join("packs")).unwrap();
-        let pack = dir.join("packs").join("videogames.txt");
-        std::fs::write(&pack, "# hand-written\n").unwrap();
-        pack
-    }
-
-    /// A separate TUI session's complete append gesture. Production callers
-    /// that also mutate declarations retain the guard themselves; these race
-    /// tests deliberately model independent sessions.
-    fn append_for_test(
-        loaded: &LoadedConfig,
-        id: &Id,
-        domain: &str,
-        allow: bool,
-    ) -> Result<crate::config::custom_list::AddOutcome, PackAccessError> {
-        let guard = claim_tree(&loaded.master_path)?;
-        append_rule_locked(&guard, loaded, id, domain, allow)
-    }
-
-    fn delete_for_test(
-        loaded: &LoadedConfig,
-        id: &Id,
-        domain: &str,
-    ) -> Result<bool, PackAccessError> {
-        let guard = claim_tree(&loaded.master_path)?;
-        delete_rule_locked(&guard, loaded, id, domain)
-    }
-
-    /// **Concurrent appends to one pack must not lose each other.**
-    ///
-    /// `add_rule` is a read-modify-write: it reads the whole file, appends
-    /// one line and rewrites it. The write is atomic, so no reader ever
-    /// sees a torn file — but atomicity says nothing about staleness. Two
-    /// writers that both read the pre-state each rewrite from it, and the
-    /// second erases the first operator's rule with no error on either
-    /// side. Serialising on the tree write lock is what closes it.
-    #[test]
-    fn concurrent_appends_to_one_pack_all_land() {
-        const THREADS: usize = 8;
-        const PER_THREAD: usize = 4;
-
-        let dir = tempfile::tempdir().unwrap();
-        let pack = seed_pack(dir.path());
-        let l = loaded_at(dir.path());
-        let id = Id::new("videogames").unwrap();
-
-        std::thread::scope(|s| {
-            for t in 0..THREADS {
-                let (l, id) = (&l, &id);
-                s.spawn(move || {
-                    for n in 0..PER_THREAD {
-                        append_for_test(l, id, &format!("d{t}x{n}.example.com"), false)
-                            .expect("every append must land");
-                    }
-                });
-            }
-        });
-
-        let text = std::fs::read_to_string(&pack).unwrap();
-        let rules = text.lines().filter(|l| l.starts_with("||")).count();
-        assert_eq!(
-            rules,
-            THREADS * PER_THREAD,
-            "a lost update dropped {} rule(s); file:\n{text}",
-            THREADS * PER_THREAD - rules
-        );
-        assert!(
-            text.contains("# hand-written"),
-            "the operator's comment must survive every append; got:\n{text}"
-        );
-    }
-
-    /// The removal half of the same race: interleaved appends and removals
-    /// must leave the file agreeing with the calls that were made.
-    #[test]
-    fn a_removal_concurrent_with_appends_does_not_resurrect_rules() {
-        const THREADS: usize = 6;
-
-        let dir = tempfile::tempdir().unwrap();
-        let pack = seed_pack(dir.path());
-        let l = loaded_at(dir.path());
-        let id = Id::new("videogames").unwrap();
-
-        // Present before the race, and removed during it by one thread.
-        append_for_test(&l, &id, "doomed.example.com", false).unwrap();
-
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                delete_for_test(&l, &id, "doomed.example.com").expect("the removal must land");
-            });
-            for t in 0..THREADS {
-                let (l, id) = (&l, &id);
-                s.spawn(move || {
-                    append_for_test(l, id, &format!("k{t}.example.com"), false)
-                        .expect("every append must land");
-                });
-            }
-        });
-
-        let text = std::fs::read_to_string(&pack).unwrap();
-        for t in 0..THREADS {
-            assert!(
-                text.contains(&format!("||k{t}.example.com^")),
-                "append k{t} was lost; file:\n{text}"
-            );
-        }
-        assert!(
-            !text.contains("doomed.example.com"),
-            "a concurrent append rewrote the removal away; file:\n{text}"
-        );
-    }
-
-    /// The locked primitive is deliberately no-acquire: a custom-list
-    /// declaration operation owns this same guard and would self-contend if
-    /// the pack layer tried to claim it again.
-    #[test]
-    fn locked_append_does_not_reacquire_the_tree() {
-        let dir = tempfile::tempdir().unwrap();
-        seed_pack(dir.path());
-        let loaded = loaded_at(dir.path());
-        let id = Id::new("videogames").unwrap();
-        let guard = claim_tree(&loaded.master_path).unwrap();
-
-        crate::config::write_lock::with_test_hook(
-            |event| {
-                if event == crate::config::write_lock::TestEvent::Contended
-                    || event == crate::config::write_lock::TestEvent::RootLocked
-                    || event == crate::config::write_lock::TestEvent::WriteRootLocked
-                {
-                    panic!("the locked helper must not acquire a second guard");
-                }
-            },
-            || {
-                append_rule_locked(&guard, &loaded, &id, "new.example.com", false)
-                    .expect("the caller-owned guard is sufficient");
-            },
-        );
-    }
-
-    /// A loaded snapshot from another tree is rendering data, never an
-    /// authority for a caller-owned guard.  Reject it before deriving or
-    /// creating a managed `packs/` path.
-    #[test]
-    fn locked_pack_path_rejects_a_loaded_config_from_another_tree() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        let guard = claim_tree(&first.path().join("config.toml")).unwrap();
-        let foreign = loaded_at(second.path());
-        let id = Id::new("videogames").unwrap();
-
-        let error = pack_file_locked(&guard, &foreign, &id)
-            .expect_err("a guard must reject a foreign loaded-config snapshot");
-        assert!(error.to_string().contains("guard belongs to"));
-        assert!(
-            !second.path().join("packs").exists(),
-            "wrong-tree rejection must not create a pack directory"
         );
     }
 }

@@ -75,7 +75,6 @@ pub enum EntityClass {
     Blocklists,
     Profiles,
     Schedules,
-    AdminRules,
     /// The `[[labels]]` vocabulary.
     ///
     /// Unlike every class above it, a `Label`'s identity is the pair
@@ -136,7 +135,6 @@ impl EntityClass {
             EntityClass::Blocklists => "blocklists.d",
             EntityClass::Profiles => "profiles.d",
             EntityClass::Schedules => "schedules.d",
-            EntityClass::AdminRules => "rules.d",
             EntityClass::Labels => "labels.d",
         }
     }
@@ -150,7 +148,6 @@ impl EntityClass {
             EntityClass::Blocklists => "blocklists",
             EntityClass::Profiles => "profiles",
             EntityClass::Schedules => "schedules",
-            EntityClass::AdminRules => "admin_rules",
             EntityClass::Labels => "labels",
         }
     }
@@ -164,7 +161,6 @@ impl EntityClass {
             EntityClass::Blocklists => "blocklist",
             EntityClass::Profiles => "profile",
             EntityClass::Schedules => "schedule",
-            EntityClass::AdminRules => "admin rule",
             EntityClass::Labels => "label",
         }
     }
@@ -497,9 +493,8 @@ pub fn slug_id(name: &str) -> Result<String, String> {
 /// use of the directory convention in the tree.
 ///
 /// The master is always first, so callers keep master-before-slice
-/// precedence (`rule undo` depends on it). Convention
-/// hits come next, in the caller's own path spelling and sorted for
-/// determinism; include-graph files the convention did not already cover
+/// precedence. Convention hits come next, in the caller's own path
+/// spelling and sorted for determinism; include-graph files the convention did not already cover
 /// are appended in the loader's canonical spelling. Duplicates are
 /// suppressed on the canonical form, so a file reachable both ways is
 /// visited exactly once.
@@ -616,11 +611,10 @@ pub(crate) fn owner_candidate_files_locked(
 /// | Subnets     | array-of-tables  | `[[subnets]]` items by `id` field    |
 /// | Blocklists  | array-of-tables  | `[[blocklists]]` items by `id` field |
 /// | Schedules   | array-of-tables  | `[[schedules]]` items by `id` field  |
-/// | AdminRules  | array-of-tables  | `[[admin_rules]]` items by `id` field |
 /// | Profiles    | named-map        | `[profiles.<id>]` sub-table keys     |
 ///
 /// `Profiles` is the only v1 named-map today — if another class ever
-/// flips shape, the writer ([`upsert_id_keyed`] vs [`replace_profile`])
+/// flips shape, the writer ([`upsert_id_keyed`] vs [`create_profile`])
 /// and the corresponding match arm here must move together.
 ///
 /// Candidates come from [`owner_candidate_files`], i.e. the include
@@ -944,28 +938,6 @@ pub fn remove_id_keyed(doc: &mut Value, key: &str, find_value: &str) -> anyhow::
             .unwrap_or(true)
     });
     Ok(arr.len() < before)
-}
-
-/// Replace a complete `[profiles.<id>]` entry in the named-map.
-///
-/// This is destructive for an existing profile: `entry` becomes the entire
-/// table. Field updates must use [`update_profile_custom_lists`] or another
-/// field-specific read-modify-write helper.
-pub fn replace_profile(doc: &mut Value, profile_id: &str, entry: Value) -> anyhow::Result<bool> {
-    let table = match doc {
-        Value::Table(t) => t,
-        _ => bail!("config root is not a TOML table"),
-    };
-    let profiles_value = table
-        .entry("profiles".to_string())
-        .or_insert_with(|| Value::Table(Default::default()));
-    let profiles = match profiles_value {
-        Value::Table(t) => t,
-        _ => bail!("`profiles` must be a table"),
-    };
-    let created = !profiles.contains_key(profile_id);
-    profiles.insert(profile_id.to_string(), entry);
-    Ok(created)
 }
 
 /// Create a complete `[profiles.<id>]` entry in the named-map.
@@ -1343,82 +1315,6 @@ pub(crate) fn write_value_validated_locked(
     write_value_validated_locked_inner(guard, master, final_path, value, || {})
 }
 
-/// Validate the narrow legacy membership transition before promoting its config.
-pub(crate) fn write_legacy_membership_validated_locked(
-    guard: &crate::config::write_lock::ConfigWriteLock,
-    master: &Path,
-    value: &Value,
-) -> anyhow::Result<()> {
-    guard.verify_master(master)?;
-    let plan = guard.tree_io().plan_master_target()?;
-    let before_image = plan.read_original()?;
-    let before: Value = before_image.as_deref().unwrap_or_default().parse()?;
-    let before_cluster = before
-        .get("cluster")
-        .cloned()
-        .map(Value::try_into::<ClusterConfig>)
-        .transpose()?
-        .unwrap_or_default();
-    let after_cluster = value
-        .get("cluster")
-        .cloned()
-        .map(Value::try_into::<ClusterConfig>)
-        .transpose()?
-        .unwrap_or_default();
-    anyhow::ensure!(
-        before_cluster.membership_version.is_none() && after_cluster.membership_version.is_none(),
-        "modern membership requires the Nodes lifecycle service"
-    );
-    let leaving = before_cluster.enabled
-        && before_cluster.role == ClusterRole::Secondary
-        && !after_cluster.enabled;
-    let joining = after_cluster.enabled && after_cluster.role == ClusterRole::Secondary;
-    anyhow::ensure!(
-        leaving || joining,
-        "legacy operation must join or leave a secondary"
-    );
-    let content =
-        super::toml_write::render_preserving(before_image.as_deref().unwrap_or_default(), value)?;
-    let changed = changed_top_level_keys(before_image.as_deref(), &content);
-    anyhow::ensure!(
-        changed
-            .iter()
-            .all(|key| matches!(key.as_str(), "cluster" | "includes")
-                || (leaving && key == "upstream")),
-        "legacy membership cannot replace policy"
-    );
-    let includes = |value: &Value| -> anyhow::Result<Vec<String>> {
-        value
-            .get("includes")
-            .cloned()
-            .map(Value::try_into::<Vec<String>>)
-            .transpose()
-            .map(|v| v.unwrap_or_default())
-            .map_err(Into::into)
-    };
-    let old_includes = includes(&before)?;
-    let new_includes = includes(value)?;
-    anyhow::ensure!(
-        old_includes == new_includes
-            || (joining && {
-                const LEGACY_POLICY_INCLUDE: &str = "cluster.d/*.toml"; // include-dir-ok: fixed protocol-zero enrollment destination, never an entity-owner lookup
-                let mut expected = old_includes;
-                if !expected.iter().any(|item| item == LEGACY_POLICY_INCLUDE) {
-                    expected.push(LEGACY_POLICY_INCLUDE.into());
-                }
-                expected == new_includes
-            }),
-        "legacy membership cannot alter unrelated includes"
-    );
-    let prepared = vec![PreparedWrite {
-        plan,
-        before_image,
-        content,
-    }];
-    validate_prepared_locked_inner(guard, master, &prepared, true)?;
-    promote_prepared_after_validation_with_ops(guard, prepared, write_slice_raw, revert_raw)
-}
-
 #[cfg(test)]
 fn write_value_validated_locked_after_prepare(
     guard: &crate::config::write_lock::ConfigWriteLock,
@@ -1704,15 +1600,6 @@ fn validate_prepared_locked(
     master: &Path,
     prepared: &[PreparedWrite<'_>],
 ) -> anyhow::Result<()> {
-    validate_prepared_locked_inner(lock, master, prepared, false)
-}
-
-fn validate_prepared_locked_inner(
-    lock: &crate::config::write_lock::ConfigWriteLock,
-    master: &Path,
-    prepared: &[PreparedWrite<'_>],
-    legacy_membership: bool,
-) -> anyhow::Result<()> {
     lock.verify_master(master)?;
     let tree = lock.tree_io();
     #[cfg(feature = "cluster")]
@@ -1728,9 +1615,7 @@ fn validate_prepared_locked_inner(
             "node transition pending; policy editing is temporarily locked"
         );
     }
-    if !legacy_membership {
-        refuse_policy_write_on_a_cluster_secondary(tree, prepared)?;
-    }
+    refuse_policy_write_on_a_cluster_secondary(tree, prepared)?;
     #[cfg(test)]
     crate::config::write_lock::test_event(crate::config::write_lock::TestEvent::BeforeOverlay);
     let mut overlay = LoaderOverlay::default();
@@ -1746,14 +1631,13 @@ fn validate_prepared_locked_inner(
 
     // 3. A write that can change the source set also gets the source-plan
     // preflight boot and reload run, so the daemon never meets a source set
-    // it rejects (unknown slug, too many sources, alias conflict). Legacy
-    // membership writes cannot replace policy and skip it.
+    // it rejects (unknown slug, too many sources, alias conflict).
     let changes_sources = prepared.iter().any(|write| {
         changed_top_level_keys(write.before_image.as_deref(), &write.content)
             .iter()
             .any(|key| ["lists", "blocklists", "profiles", "includes"].contains(&key.as_str()))
     });
-    if changes_sources && !legacy_membership {
+    if changes_sources {
         let projected = crate::config::loader::project_loaded_v5(loaded)
             .map_err(|errs| CandidateInvalid(nothing_written(&errs)))?;
         let (preflight, warnings) =
@@ -2146,11 +2030,10 @@ fn cidr_prefix(c: &Cidr) -> u8 {
 ///
 /// Mirrors [`crate::profiles::resolver::ProfileResolver`]'s levels minus
 /// the time-varying schedule override — a static "affects N devices"
-/// count (and the `device allow/deny` override pre-check) must not depend
-/// on the wall clock. Subnet selection is longest-prefix, ties broken by
-/// `priority` DESC, matching the resolver. Shared by `warden
-/// rewrite` / `local-dns` / `rule` so the three former copies (which all
-/// skipped the subnet level) can't drift again.
+/// count must not depend on the wall clock. Subnet selection is
+/// longest-prefix, ties broken by `priority` DESC, matching the resolver.
+/// Shared by `warden rewrite` / `local-dns` so the former copies (which
+/// all skipped the subnet level) can't drift again.
 pub fn effective_profile_for_device(cfg: &ConfigV1, device: &Device) -> Option<Id> {
     // Level 1 — direct device profile.
     if let Some(p) = device.profile.clone() {
@@ -2187,21 +2070,6 @@ pub fn effective_profile_for_device(cfg: &ConfigV1, device: &Device) -> Option<I
     }
     // Level 5 — global default.
     cfg.server.default_profile.clone()
-}
-
-/// Count devices whose effective profile ([`effective_profile_for_device`])
-/// is `profile_id`. Returns 0 if the config cannot be loaded (advisory
-/// number — never blocks the mutation it annotates).
-pub fn count_devices_on_profile(config_path: &Path, profile_id: &str) -> usize {
-    let now = time::OffsetDateTime::now_utc();
-    let Ok(loaded) = load_current_config(config_path, now) else {
-        return 0;
-    };
-    let cfg = loaded.config;
-    cfg.devices
-        .iter()
-        .filter(|d| effective_profile_for_device(&cfg, d).is_some_and(|p| p.as_str() == profile_id))
-        .count()
 }
 
 #[cfg(test)]

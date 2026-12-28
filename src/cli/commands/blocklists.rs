@@ -60,7 +60,7 @@ use crate::lists::source_key::{
     canonical_url_key, is_url_source, ResolvedSourcePlan, SourceBitMap,
 };
 use crate::lists::status::BlocklistStatusDto;
-use crate::policy_write::ListSubscriptionOp;
+use crate::policy_write::{find_id_entry_mut, ListSubscriptionOp};
 
 fn effective_show_update_interval_secs(
     row_update_interval_hours: Option<u32>,
@@ -634,13 +634,12 @@ pub const ACCEPT_UNSIGNED_ALLOW_FLAG_HINT: &str =
 
 /// Direction knobs `warden blocklist add` can stamp on a new entry.
 ///
-/// **Why a struct and not two more parameters.** `run_add` /
-/// `run_add_silent` are called from outside this module — the TUI add
-/// flow and `cli/commands/lists.rs` — and neither of those surfaces has
-/// a direction to express: they create deny-lists, which is what
-/// [`Default`] means here. Bundling the new knobs keeps those call
-/// sites compiling unchanged while `run_add_with_direction` carries the
-/// CLI's extra intent.
+/// **Why a struct and not two more parameters.** `run_add` and the guarded
+/// core `run_add_silent_with_direction_locked` (called from
+/// `cli/commands/lists.rs`) have no direction to express: they create
+/// deny-lists, which is what [`Default`] means here. Bundling the new
+/// knobs keeps those call sites compiling unchanged while
+/// `run_add_with_direction` carries the CLI's extra intent.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AddDirection<'a> {
     /// `--kind` as the operator typed it (`deny` / `allow`). `None`
@@ -810,9 +809,9 @@ pub async fn run_add_with_direction(
     Ok(())
 }
 
-/// Outcome of a successful `run_add_silent` call. Carries the on-disk
-/// target file the new entry landed in, any operator-visible warnings
-/// (auth-token-ref soft-failures), and the IPC reload outcome — the
+/// Outcome of a successful [`run_add_silent_with_direction`] call. Carries
+/// the on-disk target file the new entry landed in, any operator-visible
+/// warnings (auth-token-ref soft-failures), and the IPC reload outcome — the
 /// CLI wrapper turns these into `println!`/`eprintln!` lines, the TUI
 /// surfaces them in the modal/footer.
 pub struct AddOutcome {
@@ -827,61 +826,11 @@ pub(crate) struct AddWriteOutcome {
     pub warnings: Vec<String>,
 }
 
-/// Quiet variant of [`run_add`] — same write + reload pipeline but no
-/// `println!`/`eprintln!`. The TUI catalog picker and Add-mode submit
-/// flow call this so terminal raw mode + alt-screen don't get
-/// scrambled by stray stdout.
-///
-/// Runs a three-gate
-/// pre-flight before persisting:
-/// 1. **URL valid** — `scheme()` must be `http`/`https`.
-/// 2. **Dedup** — refuses if any existing blocklist has the same id (kept)
-///    or the same URL (new).
-/// 3. **HEAD probe** — synchronous reachability check (3 s timeout)
-///    via the shared async reqwest client. Skipped when
-///    `skip_head_check = true` (CLI `--skip-head-check`, TUI advanced
-///    button). Failure surfaces the [`super::super::super::config::schema::validator::LIST_URL_NOT_REACHABLE`]
-///    frozen string with the underlying detail.
-///
-/// It used to take a `tags` slice — the slugs the operator typed via CLI
-/// `--tag` or the TUI chip picker — validated through `TagSlug::try_from`
-/// and persisted into the entry's `tags` array. That flag and field are
-/// both gone; a list's reach is now its `base`
-/// plus each profile's `profiles.<id>.lists` override.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_add_silent(
-    config_path: &Path,
-    socket_path: &Path,
-    id: &str,
-    display_name: Option<&str>,
-    url: &str,
-    format: Option<&str>,
-    update_interval_hours: Option<u32>,
-    max_entries: Option<u64>,
-    enabled: Option<bool>,
-    auth_token_ref: Option<&str>,
-    skip_head_check: bool,
-    into: Option<&Path>,
-) -> anyhow::Result<AddOutcome> {
-    run_add_silent_with_direction(
-        config_path,
-        socket_path,
-        id,
-        display_name,
-        url,
-        format,
-        update_interval_hours,
-        max_entries,
-        enabled,
-        auth_token_ref,
-        skip_head_check,
-        into,
-        AddDirection::default(),
-    )
-    .await
-}
-
-/// [`run_add_silent`] plus the direction the operator asked for.
+/// The add pipeline behind [`run_add_with_direction`]: write, audit and
+/// reload, with no `println!`/`eprintln!`, and the direction the operator asked
+/// for. Before it writes it refuses an invalid URL or a duplicate id or URL,
+/// and it probes the URL unless `skip_head_check` is set (see
+/// `probe_url_reachable`).
 ///
 /// **Three gates run before anything is written**, all only when
 /// `base = allow`:
@@ -1620,7 +1569,7 @@ pub async fn run_set(
 /// cascade is load-bearing again.
 ///
 /// The old `--cascade` flag is deliberately *not* revived: see
-/// [`run_remove_silent`] for why the cascade is unconditional.
+/// [`run_remove_silent_locked`] for why the cascade is unconditional.
 pub async fn run_remove(
     config_path: &Path,
     socket_path: &Path,
@@ -1628,10 +1577,10 @@ pub async fn run_remove(
     into: Option<&Path>,
 ) -> anyhow::Result<()> {
     // Remove of an absent blocklist is idempotent (exit 0). The
-    // shared `run_remove_silent` (also a TUI seat) keeps its hard-error
+    // shared `run_remove_silent_locked` (also a TUI seat) keeps its hard-error
     // contract; the CLI wrapper does the idempotent pre-check so scripts
     // get a uniform "remove of absent" exit code across the entity verbs.
-    // If the config won't load, fall through and let run_remove_silent
+    // If the config won't load, fall through and let run_remove_silent_locked
     // surface the real error.
     let (cascade_log, kept_body) = {
         let guard = crate::config::write_lock::acquire_for_write(config_path)?;
@@ -1683,35 +1632,14 @@ pub async fn run_remove(
     Ok(())
 }
 
-/// Outcome of [`run_remove_silent`]. Carries the cascade trace lines
-/// the CLI wrapper turns into `println!` and the IPC reload outcome.
+/// Outcome of [`run_remove`]. Carries the cascade trace lines it prints
+/// and the IPC reload outcome.
 pub struct RemoveOutcome {
     /// One line per cascade step (e.g.
     /// `"  cascade: removed \"X\" from profile \"Y\" → /path/file"`).
     /// Empty when `cascade=false` or no refs needed dropping.
     pub cascade_log: Vec<String>,
     pub reload_outcome: ipc_reload::ReloadOutcome,
-}
-
-/// Quiet variant of [`run_remove`] — same write + reload pipeline but
-/// no `println!`. The TUI list-delete confirm flow calls this so
-/// raw mode + alt-screen don't get scrambled by stray stdout.
-pub async fn run_remove_silent(
-    config_path: &Path,
-    socket_path: &Path,
-    id: &str,
-    into: Option<&Path>,
-    cascade: bool,
-) -> anyhow::Result<RemoveOutcome> {
-    let cascade_log = {
-        let guard = crate::config::write_lock::acquire_for_write(config_path)?;
-        run_remove_silent_locked(&guard, config_path, id, into, cascade)?
-    };
-    let reload_outcome = ipc_reload::attempt_reload(socket_path).await;
-    Ok(RemoveOutcome {
-        cascade_log,
-        reload_outcome,
-    })
 }
 
 /// Guarded remove core for callers composing several config mutations.
@@ -2106,7 +2034,7 @@ where
                 bail!("url must start with https://");
             }
             ensure_fetchable_list_url(value)?;
-            // Mirror `add`'s dedup gate (run_add_silent, above): refuse to
+            // Mirror `add`'s dedup gate (ensure_no_duplicate_blocklist, above): refuse to
             // point this list at a URL already owned by a *different*
             // blocklist, otherwise `set url` could silently create two
             // lists sharing one source — a dup `add` would have rejected.
@@ -2415,30 +2343,6 @@ fn degraded_mutation_view(
         return Err(format_config_errors(errs));
     }
     file_blocklist_view(tbl, list_id)
-}
-
-fn find_id_entry_mut<'a>(
-    doc: &'a mut Value,
-    key: &str,
-    find_value: &str,
-) -> anyhow::Result<Option<&'a mut Value>> {
-    let table = doc
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("config root is not a TOML table"))?;
-    let Some(array) = table.get_mut(key) else {
-        return Ok(None);
-    };
-    let arr = array
-        .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("`{key}` must be an array of tables"))?;
-    for item in arr.iter_mut() {
-        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-            if id == find_value {
-                return Ok(Some(item));
-            }
-        }
-    }
-    Ok(None)
 }
 
 // ── Per-list mutation verbs (set-kind / set-trust /

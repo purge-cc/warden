@@ -24,6 +24,7 @@ use super::cluster::validate_peer_url;
 use super::id::Id;
 use super::label::{Label, LabelKind};
 use super::retired::{RetiredEntry, RetiredType};
+use super::schedule::{parse_days, parse_hours};
 use super::{
     ClusterRole, ConfigV1, Device, ScheduleTargetType,
     REPLICATED_BUT_ALLOWED_IN_A_SECONDARY_MASTER, REPLICATED_SECTIONS, SCHEMA_VERSION_V1,
@@ -321,19 +322,6 @@ pub fn binds_every_interface(ip: std::net::IpAddr) -> bool {
             None => v6.is_unspecified(),
         },
         std::net::IpAddr::V4(v4) => v4.is_unspecified(),
-    }
-}
-
-/// One spelling per address.
-///
-/// `::ffff:10.0.0.5` and `10.0.0.5` are the same host, so anything that
-/// indexes devices by address has to agree on which of the two it means —
-/// the same normalisation [`binds_every_interface`] applies to the bind
-/// address, for the same reason.
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
     }
 }
 
@@ -1202,7 +1190,7 @@ fn check_dnssec(config: &ConfigV1, errs: &mut Vec<ConfigError>) {
 ///
 /// Without this pass a global `[local_dns]` section reaching the daemon by
 /// hand-edit / `warden migrate` / `warden config restore` is *served*
-/// (`LocalRecords::build(&config.local_dns)` in `start.rs`) yet never run
+/// (the profile resolver builds its global table from it) yet never run
 /// through reserved-IP refusal, public-suffix-wildcard refusal, the
 /// CNAME-loop / A+CNAME-conflict checks, or duplicate detection — while
 /// the byte-identical record is refused per-profile. That asymmetry defeats
@@ -1574,11 +1562,6 @@ pub struct PolicyOrigin {
 
 /// Every replicated section in `provenance` that originates OUTSIDE the
 /// sync-owned drop-in — i.e. policy this node wrote for itself.
-///
-/// Public because `cluster join` runs the same scan against the RAW master
-/// before writing anything, so the operator is given their real config's path
-/// rather than the staging temp file's. Two implementations of one rule drift;
-/// this is the rule.
 ///
 /// Reported at SECTION granularity, deliberately. The map also carries
 /// per-entity keys (`blocklists.ads`), but the remedy is "move these sections
@@ -3022,9 +3005,10 @@ fn check_devices(
             // Keyed on the canonical form: two devices spelling the same host
             // as `10.0.0.5` and `::ffff:10.0.0.5` are a duplicate pin, and a
             // raw `IpAddr` key makes them two distinct entries that both
-            // validate. Both spellings are named when they differ — the
+            // validate. Only the mapped form folds: `::10.0.0.5` is another
+            // address. Both spellings are named when they differ — the
             // operator greps their config for the address the message shows.
-            let canon = canonical_ip(ip);
+            let canon = ip.to_canonical();
             if let Some(other) = seen_ip.insert(canon, d.id.clone()) {
                 let shown = if canon == ip {
                     format!("{ip}")
@@ -4673,48 +4657,6 @@ fn check_retired_window(config: &ConfigV1, now: OffsetDateTime, errs: &mut Vec<C
             &quarantine,
         );
     }
-}
-
-// ── small parsers (days / hours) ───────────────────────────────
-
-fn parse_days(specs: &[String]) -> Option<u8> {
-    let mut mask: u8 = 0;
-    for spec in specs {
-        match spec.to_ascii_lowercase().as_str() {
-            "mon" => mask |= 1 << 0,
-            "tue" => mask |= 1 << 1,
-            "wed" => mask |= 1 << 2,
-            "thu" => mask |= 1 << 3,
-            "fri" => mask |= 1 << 4,
-            "sat" => mask |= 1 << 5,
-            "sun" => mask |= 1 << 6,
-            "weekdays" => mask |= 0b0011111,
-            "weekends" => mask |= 0b1100000,
-            "all" => mask |= 0b1111111,
-            _ => return None,
-        }
-    }
-    if mask == 0 {
-        return None;
-    }
-    Some(mask)
-}
-
-fn parse_hours(hours: &str) -> Option<(u8, u8, u8, u8)> {
-    let (a, b) = hours.split_once('-')?;
-    let (sh, sm) = parse_time(a)?;
-    let (eh, em) = parse_time(b)?;
-    Some((sh, sm, eh, em))
-}
-
-fn parse_time(s: &str) -> Option<(u8, u8)> {
-    let (h, m) = s.trim().split_once(':')?;
-    let h: u8 = h.parse().ok()?;
-    let m: u8 = m.parse().ok()?;
-    if h > 23 || m > 59 {
-        return None;
-    }
-    Some((h, m))
 }
 
 fn normalise_mac(mac: &str) -> Option<String> {

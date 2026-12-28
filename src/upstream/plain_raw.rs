@@ -456,7 +456,8 @@ mod tests {
         // self-matching.
         let src = include_str!("plain_raw.rs");
         assert!(
-            src.contains("let mut buf = [0u8; UDP_BUFFER_SIZE];"),
+            // Split, or this line would match itself.
+            src.contains(concat!("let mut buf = ", "[0u8; UDP_BUFFER_SIZE];")),
             "§4.30 m3 regression: stack buffer literal missing from udp_exchange",
         );
     }

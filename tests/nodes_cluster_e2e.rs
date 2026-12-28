@@ -612,7 +612,8 @@ async fn primary_rebuild_reload_persists_list_state_and_reports_it() {
     daemon.ready(&primary).await;
     wait_dns(&primary, "list-initial.example.test", true).await;
     wait_pair(&primary, "before list-adding reload").await;
-    assert_eq!(stale_lists(&primary).await, 1);
+    // The ledger keeps history for `later` until the plan includes it again.
+    assert_eq!(stale_lists(&primary).await, 0);
 
     // `later` has no body yet: the reload serves the Partial corpus and the
     // node corpus waits for a complete cycle.
@@ -840,6 +841,24 @@ async fn three_nodes_pair_over_tls_replicate_policy_and_corpus_and_keep_dns_afte
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // Two heartbeat intervals must not trigger another pass over pinned lists.
+    let cycles = [list_cycle(&first).await.seq, list_cycle(&second).await.seq];
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    for (node, seq) in [&first, &second].into_iter().zip(cycles) {
+        assert_eq!(
+            list_cycle(node).await.seq,
+            seq,
+            "{} rechecked unchanged lists",
+            node.label
+        );
+        assert!(
+            !node.log_text().contains("scheduled list update starting"),
+            "{} started a redundant refresh",
+            node.label
+        );
+    }
+    let builds = |node: &Node| node.log_text().matches("domain map updated").count();
+    let map_counts = [builds(&first), builds(&second)];
     let before = first
         .status("before list-only refresh")
         .await
@@ -868,9 +887,18 @@ async fn three_nodes_pair_over_tls_replicate_policy_and_corpus_and_keep_dns_afte
         !matches!(refreshed, IpcResponse::Error { .. }),
         "{refreshed:?}"
     );
-    for node in [&first, &second] {
+    for (node, previous) in [&first, &second].into_iter().zip(map_counts) {
         wait_dns(node, "list-later.example.test", true).await;
         wait_pair(node, "after list-only refresh").await;
+        assert_eq!(
+            builds(node),
+            previous + 1,
+            "duplicate secondary build on {}",
+            node.label
+        );
+        assert!(node
+            .log_text()
+            .contains("secondary reused verified list preflight"));
     }
     assert_eq!(
         first

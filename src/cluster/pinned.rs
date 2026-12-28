@@ -782,6 +782,8 @@ mod fingerprint_tests {
     #[test]
     fn invitation_transport_refuses_plaintext_userinfo_and_non_origin_urls() {
         for peer in [
+            "",
+            "  ",
             "http://127.0.0.1:8053",
             "https://user:password@192.0.2.1",
             "https://192.0.2.1/path",

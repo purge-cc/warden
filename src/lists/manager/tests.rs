@@ -871,6 +871,60 @@ async fn cache_only_leaves_the_schedule_ledger_byte_for_byte_unchanged() {
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
+#[tokio::test(start_paused = true)]
+async fn complete_cache_boot_resumes_the_earliest_canonical_deadline() {
+    let (mut mgr, urls, _dir) = cached_manager(&["one.example\n", "two.example\n"]);
+    let first = install_test_schedule(&mut mgr, &urls[0]);
+    let second = install_test_schedule(&mut mgr, &urls[1]);
+    let now = OffsetDateTime::now_utc();
+    mgr.schedule_state.record_success(first, now);
+    assert_eq!(mgr.refresh_with_mode(RefreshMode::CacheOnly).await, 2);
+    assert_eq!(mgr.initial_loop_wait(now), Duration::ZERO, "legacy seed");
+    assert!(mgr.legacy_schedule_seed_pending);
+
+    mgr.schedule_state
+        .record_failure(second, now - time::Duration::minutes(3));
+    let wait = Duration::from_secs(120);
+    assert_eq!(mgr.initial_loop_wait(now), wait);
+    assert_eq!(
+        mgr.initial_loop_wait(now + time::Duration::minutes(2)),
+        Duration::ZERO,
+        "an elapsed failure retry is due immediately"
+    );
+    let registry = mgr.status_registry();
+    let task = mgr.spawn_refresh_loop();
+    tokio::time::advance(Duration::from_secs(90)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(registry.cycle().seq, 1);
+    tokio::time::advance(Duration::from_secs(31)).await;
+    wait_for_cycle_seq(&registry, 2).await;
+    task.retire().await.unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_or_degraded_boot_never_waits_on_a_future_ledger() {
+    let (mut mgr, urls, dir) = cached_manager(&["one.example\n", "two.example\n"]);
+    let now = OffsetDateTime::now_utc();
+    for url in &urls {
+        let key = install_test_schedule(&mut mgr, url);
+        mgr.schedule_state.record_success(key, now);
+    }
+    assert_eq!(mgr.initial_loop_wait(now), Duration::ZERO);
+    let path = selected_cache_body_path(&dir.path().join("cache"), &urls[1]).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(mgr.refresh_with_mode(RefreshMode::CacheOnly).await, 1);
+    assert_eq!(mgr.served_state(), ServedState::Partial);
+    assert_eq!(mgr.initial_loop_wait(now), Duration::ZERO);
+
+    rewrite_cached_body(&dir, &urls[1], "two.example\n");
+    assert_eq!(mgr.refresh_with_mode(RefreshMode::CacheOnly).await, 2);
+    assert_eq!(mgr.initial_loop_wait(now), Duration::from_secs(3600));
+    fail_next_shard_spill_dir_create_for_test();
+    mgr.refresh_with_mode(RefreshMode::CacheOnly).await;
+    assert!(mgr.status_registry().cycle().generation_degraded);
+    assert_eq!(mgr.initial_loop_wait(now), Duration::ZERO);
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn force_refresh_command_is_accepted_after_initial_cycle_publication() {
     let mut mgr = ListManager::new(
@@ -1961,8 +2015,21 @@ async fn refresh_with_unknown_source_logs_warning() {
         DEFAULT_MAX_LIST_ENTRIES,
         None,
     );
+    crate::common::log_capture::arm_log_capture();
     let count = mgr.refresh().await;
+    let events = crate::common::log_capture::take_log_capture();
     assert_eq!(count, 0);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(level, message)| {
+                *level == tracing::Level::WARN
+                    && message == "source has no resolved fetch URL, skipping"
+            })
+            .count(),
+        1,
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -10452,6 +10519,32 @@ async fn spill_write_failure_leaves_cold_generation_and_cache_empty() {
     );
     assert!(!cache_dir.path().join(format!("{stem}.meta")).exists());
     assert!(generation_body_paths(cache_dir.path(), &stem).is_empty());
+}
+
+#[tokio::test]
+async fn identical_download_admits_new_metadata_without_sealing_discarded_spill() {
+    let (mut mgr, filter, dir, url, requests) = remote_spill_manager(vec![
+        tls_ok_response("same.example\n", "\"old\""),
+        tls_ok_response("same.example\n", "\"new\""),
+    ])
+    .await;
+    assert_eq!(mgr.refresh_with_mode(RefreshMode::Force).await, 1);
+    let installed = filter.filter_gen_ids();
+    fail_nth_shard_spill_flush_for_test(1);
+    fail_nth_shard_spill_sync_for_test(1);
+    fail_nth_shard_spill_validation_read_for_test(1);
+    assert_eq!(mgr.refresh_with_mode(RefreshMode::Force).await, 1);
+    assert!(fail_shard_spill_flush_for_test());
+    assert!(fail_shard_spill_sync_for_test());
+    assert!(fail_shard_spill_validation_read_for_test());
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(mgr.cache[&url].etag.as_deref(), Some("\"new\""));
+    assert_eq!(filter.filter_gen_ids(), installed);
+    assert_eq!(
+        mgr.status_registry().cycle().outcome,
+        Some(CycleOutcome::SkippedUnchanged)
+    );
+    assert!(!dir.path().join(SHARD_SPILL_DIR).exists());
 }
 
 #[tokio::test]

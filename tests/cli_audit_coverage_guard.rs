@@ -8,15 +8,11 @@
 //! WRITER when its body calls one of [`WRITER_CALLS`]. An AUDIT HELPER is a
 //! function of the same module that calls the seam and writes nothing. A
 //! writer records its write when it calls the seam or a helper of its module.
-//! Every writer must record unless it is listed with its reason:
+//! Every writer must record unless it is listed in [`AUDIT_DELEGATED`]: the
+//! record is written by the callers named with it, because the write sits in a
+//! helper that holds the caller's guard. Each caller must record.
 //!
-//! - [`AUDIT_DELEGATED`]: the record is written by the callers named with it,
-//!   because the write sits in a helper that holds the caller's guard. Each
-//!   caller must record.
-//! - [`RETIRED_WRITERS`]: the body refuses before it writes, so the write is
-//!   unreachable.
-//!
-//! Both lists are explicit so each exemption is a reviewed decision, and the
+//! The list is explicit so each exemption is a reviewed decision, and the
 //! guard fails when an entry or a caller names a function the scan no longer
 //! finds.
 //!
@@ -26,7 +22,6 @@
 
 /// Command modules and the TUI that can mutate config.
 const SOURCES: &[(&str, &str)] = &[
-    ("rules.rs", include_str!("../src/cli/commands/rules.rs")),
     ("rewrite.rs", include_str!("../src/cli/commands/rewrite.rs")),
     (
         "local_dns.rs",
@@ -99,9 +94,10 @@ const WRITER_CALLS: &[&str] = &[
 /// The audit seam.
 const SEAM: &str = "persist_cli_mutation_audit";
 
-/// Fewest writer functions the scan must find. Fewer means a writer call was
-/// renamed and the scan lost it.
-const MIN_WRITERS: usize = 47;
+/// Fewest writer functions the scan must find: all of today's. Fewer means a
+/// writer call was renamed, or a writer moved to a file outside [`SOURCES`],
+/// and the scan lost it.
+const MIN_WRITERS: usize = 43;
 
 /// Writers whose record is written by each of the callers listed with them.
 const AUDIT_DELEGATED: &[(&str, &[&str])] = &[
@@ -165,17 +161,6 @@ const AUDIT_DELEGATED: &[(&str, &[&str])] = &[
 /// The silent TUI worker path of `set_kind_write` appends its record through
 /// the writer itself, so that an audit failure prints nothing on the screen.
 const DIRECT_APPEND: &str = "append_cli_mutation";
-
-/// Writers that call `reject_legacy_rule_write()?` before they write: the
-/// legacy rule store is retired, so the write is unreachable.
-const RETIRED_WRITERS: &[&str] = &[
-    "rules.rs::add_inner_locked",
-    "rules.rs::remove_inner_matching_locked",
-    "rules.rs::move_admin_rule_without_reload",
-    "rules.rs::remove_admin_rule_by_id_without_reload",
-    "rules.rs::undo_inner_locked",
-    "rules.rs::prune_inner_locked",
-];
 
 /// Split a source file into `(fn_name, fn_body)` pairs, scanning only
 /// non-test code (everything before the `#[cfg(test)] mod tests` block).
@@ -298,12 +283,7 @@ fn delegated(key: &str) -> bool {
 fn every_config_writer_routes_through_the_audit_seam() {
     let offenders: Vec<String> = writers()
         .into_iter()
-        .filter(|(key, body, records)| {
-            !records
-                && !delegated(key)
-                && !(RETIRED_WRITERS.contains(&key.as_str())
-                    && body.contains("reject_legacy_rule_write()?"))
-        })
+        .filter(|(key, _, records)| !records && !delegated(key))
         .map(|(key, ..)| key)
         .collect();
     assert!(
@@ -345,7 +325,6 @@ fn every_exemption_names_a_scanned_function() {
     let mut stale: Vec<&str> = AUDIT_DELEGATED
         .iter()
         .map(|(writer, _)| *writer)
-        .chain(RETIRED_WRITERS.iter().copied())
         .filter(|key| !found.iter().any(|writer| writer == key))
         .collect();
     stale.extend(
@@ -370,8 +349,9 @@ fn writer_scan_finds_at_least_min_writers() {
         found >= MIN_WRITERS,
         "the scan found {found} writer functions, fewer than MIN_WRITERS \
          ({MIN_WRITERS}). If a writer call was renamed, add its new name to \
-         WRITER_CALLS. If writers were merged into shared functions on \
-         purpose, lower MIN_WRITERS to the new count."
+         WRITER_CALLS. If a writer moved, add its file to SOURCES. If writers \
+         were merged into shared functions on purpose, lower MIN_WRITERS to \
+         the new count."
     );
 }
 

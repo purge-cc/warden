@@ -1482,4 +1482,23 @@ lists = {}
         let _ = fixture.shutdown.send(());
         fixture.supervisor.await.unwrap();
     }
+
+    /// The digest in an ETag may be upper case and is returned lower case;
+    /// the strict lower-case check is `common::hash::is_lower_sha256_hex`.
+    #[test]
+    fn a_typed_header_digest_may_be_upper_case_hex() {
+        let parsed = |digest: String| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                IF_MATCH,
+                HeaderValue::from_str(&format!("\"config:{digest}\"")).unwrap(),
+            );
+            typed_header(&headers, IF_MATCH, "config")
+        };
+        assert_eq!(parsed("a".repeat(64)).unwrap(), Some("a".repeat(64)));
+        assert_eq!(parsed("A".repeat(64)).unwrap(), Some("a".repeat(64)));
+        assert_eq!(parsed("aB".repeat(32)).unwrap(), Some("ab".repeat(32)));
+        assert!(parsed("A".repeat(63)).is_err());
+        assert!(parsed("G".repeat(64)).is_err());
+    }
 }

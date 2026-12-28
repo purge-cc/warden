@@ -1,0 +1,11 @@
+purge-warden is running (PID 1)
+
+health:     ok
+listen:     127.0.0.1:15353
+upstream:   plain (1 servers)
+lists:      0/0 source rows, BLOCKLIST CLEARED — filtering nothing
+domains:    0 — BLOCKLIST CLEARED, DNS IS ANSWERING UNFILTERED (filtering nothing)
+cache:      0 entries
+uptime:     0m
+
+tracking:   not shown, needs the admin token

@@ -1013,6 +1013,31 @@ display_name = "Quiet"
         );
     }
 
+    /// An editor keys on the line numbers and shows the text, so a page has
+    /// every line of the file: in order, untrimmed, comments and errors too.
+    #[test]
+    fn a_rule_page_shows_every_line_of_the_file_as_it_is() {
+        let body = "  # indented  \n||ads.example^\n\n  @@||cdn.example^ \n  not a rule  \n||last.example^";
+        let page = row_page("local", body, 0, 10);
+        assert_eq!(page.total, 6);
+        let rows: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| (row.line, row.raw.as_str(), row.action, row.valid))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (1, "  # indented  ", None, true),
+                (2, "||ads.example^", Some(RuleAction::Deny), true),
+                (3, "", None, true),
+                (4, "  @@||cdn.example^ ", Some(RuleAction::Allow), true),
+                (5, "  not a rule  ", None, false),
+                (6, "||last.example^", Some(RuleAction::Deny), true),
+            ]
+        );
+    }
+
     #[test]
     fn unchanged_packs_are_not_rerendered() {
         let temp = tempfile::tempdir().unwrap();

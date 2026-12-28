@@ -38,24 +38,23 @@ use std::net::IpAddr;
 use std::str::FromStr;
 
 use crossterm::event::KeyCode;
-use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Axis, Cell, Chart, Dataset, Gauge, GraphType, Paragraph, Row, Table, TableState, Widget, Wrap,
+    Axis, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table, TableState, Wrap,
 };
 use ratatui::Frame;
 
 use crate::config::cidr::Cidr;
-use crate::config::loader::LoadedConfig;
 use crate::config::schema::Subnet;
 use crate::ipc::protocol::{DeviceViewDto, UnmappedDeviceDto};
 use crate::tui::app::{App, Leaf};
 use crate::tui::format::count as format_count;
 use crate::tui::mouse::{self, MouseAction, SortOrder};
 use crate::tui::tabs::devices::DETAIL_COLUMN_WIDTH;
+use crate::tui::tabs::percentage_bar;
 use crate::tui::theme::{self, T};
 
 /// Operator-facing tag appended to every auto-discovered candidate row
@@ -84,7 +83,13 @@ const DETAIL_MIN_HEIGHT: u16 = 27;
 
 pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     let Some(loaded) = app.loaded_config.as_ref() else {
-        render_no_config(f, area);
+        super::render_no_config(
+            f,
+            area,
+            "SUBNETS",
+            "Configuration unavailable",
+            theme::CardRole::Summary,
+        );
         return;
     };
 
@@ -815,25 +820,6 @@ fn paint_subnet_block_rate(f: &mut Frame, area: Rect, queries: &[u64], blocked: 
     }
 }
 
-fn percentage_bar(buf: &mut Buffer, area: Rect, ratio: f64, color: Color) {
-    let ratio = ratio.clamp(0.0, 1.0);
-    Gauge::default()
-        .ratio(ratio)
-        .label("")
-        .use_unicode(true)
-        .gauge_style(Style::default().fg(color).bg(T.border_default))
-        .render(area, buf);
-    let full_cells = (f64::from(area.width) * ratio).floor() as u16;
-    for y in area.y..area.bottom() {
-        for x in area.x..area.x + full_cells {
-            buf[(x, y)]
-                .set_symbol("░")
-                .set_fg(color)
-                .set_bg(T.border_default);
-        }
-    }
-}
-
 /// Block rate as a percentage, clamped to `[0, 100]`; `total` of 0 → 0.0.
 /// Both counts are rolling-24h (`Σ blocked_24h` ÷ `Σ hourly_queries`); the
 /// clamp guards the window-skew case where a device's `blocked_24h` briefly
@@ -1556,23 +1542,6 @@ fn subnet_source_label(app: &App, s: &Subnet) -> String {
 
 // ── Empty / error states ───────────────────────────────────────────────────
 
-fn render_no_config(f: &mut Frame, area: Rect) {
-    let content = theme::filled_card(
-        f.buffer_mut(),
-        area,
-        "SUBNETS",
-        "Configuration unavailable",
-        theme::CardRole::Summary,
-    );
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            "  could not load config — fix it and press r to retry",
-            Style::default().fg(T.text_muted),
-        )),
-        content,
-    );
-}
-
 fn render_empty(f: &mut Frame, area: Rect) {
     let lines = vec![
         Line::from(Span::styled(
@@ -1586,13 +1555,6 @@ fn render_empty(f: &mut Frame, area: Rect) {
         )),
     ];
     f.render_widget(Paragraph::new(lines), area);
-}
-
-// ── Loaded-config helper for tests ─────────────────────────────────────────
-
-#[allow(dead_code)] // used by sibling integration test helpers
-pub(crate) fn loaded_subnets(loaded: &LoadedConfig) -> &[Subnet] {
-    &loaded.config.subnets
 }
 
 #[cfg(test)]
@@ -1764,7 +1726,7 @@ mod tests {
 
     #[test]
     fn percentage_bar_keeps_track_and_fractional_endpoint() {
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 10, 1));
+        let mut buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 10, 1));
         percentage_bar(&mut buffer, Rect::new(0, 0, 10, 1), 0.25, T.brand_red);
 
         assert_eq!(buffer[(0, 0)].symbol(), "░");

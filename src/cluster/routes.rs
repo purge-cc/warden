@@ -135,8 +135,8 @@ async fn management_capability(
         )
             .into_response();
     };
-    let source_ip = canonical_ip(addr.ip());
-    if canonical_ip(request.offer.endpoint.ip()) != source_ip {
+    let source_ip = addr.ip().to_canonical();
+    if request.offer.endpoint.ip().to_canonical() != source_ip {
         return (
             StatusCode::BAD_REQUEST,
             "management endpoint must use the authenticated peer address",
@@ -189,15 +189,6 @@ async fn management_capability(
     }
 }
 
-fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
-    match ip {
-        std::net::IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map_or(std::net::IpAddr::V6(ip), std::net::IpAddr::V4),
-        ip => ip,
-    }
-}
-
 // NOTE for a future reader: `Cidr::contains` itself is NOT normalised — it
 // answers `false` on a family mismatch and is shared with `server.allow_from`,
 // the DNS-path ACL. Whether that path has the same lockout is a separate
@@ -224,10 +215,7 @@ fn source_ip_is_barred(allow_peer: &[crate::config::cidr::Cidr], ip: std::net::I
     // of IPv4 CIDRs that does not see through it locks the operator out of
     // their own secondary. `any_contains` normalises on its way in, so this
     // is idempotent.
-    let ip = match ip {
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
-        v4 => v4,
-    };
+    let ip = ip.to_canonical();
     !allow_peer.is_empty() && !any_contains(allow_peer, ip)
 }
 
@@ -573,12 +561,7 @@ async fn heartbeat_v2(
                 )
                 .map(|()| confirms.then(|| principal.node_id.clone()));
         }
-        let ip = match addr.ip() {
-            std::net::IpAddr::V6(ip) => ip
-                .to_ipv4_mapped()
-                .map_or(std::net::IpAddr::V6(ip), std::net::IpAddr::V4),
-            ip => ip,
-        };
+        let ip = addr.ip().to_canonical();
         serve_state
             .acknowledge(&guard, ip, persisted, active, Instant::now())
             .map(|()| None)
@@ -1007,6 +990,15 @@ mod tests {
             "normalisation must not turn the gate off — a mapped UNlisted \
              address must still be barred"
         );
+        assert!(
+            source_ip_is_barred(&allow, "::100.64.0.7".parse().unwrap()),
+            "the IPv4-compatible form is a different address, not the mapped one"
+        );
+
+        // A plain IPv6 source is checked as written.
+        let allow = cidrs(&["100.64.0.0/10", "fd00::/8"]);
+        assert!(!source_ip_is_barred(&allow, "fd00::1".parse().unwrap()));
+        assert!(source_ip_is_barred(&allow, "fe80::1".parse().unwrap()));
     }
 
     /// …and a NON-empty one is enforced, in both directions. The pair is the

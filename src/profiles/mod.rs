@@ -13,8 +13,4 @@ pub mod resolver;
 pub mod safesearch;
 pub mod schedule;
 
-pub use profile::DeviceOverlay;
-pub use resolver::{
-    apply_overlay, AttribSource, LayerHits, OverlayDecision, ProfileResolver, Resolution,
-    ResolveLevel,
-};
+pub use resolver::{ProfileResolver, Resolution, ResolveLevel};

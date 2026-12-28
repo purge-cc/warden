@@ -1305,8 +1305,7 @@ fn error_requires_advanced(error: &str) -> bool {
 
 // ── Render helpers (called from tui/ui.rs) ───────────────────────────
 
-use ratatui::layout::{Position, Rect};
-use ratatui::text::Line;
+use ratatui::layout::Rect;
 use ratatui::Frame;
 
 use crate::tui::modal_form::{self, Action, ActionKind, ProseRow, ValueKind};
@@ -1408,36 +1407,9 @@ pub fn render_inline_editor(f: &mut Frame, area: Rect, modal: &ProfileModal) -> 
         FormMode::Edit => "policy, list overrides, and custom-list mounts",
     };
     let body_area = theme::filled_card(f.buffer_mut(), area, &title, subtitle, CardRole::History);
-    let (mut body, mut cursor) = form_body(form, body_area.width);
-    // The card owns the paired title/subtitle bands; keep one deliberate
-    // spacer before the first form section.
-    body.head = vec![Line::default()];
-    if body.scrollable
-        && modal_form::will_scroll(
-            body_area.height as usize,
-            body.head.len(),
-            body.fields.len(),
-            body.tail.len(),
-        )
-    {
-        (body, cursor) = form_body(form, body_area.width.saturating_sub(1));
-        body.head = vec![Line::default()];
-    }
-    let view = modal_form::render_scroll_body(f, body_area, &body);
-    if let Some((row, caret)) = cursor {
-        if row >= view.offset && row < view.offset + view.view_h {
-            let position = Position {
-                x: body_area
-                    .x
-                    .saturating_add(modal_form::VALUE_COL as u16 + caret),
-                y: body_area
-                    .y
-                    .saturating_add((view.head_h + row - view.offset) as u16),
-            };
-            if position.x < body_area.right() && position.y < body_area.bottom() {
-                f.set_cursor_position(position);
-            }
-        }
+    let render = modal_form::render_inline_form(f, body_area, |w| form_body(form, w));
+    if let Some((row, caret)) = render.cursor {
+        render.place_cursor(f, row, modal_form::VALUE_COL as u16 + caret);
     }
     true
 }
@@ -2059,13 +2031,8 @@ fn form_tail_for(
 
 /// This modal's help region: three rows on a band of their own.
 ///
-/// **Per-call, not an edit to [`modal_form::HINT_ROWS`].** The constant is
-/// shared by every Archetype-F modal in `src/tui/` — Lists edit, Rules
-/// edit, Subnets, Local DNS, Devices — so raising it here to 3 would have
-/// resized the tail on six surfaces at once, each needing its own
-/// minimum-terminal-floor re-verified. That is the blast radius that
-/// once cost the Devices form its `Save`, `Cancel` and 9 of 13 fields
-/// when its head grew without re-deriving that budget.
+/// A local budget keeps the other forms that share [`modal_form::HINT_ROWS`]
+/// within their minimum terminal height.
 ///
 /// Three rows because this form's hints are the longest in the ecosystem —
 /// `EcsClear`'s runs 98 characters against a ~60-cell row, so at

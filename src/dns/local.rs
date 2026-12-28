@@ -55,7 +55,9 @@ impl LocalLookup {
     }
 }
 
-struct LocalData {
+/// The global `[local_dns]` table. It never changes after it is built, so
+/// whoever holds an `Arc` to it reads the records of one config.
+pub(crate) struct LocalData {
     forward: RecordMap,
     reverse: RecordMap,
     /// `match_subdomains = true` records, keyed on their canonical apex and
@@ -66,7 +68,7 @@ struct LocalData {
     /// wildcard-descendant lookups.
     suffix_index: Vec<(CompactString, Vec<Record>)>,
     /// Fast-path bit. When `false` (no record sets `match_subdomains`),
-    /// [`LocalRecords::lookup`] skips the suffix walk entirely and keeps its
+    /// [`LocalData::lookup`] skips the suffix walk entirely and keeps its
     /// pre-wildcard exact-only cost — one `HashMap::get`, no per-query alloc.
     has_subdomain_records: bool,
     /// `[local_dns].ttl_secs` — reused as the NODATA negative TTL.
@@ -85,25 +87,6 @@ impl LocalData {
         }
         None
     }
-}
-
-/// Static local DNS records with atomic swap for hot reload.
-pub struct LocalRecords {
-    inner: ArcSwap<LocalData>,
-}
-
-impl LocalRecords {
-    /// Build from config. Parses all records and auto-generates PTR entries.
-    pub fn build(config: &LocalDnsConfig) -> Self {
-        Self {
-            inner: ArcSwap::new(Arc::new(build_data(config))),
-        }
-    }
-
-    /// Atomically swap to new config (hot reload).
-    pub fn swap(&self, config: &LocalDnsConfig) {
-        self.inner.store(Arc::new(build_data(config)));
-    }
 
     /// Look up local records for a domain and query type.
     ///
@@ -113,18 +96,16 @@ impl LocalRecords {
     /// A locally-defined name with no records of the queried type yields
     /// [`LocalLookup::NodataSynthesis`] (unless the operator disabled
     /// `nodata_for_missing_types`); unknown names yield [`LocalLookup::Miss`].
-    pub fn lookup(&self, domain: &str, qtype: RecordType) -> LocalLookup {
-        let data = self.inner.load();
-
+    pub(crate) fn lookup(&self, domain: &str, qtype: RecordType) -> LocalLookup {
         // Exact forward match. `None` owner: an exact hit's record already
         // owns the queried name.
-        if let Some(records) = data.forward.get(domain) {
+        if let Some(records) = self.forward.get(domain) {
             return resolve_forward(
                 records,
                 qtype,
-                &data.forward,
-                data.nodata_for_missing_types,
-                data.ttl,
+                &self.forward,
+                self.nodata_for_missing_types,
+                self.ttl,
                 None,
                 domain,
             );
@@ -142,13 +123,13 @@ impl LocalRecords {
         // already served it; here we only match proper descendants. Longest
         // suffix wins (`suffix_index` is sorted depth-descending). Mirrors
         // `ProfileLocalRecords::lookup`.
-        if data.has_subdomain_records
+        if self.has_subdomain_records
             && matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
         {
             let mut current = domain;
             while let Some((_label, rest)) = current.split_once('.') {
                 current = rest;
-                if let Some(records) = data.suffix_lookup(current) {
+                if let Some(records) = self.suffix_lookup(current) {
                     // Wildcard-descendant hit: the stored record is owned by
                     // its apex, but the answer must be owned by the QNAME.
                     // Built once here, only on the descendant match — the
@@ -160,9 +141,9 @@ impl LocalRecords {
                     return resolve_forward(
                         records,
                         qtype,
-                        &data.forward,
-                        data.nodata_for_missing_types,
-                        data.ttl,
+                        &self.forward,
+                        self.nodata_for_missing_types,
+                        self.ttl,
                         owner.as_ref(),
                         current,
                     );
@@ -177,7 +158,7 @@ impl LocalRecords {
 
         // PTR lookup (reverse DNS)
         if qtype == RecordType::PTR {
-            if let Some(records) = data.reverse.get(domain) {
+            if let Some(records) = self.reverse.get(domain) {
                 // A PTR hit counts under the OWNING forward record's apex
                 // (the PTR RDATA target), not the `*.in-addr.arpa` QNAME, so
                 // a host's reverse + forward hits aggregate under one key.
@@ -190,6 +171,31 @@ impl LocalRecords {
         }
 
         LocalLookup::Miss
+    }
+}
+
+/// A table of its own, with atomic swap, for a handler without a profile
+/// resolver. The daemon reads the table in its resolver map instead.
+pub struct LocalRecords {
+    inner: ArcSwap<LocalData>,
+}
+
+impl LocalRecords {
+    /// Build from config. Parses all records and auto-generates PTR entries.
+    pub fn build(config: &LocalDnsConfig) -> Self {
+        Self {
+            inner: ArcSwap::new(Arc::new(build_data(config))),
+        }
+    }
+
+    /// Atomically swap to new config (hot reload).
+    pub fn swap(&self, config: &LocalDnsConfig) {
+        self.inner.store(Arc::new(build_data(config)));
+    }
+
+    /// Look up a domain and query type in the current table.
+    pub fn lookup(&self, domain: &str, qtype: RecordType) -> LocalLookup {
+        self.inner.load().lookup(domain, qtype)
     }
 
     /// Check if a forward domain exists in local records.
@@ -218,7 +224,7 @@ impl LocalRecords {
     }
 }
 
-fn build_data(config: &LocalDnsConfig) -> LocalData {
+pub(crate) fn build_data(config: &LocalDnsConfig) -> LocalData {
     let mut forward: RecordMap = HashMap::with_hasher(ahash::RandomState::new());
     let mut reverse: RecordMap = HashMap::with_hasher(ahash::RandomState::new());
     let nodata_for_missing_types = config.nodata_for_missing_types;
@@ -329,7 +335,7 @@ fn build_data(config: &LocalDnsConfig) -> LocalData {
 }
 
 /// Shared exact-match resolution for the forward table — used by both the
-/// exact probe and the wildcard suffix walk in [`LocalRecords::lookup`].
+/// exact probe and the wildcard suffix walk in [`LocalData::lookup`].
 /// Direct qtype match → [`LocalLookup::Hit`]; for A/AAAA, one local CNAME hop
 /// is followed; a locally-defined name with nothing for this qtype synthesises
 /// [`LocalLookup::NodataSynthesis`] (an anti-leak measure) unless the operator

@@ -3289,23 +3289,6 @@ fn reject_unknown_top_level(
     }
 }
 
-/// The provenance of ONE file, parsed but neither merged nor validated.
-///
-/// `cluster join` needs `file:line` for the sections in the master it is
-/// about to rewrite, and it must get them **without loading**: a policy-free
-/// secondary master does not validate until it has joined, and the file it
-/// would name on the staged-write path is the staging temp file — a path that
-/// no longer exists by the time the operator reads the message.
-///
-/// Errors only on a TOML parse failure, which every caller already surfaces
-/// with a better message of its own.
-pub fn provenance_of_file(path: &Path, src: &str) -> Result<ProvenanceMap, toml::de::Error> {
-    let table: toml::Table = src.parse()?;
-    let mut provenance = ProvenanceMap::new();
-    record_provenance(&table, path, src, &mut provenance);
-    Ok(provenance)
-}
-
 /// Walk a parsed file + source string, recording each top-level key
 /// and each sub-entity (array-of-tables `id` / named-map sub-key) in
 /// the provenance sidecar. First-writer-wins — a later file merging

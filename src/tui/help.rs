@@ -240,20 +240,7 @@ fn build_blocks(active_leaf: Leaf, app: Option<&crate::tui::App>) -> Vec<HelpBlo
             // The Configuration row regroups with its section; the
             // sub-tab strip underlines each letter inside its own label.
             //
-            // **Two rows per section, and the width is the reason.** The key
-            // cell is rendered as `format!("  {key}")` inside a
-            // `Length(KEY_COL_W)` column, so a key has 18 cells, not 20 —
-            // and a table cell truncates in SILENCE. Three leaves fit on one
-            // row (`g v / g s / g l` is 15); four do not (`g p / g i / g t /
-            // g u` is 21), so `Filters` and every section that grows past
-            // three leaves splits instead of losing its last letter.
-            //
-            // The block used to list nine of thirteen letters for exactly
-            // this reason — `g o`, `g f` and `g m` were dropped rather than
-            // truncated. Splitting the rows is what lets it be complete, and
-            // `mnemonic_block_lists_every_mnemonic_letter` now derives the
-            // expected set from `from_mnemonic` so it cannot silently go
-            // partial again.
+            // At most three jumps fit in the 18 cells left after padding.
             HelpRow {
                 key: "g v / g s",
                 desc: "Devices / Subnets   (Network)",
@@ -409,9 +396,7 @@ fn per_leaf_header(leaf: Leaf) -> &'static str {
         Leaf::Profiles => " Profiles Keybindings",
         Leaf::Lists => " Lists Keybindings",
         Leaf::CustomLists => " Custom Lists Keybindings",
-        Leaf::Rules => " Rules Keybindings",
         Leaf::Settings => " Settings Keybindings",
-        Leaf::File => " File Keybindings",
         Leaf::Logs => " Log Messages Keybindings",
         Leaf::Agents => " Agents Keybindings",
         #[cfg(feature = "cluster")]
@@ -730,36 +715,6 @@ pub(crate) fn per_leaf_rows(leaf: Leaf) -> Vec<HelpRow> {
                 desc: "Clear the search text + kind filter",
             },
         ],
-        Leaf::Rules => vec![
-            HelpRow {
-                key: "Up/Down",
-                desc: "Scroll list",
-            },
-            HelpRow {
-                key: "a",
-                desc: "Add a new rule (domain / action / scope)",
-            },
-            HelpRow {
-                key: "Enter",
-                desc: "Edit the focused rule",
-            },
-            HelpRow {
-                key: "d / Delete",
-                desc: "Delete the focused rule (typed-id confirm)",
-            },
-            HelpRow {
-                key: "/",
-                desc: "Search rules by text",
-            },
-            HelpRow {
-                key: "f",
-                desc: "Cycle filter (all / allow / deny)",
-            },
-            HelpRow {
-                key: "R",
-                desc: "Clear the search text + filter",
-            },
-        ],
         // Two panes, navigated on the axis they are drawn.
         // The vocabulary list stops at `department` — `tag` is declared
         // from the CLI and lives on the Tags tab, which is the derived
@@ -827,22 +782,6 @@ pub(crate) fn per_leaf_rows(leaf: Leaf) -> Vec<HelpRow> {
             HelpRow {
                 key: "PgUp/PgDn",
                 desc: "Scroll the focused detail card a page",
-            },
-        ],
-        // The document's keys moved to Leaf::File with the
-        // viewer. What is left is what Settings administers.
-        Leaf::File => vec![
-            HelpRow {
-                key: "Up/Down",
-                desc: "Scroll config viewer",
-            },
-            HelpRow {
-                key: "/",
-                desc: "Jump to a config section",
-            },
-            HelpRow {
-                key: "e",
-                desc: "Open in $EDITOR",
             },
         ],
         // `logs-tab`: every binding `handle_logs_key` answers to has a row
@@ -1261,9 +1200,6 @@ mod tests {
             let Some(leaf) = Leaf::from_mnemonic(ch) else {
                 continue;
             };
-            if !leaf.is_menu_leaf() {
-                continue;
-            }
             let want = format!("g {ch}");
             assert!(
                 keys.iter().any(|k| k.split(" / ").any(|t| t == want)),
@@ -1378,46 +1314,15 @@ mod tests {
         );
     }
 
-    /// Rules help_rows must advertise the interactive
-    /// bindings, not just the scroll binding + [f].
     #[test]
-    fn rules_help_advertises_enter_and_delete() {
-        let blob = flatten_rows(&per_leaf_rows(Leaf::Rules));
-        assert!(
-            blob.contains("Enter"),
-            "Rules help must advertise [Enter] edit; got:\n{blob}"
-        );
-        assert!(
-            blob.contains("Delete") || blob.contains(" d "),
-            "Rules help must advertise [d/Delete] delete; got:\n{blob}"
-        );
-        let lower = blob.to_lowercase();
-        assert!(
-            lower.contains("typed-id") || lower.contains("typed id"),
-            "Rules delete row must mention typed-id confirm pattern; got:\n{blob}"
-        );
-    }
-
-    /// Coverage backstop: the `?` overlay is the
-    /// authoritative key reference, and it can drift — the Lists/Rules
-    /// filter-card keys (`/` search, `f` chip, `R` clear) can be bound in
-    /// `handle_lists_key` / `handle_rules_key` but never advertised. Pin
-    /// all three on BOTH leaves so a future filter-key change that
-    /// forgets the help overlay trips here instead of shipping a `?`
-    /// reference that lies by omission. (Paired with the negative
-    /// assertions in `lists_help_advertises_current_binding_set`, which
-    /// guard the advertised-but-dead direction for removed keys.)
-    #[test]
-    fn lists_and_rules_help_advertise_live_filter_keys() {
-        for leaf in [Leaf::Lists, Leaf::Rules] {
-            let blob = flatten_rows(&per_leaf_rows(leaf));
-            for needle in ["\n/ ", "\nf ", "\nR "] {
-                assert!(
-                    blob.contains(needle),
-                    "{leaf:?} help must advertise live filter key [{}]; got:\n{blob}",
-                    needle.trim()
-                );
-            }
+    fn lists_help_advertises_live_filter_keys() {
+        let blob = flatten_rows(&per_leaf_rows(Leaf::Lists));
+        for needle in ["\n/ ", "\nf ", "\nR "] {
+            assert!(
+                blob.contains(needle),
+                "Lists help must advertise live filter key [{}]; got:\n{blob}",
+                needle.trim()
+            );
         }
     }
 
@@ -1538,10 +1443,7 @@ mod tests {
                 }
             }
         }
-        let expected = format!(
-            "{} visible leaves",
-            Leaf::ALL.iter().filter(|leaf| leaf.is_menu_leaf()).count()
-        );
+        let expected = format!("{} visible leaves", Leaf::ALL.len());
         assert!(
             nav_blob.contains(&expected),
             "navigation block must say `Cycle ALL {} leaves` matching Leaf::ALL.len() = {}; got:\n{nav_blob}",

@@ -4463,9 +4463,11 @@ async fn a_level_change_rejects_pending_plans_and_refuses_the_next_apply() {
 }
 
 /// The refusal hint of a plan that loosens the default profile.
-const DEFAULT_HINT: &str = "To change filtering for one device, put that device on its own \
-                            profile and change that profile. Only the operator can loosen the default \
-                            profile, by hand on the Warden host; the tiers topic of the guide says how.";
+const DEFAULT_HINT: &str = "Check each device's profile with check_domain and client_ip. \
+    Offer a separate Custom List on profiles used only by the selected devices. \
+    If needed, ask to create a dedicated profile that keeps their existing restrictions. \
+    Only the operator can loosen the default profile on the Warden host. \
+    See the tiers topic of the guide.";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tier_one_plan_applies_once_and_only_as_it_was_given() {
@@ -7490,6 +7492,78 @@ async fn check_domain_checks_a_batch_in_one_call() {
     daemon.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_can_scope_an_exception_to_the_family_after_a_shared_list_refusal() {
+    let auto = Cred::automatic("auto");
+    let daemon = Setup::new()
+        .seeded()
+        .cred(&auto)
+        .edit(|target| {
+            lan_devices(target);
+            kids_and_family(target);
+            target.groups[0].devices = vec![Id::new("phone").unwrap(), Id::new("laptop").unwrap()];
+            let kids = target.profiles.get_mut("kids").unwrap();
+            kids.custom_lists.push(Id::new("local").unwrap());
+        })
+        .start()
+        .await;
+    let client = daemon.client(&auto, Revision::V2026);
+    let family = ["192.0.2.21", "192.0.2.23"];
+    // The TV is mapped without a profile. The other address is unknown.
+    let others = ["192.0.2.22", "192.0.2.77"];
+    daemon.assert_blocked(BLOCKED).await;
+    for ip in family.into_iter().chain(others) {
+        assert_eq!(verdict_at(&client, BLOCKED, ip).await, "blocked", "{ip}");
+    }
+
+    let allow =
+        |id: &str| json!({"op": "add_domain_rule", "id": id, "domain": BLOCKED, "action": "allow"});
+    let shared = daemon.pack("local");
+    assert_refused(
+        &daemon,
+        &client,
+        &[json!({"custom_list": allow("local")})],
+        DEFAULT_STRICTER,
+        DEFAULT_HINT,
+    )
+    .await;
+
+    let answer = client
+        .plan(&[
+            json!({"op": "create_list", "id": "exceptions"}),
+            allow("exceptions"),
+            json!({"op": "mount", "id": "exceptions", "profile_id": "kids"}),
+        ])
+        .await;
+    assert_eq!(answer["tier"], 2, "{answer}");
+    assert_eq!(answer["sent_with"], "apply_confirmed", "{answer}");
+    assert_eq!(answer["affected_profiles"], json!(["kids"]), "{answer}");
+    assert_eq!(
+        answer["recipients"],
+        json!(["device:laptop", "device:phone", "group:family"]),
+        "{answer}"
+    );
+    client.apply_answer(&answer).await.tool_ok();
+    client
+        .wait_applied(answer["request_id"].as_str().unwrap())
+        .await;
+
+    assert_eq!(daemon.pack("local"), shared);
+    for ip in family {
+        assert_eq!(verdict_at(&client, BLOCKED, ip).await, "allowed", "{ip}");
+        assert_eq!(
+            verdict_at(&client, "custom-blocked.example", ip).await,
+            "blocked",
+            "{ip}"
+        );
+    }
+    for ip in others {
+        assert_eq!(verdict_at(&client, BLOCKED, ip).await, "blocked", "{ip}");
+    }
+    daemon.assert_blocked(BLOCKED).await;
+    daemon.finish().await;
+}
+
 /// A plan that unfilters the whole LAN, or one device, through a weaker
 /// profile is tier 2: Automatic would apply it, and under Ask for approval
 /// it waits for the operator while every device still filters. The repair
@@ -7565,6 +7639,10 @@ async fn whole_lan_plans_wait_and_the_repair_path_holds_one_device() {
     point_of(&client, answer).await;
     assert_eq!(verdict_at(&client, BLOCKED, "192.0.2.21").await, "allowed");
     assert_eq!(verdict_at(&client, BLOCKED, "192.0.2.22").await, "blocked");
+    assert_eq!(
+        verdict_at(&client, "custom-blocked.example", "192.0.2.21").await,
+        "blocked"
+    );
 
     let before = daemon.policy();
     let second = [device(

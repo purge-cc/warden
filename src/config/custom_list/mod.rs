@@ -5,10 +5,7 @@ pub mod grammar;
 pub mod io;
 
 pub use grammar::{compose_line, normalise_domain, parse_pack_line, GrammarError, PackLine};
-pub use io::{
-    add_rule, create_pack, read_pack, read_pack_lines, remove_rule, replace_rule_at_line,
-    write_pack, AddOutcome, CompiledCustomList, PackLineView, PackReadError, PackWriteError,
-};
+pub use io::{CompiledCustomList, PackReadError};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -487,22 +484,6 @@ pub fn pack_path(config_root: &Path, id: &Id) -> PathBuf {
     pack_dir(config_root).join(format!("{}.txt", id.as_str()))
 }
 
-/// Read every declared pack file.
-///
-/// All-or-nothing: one unreadable file fails the whole store. A partial
-/// store would install the lists that read and drop the one that did not,
-/// and a dropped deny rule has no symptom.
-///
-/// Returns every failure, not the first — an operator repairing a restored
-/// tree should not have to learn the names one restart at a time.
-pub fn build_store(
-    config_root: &Path,
-    lists: &[CustomList],
-    max_bytes: u64,
-) -> Result<CustomListStore, Vec<(Id, PackReadError)>> {
-    build_store_with_budget(config_root, lists, max_bytes, PackBudget::production())
-}
-
 #[derive(Clone, Copy)]
 struct PackBudget {
     max_members: usize,
@@ -518,43 +499,14 @@ impl PackBudget {
     }
 }
 
-fn build_store_with_budget(
-    config_root: &Path,
-    lists: &[CustomList],
-    max_bytes: u64,
-    budget: PackBudget,
-) -> Result<CustomListStore, Vec<(Id, PackReadError)>> {
-    if lists.len() > budget.max_members {
-        let rejected = &lists[budget.max_members];
-        return Err(vec![(
-            rejected.id.clone(),
-            PackReadError::TooManyMembers {
-                path: pack_path(config_root, &rejected.id),
-                count: lists.len(),
-                cap: budget.max_members,
-            },
-        )]);
-    }
-    let mut store = CustomListStore::new();
-    let mut errs = Vec::new();
-    let mut total_bytes = 0;
-    for entry in lists {
-        let path = pack_path(config_root, &entry.id);
-        match io::read_pack_with_budget(&path, max_bytes, total_bytes, budget.max_bytes) {
-            Ok((compiled, bytes)) => {
-                total_bytes = total_bytes.saturating_add(bytes);
-                store.insert(entry.id.clone(), compiled);
-            }
-            Err(e) => errs.push((entry.id.clone(), e)),
-        }
-    }
-    if errs.is_empty() {
-        Ok(store)
-    } else {
-        Err(errs)
-    }
-}
-
+/// Read every declared pack file.
+///
+/// All-or-nothing: one unreadable file fails the whole store. A partial
+/// store would install the lists that read and drop the one that did not,
+/// and a dropped deny rule has no symptom.
+///
+/// Returns every failure, not the first — an operator repairing a restored
+/// tree should not have to learn the names one restart at a time.
 pub(crate) fn build_store_under_tree(
     tree: super::tree_io::TreeIo<'_>,
     lists: &[CustomList],
@@ -741,6 +693,44 @@ mod tests {
         }
     }
 
+    /// A config tree with an empty `packs/`.
+    fn config_root() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("config.toml"), "schema_version = 4\n").unwrap();
+        std::fs::create_dir(root.path().join("packs")).unwrap();
+        root
+    }
+
+    /// The store a config load builds from `root`.
+    fn load(
+        root: &Path,
+        lists: &[CustomList],
+        max_bytes: u64,
+        budget: PackBudget,
+    ) -> Result<CustomListStore, PackReadFailures> {
+        let guard = super::super::write_lock::acquire_for_read(&root.join("config.toml")).unwrap();
+        build_store_under_tree_with_budget(guard.tree_io(), lists, max_bytes, None, budget)
+    }
+
+    /// Why each reader refuses the pack `a`: the compiled store, then the raw bodies.
+    fn refusals(root: &Path, max_bytes: u64) -> [PackReadError; 2] {
+        let guard = super::super::write_lock::acquire_for_read(&root.join("config.toml")).unwrap();
+        let (tree, lists) = (guard.tree_io(), [entity("a")]);
+        [
+            build_store_under_tree(tree, &lists, max_bytes, None).unwrap_err(),
+            read_pack_bodies_under_tree(
+                tree,
+                &lists,
+                max_bytes,
+                MAX_PACK_MEMBERS,
+                MAX_PACK_BYTES,
+                None,
+            )
+            .unwrap_err(),
+        ]
+        .map(|mut failures| failures.remove(0).1)
+    }
+
     #[test]
     fn the_path_is_the_id_under_packs() {
         let root = std::path::Path::new("/var/lib/purge-warden");
@@ -752,8 +742,7 @@ mod tests {
 
     #[test]
     fn the_store_is_keyed_by_id() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("packs")).unwrap();
+        let dir = config_root();
         std::fs::write(
             dir.path().join("packs").join("a.txt"),
             "||ads.example.com^\n",
@@ -765,7 +754,13 @@ mod tests {
         )
         .unwrap();
 
-        let store = build_store(dir.path(), &[entity("a"), entity("b")], 1024 * 1024).unwrap();
+        let store = load(
+            dir.path(),
+            &[entity("a"), entity("b")],
+            1024 * 1024,
+            PackBudget::production(),
+        )
+        .unwrap();
         assert_eq!(store.len(), 2);
         assert_eq!(store[&id("a")].deny.len(), 1);
         assert_eq!(store[&id("b")].allow.len(), 1);
@@ -776,16 +771,20 @@ mod tests {
         // Fail-closed. A partial store would install the lists that read and
         // silently drop the one that did not — the deny rules vanish without
         // a symptom.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("packs")).unwrap();
+        let dir = config_root();
         std::fs::write(
             dir.path().join("packs").join("a.txt"),
             "||ads.example.com^\n",
         )
         .unwrap();
         // "b" is declared but has no file.
-        let errs = build_store(dir.path(), &[entity("a"), entity("b")], 1024 * 1024)
-            .expect_err("a declared list with no file must fail the store");
+        let errs = load(
+            dir.path(),
+            &[entity("a"), entity("b")],
+            1024 * 1024,
+            PackBudget::production(),
+        )
+        .expect_err("a declared list with no file must fail the store");
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].0, id("b"));
     }
@@ -794,22 +793,126 @@ mod tests {
     fn every_unreadable_file_is_reported_not_only_the_first() {
         // The operator repairing a restored tree wants the whole list, not
         // one name per restart.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("packs")).unwrap();
-        let errs = build_store(
+        let dir = config_root();
+        let errs = load(
             dir.path(),
             &[entity("a"), entity("b"), entity("c")],
             1024 * 1024,
+            PackBudget::production(),
         )
         .expect_err("three missing files must fail");
         assert_eq!(errs.len(), 3, "all three must be reported");
     }
 
     #[test]
+    fn packs_compile_by_direction_and_broken_lines_are_counted() {
+        let dir = config_root();
+        std::fs::write(
+            dir.path().join("packs/a.txt"),
+            "# header\n@@||cdn.example.com^\n||ads.example.com^\n@@||assets.example.com^\n\n\
+             ||*.example.com^\nnonsense\n||bad_domain.example^\n",
+        )
+        .unwrap();
+        // A list with no rule is legal. Without it a reader that refused
+        // every list would pass the refusal tests below.
+        std::fs::write(dir.path().join("packs/b.txt"), "# just a header\n\n").unwrap();
+
+        let store = load(
+            dir.path(),
+            &[entity("a"), entity("b")],
+            1024,
+            PackBudget::production(),
+        )
+        .unwrap();
+        assert_eq!(
+            store[&id("a")],
+            CompiledCustomList {
+                allow: vec!["cdn.example.com".into(), "assets.example.com".into()],
+                deny: vec!["ads.example.com".into()],
+                skipped: 3,
+            }
+        );
+        assert_eq!(store[&id("b")], CompiledCustomList::default());
+    }
+
+    /// The id constrains the path, not the inode at it, so each reader checks
+    /// the inode it opened. The inventory scan refuses these first. This is
+    /// what holds when an entry is swapped after the scan.
+    #[test]
+    fn both_readers_refuse_a_linked_or_special_pack() {
+        let dir = config_root();
+        let pack = dir.path().join("packs/a.txt");
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, "||ads.example.com^\n").unwrap();
+
+        std::os::unix::fs::symlink(&other, &pack).unwrap();
+        for error in refusals(dir.path(), 1024) {
+            assert!(
+                matches!(&error, PackReadError::Symlink { path } if path.ends_with("packs/a.txt")),
+                "{error:?}"
+            );
+            assert!(error.remedy().contains("symlink"), "{}", error.remedy());
+        }
+
+        std::fs::remove_file(&pack).unwrap();
+        std::fs::hard_link(&other, &pack).unwrap();
+        for error in refusals(dir.path(), 1024) {
+            assert!(matches!(error, PackReadError::HardLink { .. }), "{error:?}");
+        }
+
+        std::fs::remove_file(&pack).unwrap();
+        std::fs::create_dir(&pack).unwrap();
+        for error in refusals(dir.path(), 1024) {
+            assert!(
+                error.to_string().contains("not a regular file"),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn both_readers_report_the_full_length_of_a_pack_over_the_file_cap() {
+        let dir = config_root();
+        std::fs::write(dir.path().join("packs/a.txt"), "x".repeat(1000)).unwrap();
+        for error in refusals(dir.path(), 64) {
+            assert!(
+                matches!(
+                    error,
+                    PackReadError::TooLarge {
+                        size: 1000,
+                        cap: 64,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// A pack that is there and cannot be read is not a missing pack.
+    #[test]
+    fn both_readers_report_an_unreadable_pack_as_a_permission_error() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores the mode bits
+        }
+        let dir = config_root();
+        let pack = dir.path().join("packs/a.txt");
+        std::fs::write(&pack, "||ads.example.com^\n").unwrap();
+        std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o000)).unwrap();
+        for error in refusals(dir.path(), 1024) {
+            assert!(
+                matches!(error, PackReadError::Permission { .. }),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn aggregate_body_budget_accepts_the_exact_cap_and_rejects_one_byte_over() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = config_root();
         let packs = dir.path().join("packs");
-        std::fs::create_dir(&packs).unwrap();
         std::fs::write(packs.join("a.txt"), b"x").unwrap();
         std::fs::write(packs.join("b.txt"), b"y").unwrap();
         let budget = PackBudget {
@@ -817,12 +920,12 @@ mod tests {
             max_bytes: 2,
         };
 
-        let store = build_store_with_budget(dir.path(), &[entity("a"), entity("b")], 16, budget)
+        let store = load(dir.path(), &[entity("a"), entity("b")], 16, budget)
             .expect("the exact aggregate cap must load");
         assert_eq!(store.len(), 2);
 
         std::fs::write(packs.join("b.txt"), b"yz").unwrap();
-        let errors = build_store_with_budget(dir.path(), &[entity("a"), entity("b")], 16, budget)
+        let errors = load(dir.path(), &[entity("a"), entity("b")], 16, budget)
             .expect_err("one byte over the aggregate cap must reject the store");
         assert!(matches!(
             errors.as_slice(),
@@ -832,9 +935,8 @@ mod tests {
 
     #[test]
     fn member_budget_accepts_the_exact_cap_and_rejects_one_declaration_over() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = config_root();
         let packs = dir.path().join("packs");
-        std::fs::create_dir(&packs).unwrap();
         for name in ["a.txt", "b.txt", "c.txt"] {
             std::fs::write(packs.join(name), b"").unwrap();
         }
@@ -843,10 +945,8 @@ mod tests {
             max_bytes: 16,
         };
 
-        assert!(
-            build_store_with_budget(dir.path(), &[entity("a"), entity("b")], 16, budget,).is_ok()
-        );
-        let errors = build_store_with_budget(
+        assert!(load(dir.path(), &[entity("a"), entity("b")], 16, budget).is_ok());
+        let errors = load(
             dir.path(),
             &[entity("a"), entity("b"), entity("c")],
             16,
@@ -890,8 +990,9 @@ mod tests {
     fn an_empty_declaration_list_needs_no_packs_directory() {
         // A config with no [[custom_lists]] must not require the directory
         // to exist — that is every config that exists today.
-        let dir = tempfile::tempdir().unwrap();
-        let store = build_store(dir.path(), &[], 1024 * 1024).unwrap();
+        let dir = config_root();
+        std::fs::remove_dir(dir.path().join("packs")).unwrap();
+        let store = load(dir.path(), &[], 1024 * 1024, PackBudget::production()).unwrap();
         assert!(store.is_empty());
         assert!(
             !dir.path().join("packs").exists(),

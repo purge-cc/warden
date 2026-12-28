@@ -15,6 +15,7 @@ use ratatui::Frame;
 use crate::ipc::protocol::DaemonLogDto;
 use crate::tracking::log_ring::LogLevel;
 use crate::tui::app::{App, LogsFetch, LogsLevelFilter};
+use crate::tui::detail_panel::detail_value;
 use crate::tui::theme::{self, T};
 /// Frozen strings for the two empty states. Filter controls are rendered by
 /// the shared filter-chip surface.
@@ -79,21 +80,6 @@ pub fn information(app: &App) -> Option<crate::tui::detail_panel::Information> {
             Line::styled(row.message.clone(), Style::default().fg(T.text_primary)),
         ],
     ))
-}
-
-fn detail_value(label: &str, value: impl Into<String>) -> Line<'static> {
-    let value = value.into();
-    Line::from(vec![
-        Span::styled(format!("{label:<14} "), Style::default().fg(T.text_muted)),
-        Span::styled(
-            if value.is_empty() {
-                "—".into()
-            } else {
-                value
-            },
-            Style::default().fg(T.text_primary),
-        ),
-    ])
 }
 
 fn render_body(f: &mut Frame, area: Rect, app: &mut App) {
@@ -257,8 +243,7 @@ fn truncate_message(s: &str, max: usize) -> String {
 pub fn clock(timestamp: &str) -> String {
     // `.get()` yields None when a slice boundary is not a char boundary,
     // so a malformed stamp falls back to the raw string instead of
-    // panicking mid-codepoint — same contract as local_dns::trim_audit_ts
-    // and cluster::short_hash.
+    // panicking mid-codepoint — same contract as local_dns::trim_audit_ts.
     match timestamp
         .find('T')
         .and_then(|t| timestamp.get(t + 1..t + 9))
@@ -495,8 +480,7 @@ mod tests {
     #[test]
     fn clock_does_not_panic_on_a_multibyte_boundary() {
         // Byte 9 after the `T` falls mid-codepoint here — `find`/`len` are
-        // byte offsets, so a naive range index would panic. Mirrors
-        // cluster::short_hash_does_not_panic_on_multibyte_boundary.
+        // byte offsets, so a naive range index would panic.
         let s = "T1234567\u{e9}9";
         assert_eq!(clock(s), s);
     }

@@ -944,7 +944,7 @@ async fn log_query_event_with_log_writes_to_disk() {
 }
 
 /// §4.5 an earlier release: when the DNS handler hits the cache-hit re-check
-/// branch and `walk_response` returns `Verdict::Block`, it threads
+/// branch and `walk_response_with_rewrite` returns `Verdict::Block`, it threads
 /// the offending hop into `log_query_event(...)` as the new
 /// `cname_chain_via` arg. The Query Log JSONL row carries the same
 /// value so the TUI can render the badge.

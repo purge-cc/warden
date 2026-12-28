@@ -24,20 +24,13 @@
 //! spawn the real `socket_server` over a tempdir socket, send a real
 //! `IpcCommand::ProfileUpdate`, and assert the master on disk.
 //!
-//! Fixture shape mirrors `tests/ipc_profile_mutate_roundtrip.rs` (a
-//! file this lane does not own, hence the local copy rather than an
-//! import).
+//! The fixture is `spawn_fixture` in `tests/ipc_policy/main.rs`, shared
+//! with the other modules of this program.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
-
-use purge_warden::auth::token::hash_token;
-use purge_warden::dns::cache::DnsCache;
-use purge_warden::filter::FilterEngine;
 use purge_warden::ipc::protocol::{IpcCommand, IpcResponse, ProfileUpdatePatch, TagsPatch};
 use purge_warden::ipc::socket_client;
-use purge_warden::ipc::socket_server::{spawn_ipc_server, DaemonState};
+
+use super::{spawn_fixture, Fixture};
 
 const MASTER_SEED: &str = r#"schema_version = 5
 
@@ -54,85 +47,6 @@ tags = ["ads"]
 [upstream]
 servers = ["192.0.2.1:53"]
 "#;
-
-struct Fixture {
-    _tmp: tempfile::TempDir,
-    _server: tokio::task::JoinHandle<()>,
-    socket_path: PathBuf,
-    master: PathBuf,
-    token: String,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self._server.abort();
-    }
-}
-
-async fn spawn_fixture() -> Fixture {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let master = tmp.path().join("config.toml");
-    std::fs::write(&master, MASTER_SEED).expect("seed master config");
-    let socket_path = tmp.path().join("control.sock");
-
-    let token = "test-token-very-secret".to_string();
-    let token_hash = hash_token(&token);
-
-    let cache_config = purge_warden::config::settings::CacheConfig::default();
-    let state = DaemonState {
-        filter: Arc::new(FilterEngine::new()),
-        cache: DnsCache::new(&cache_config),
-        profiles: None,
-        query_load: Default::default(),
-        stats: None,
-        listen_addr: "127.0.0.1:15353".into(),
-        upstream_mode: "plain".into(),
-        upstream_count: 0,
-        upstream_servers: Vec::new(),
-        upstream_runtime: None,
-        list_count: 0,
-        started_at: Instant::now(),
-        shutdown_tx: None,
-        reload_tx: None,
-        api_token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(Some(token_hash))),
-        config_path: Some(master.clone()),
-        config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-        operator_rule_jobs: None,
-        list_statuses: None,
-        list_state: None,
-        local_records_hits: None,
-        log_ring: None,
-        notification_tx: None,
-        reload_coalescer: None,
-        oui_table: None,
-        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
-        list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
-            purge_warden::ipc::socket_server::ListManagerEndpoint::EmptyStable,
-        )),
-        daemon_uid: purge_warden::ipc::socket_server::current_euid(),
-        resource_budget_store: purge_warden::resource_budget::types::new_store(),
-        #[cfg(feature = "cluster")]
-        cluster_observe: None,
-        #[cfg(feature = "cluster")]
-        node_controller: None,
-        mcp: None,
-        dns_allow_from: None,
-        audit: None,
-    };
-
-    let handle = spawn_ipc_server(socket_path.clone(), Arc::new(state))
-        .await
-        .expect("spawn_ipc_server");
-    tokio::task::yield_now().await;
-
-    Fixture {
-        _tmp: tmp,
-        _server: handle,
-        socket_path,
-        master,
-        token,
-    }
-}
 
 async fn send_tags_patch(fx: &Fixture, id: &str, add: &[&str], remove: &[&str]) -> IpcResponse {
     let cmd = IpcCommand::ProfileUpdate {
@@ -177,7 +91,7 @@ fn tags_on_disk(fx: &Fixture, id: &str) -> Vec<String> {
 /// in-process would say nothing about what the TUI's socket client sees.
 #[tokio::test]
 async fn a_profile_tags_delta_is_refused_over_ipc_and_writes_nothing() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     let before = std::fs::read_to_string(&fx.master).unwrap();
 
     for (add, remove) in [
@@ -208,7 +122,7 @@ async fn a_profile_tags_delta_is_refused_over_ipc_and_writes_nothing() {
 /// the old TUI consent gate.
 #[tokio::test]
 async fn an_empty_tags_delta_is_not_refused() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     let resp = send_tags_patch(&fx, "default", &[], &[]).await;
     assert!(
         matches!(resp, IpcResponse::Ok { .. }),
@@ -221,6 +135,6 @@ async fn an_empty_tags_delta_is_not_refused() {
 /// `plp-s3` retires the writers, not the schema — S5 removes the field.
 #[tokio::test]
 async fn existing_profile_tags_are_left_alone() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     assert_eq!(tags_on_disk(&fx, "kids"), vec!["ads".to_string()]);
 }

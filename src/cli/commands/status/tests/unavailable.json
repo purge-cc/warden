@@ -1,0 +1,31 @@
+{
+  "agent_access": {
+    "allow_from": [],
+    "cert_error": null,
+    "cert_not_after_unix": null,
+    "credentials": [],
+    "disabled": [],
+    "enabled": false,
+    "fingerprint": null,
+    "listen": "127.0.0.1:8053",
+    "read_only": false,
+    "serving": null,
+    "tls": "plain",
+    "url": "http://127.0.0.1:8053/mcp",
+    "usage_as_of": null,
+    "warnings": []
+  },
+  "config": "{config}",
+  "config_errors": [],
+  "daemon_state": "not_running",
+  "ignored_pack_entries": [],
+  "ignored_pack_entries_omitted": 0,
+  "inert_lists": [],
+  "ipc_error": "No such file or directory (os error 2)",
+  "listen": "127.0.0.1:15353",
+  "log_level": "info",
+  "pid": null,
+  "running": false,
+  "upstream_count": 1,
+  "upstream_mode": "plain"
+}

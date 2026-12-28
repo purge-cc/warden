@@ -680,15 +680,15 @@ async fn not_through_mcp(
         1 => "; one more find like it".to_owned(),
         n => format!("; {n} more finds like it"),
     };
-    // Only a plan that loosens the default profile has a way through: a
-    // profile of the device's own.
+    // A restore has a fixed target, so the agent cannot narrow its scope.
     let loosens = verdict.reasons.iter().any(|reason| {
         reason.tier == Tier::Three && [DEFAULT_STRICTER, DEFAULT_OVERRIDE].contains(&reason.rule)
     });
     let hint = if loosens && !restore {
-        ". To change filtering for one device, put that device on its own profile and change \
-         that profile. Only the operator can loosen the default profile, by hand on the Warden host; \
-         the tiers topic of the guide says how."
+        ". Check each device's profile with check_domain and client_ip. Offer a separate Custom \
+         List on profiles used only by the selected devices. If needed, ask to create a dedicated \
+         profile that keeps their existing restrictions. Only the operator can loosen the default \
+         profile on the Warden host. See the tiers topic of the guide."
     } else {
         ""
     };
@@ -1922,10 +1922,8 @@ pub(super) mod tests {
         assert_eq!(jobs.agent_plan_count(id), 0, "the plan is dropped");
     }
 
-    /// Only the rules that guard what the default profile filters send the
-    /// agent to a profile of the device's own, wherever the find sits.
     #[tokio::test]
-    async fn only_a_loosened_default_profile_points_the_agent_to_an_own_profile() {
+    async fn only_a_loosened_default_profile_prompts_a_narrower_plan() {
         let auto = agent("auto", Level::Automatic, 30);
         let node = node(&[&auto]).await;
         let find = |op_index, rule| Reason {
@@ -1947,9 +1945,7 @@ pub(super) mod tests {
             (vec![find(Some(0), cascade)], false),
             (vec![find(None, deleted)], false),
         ];
-        let hint = "To change filtering for one device, put that device on its own profile and \
-                    change that profile. Only the operator can loosen the default profile, by hand \
-                    on the Warden host; the tiers topic of the guide says how.";
+        let hint = "Offer a separate Custom List";
         for (reasons, hinted) in cases {
             let first = reasons[0].rule;
             let verdict = Verdict {
@@ -1960,7 +1956,7 @@ pub(super) mod tests {
             let refused = not_through_mcp(&node.state, &auto.caller, &verdict, false).await;
             let text = text(&refused);
             assert!(text.contains(first), "{text}");
-            assert_eq!(text.ends_with(hint), hinted, "{text}");
+            assert_eq!(text.contains(hint), hinted, "{text}");
         }
     }
 
@@ -2891,7 +2887,7 @@ pub(super) mod tests {
         let rule = crate::mcp::coverage::GLOBAL_RECORD;
         let said = text(&refused);
         assert!(
-            said.contains(rule) && !said.contains("own profile"),
+            said.contains(rule) && !said.contains("Offer a separate Custom List"),
             "{said}"
         );
         let event = (

@@ -94,16 +94,6 @@ impl<'a> RequestGrant<'a> {
         self.grant.tier
     }
 
-    /// The original-QNAME rule that issued this authority.
-    pub fn granting_rule(&self) -> RuleHit<'a> {
-        let GrantOrigin::Rule = self.grant.origin else {
-            unreachable!("request grants originate from an operator rule")
-        };
-        self.issuer
-            .attribution(Some(self.grant.token))
-            .expect("issuing profile owns request-grant token")
-    }
-
     /// Whether this grant was issued by this exact immutable profile.
     ///
     /// Pointer identity is intentional: profiles from distinct snapshots may

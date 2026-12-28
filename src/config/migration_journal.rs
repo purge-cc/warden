@@ -19,6 +19,7 @@ use super::tree_io::{
     inspect_at, rename_noreplace_at, same_inode, CappedRead, PinnedTarget, TargetPlan, TreeIo,
 };
 use super::write_lock::{open_at, preserve_owner, reserved_component, MigrationWriteLock};
+use crate::common::hash::is_lower_sha256_hex;
 
 pub(crate) const TXN_DIR_NAME: &str = ".warden-migration";
 pub(crate) const CLEANUP_DIR_PREFIX: &str = ".warden-migration.cleanup-";
@@ -539,7 +540,7 @@ fn validate_receipt(receipt: &FileReceipt) -> anyhow::Result<()> {
         "journal receipt length exceeds the config tree limit"
     );
     ensure!(
-        is_sha256(&receipt.sha256),
+        is_lower_sha256_hex(&receipt.sha256),
         "journal receipt has an invalid SHA-256"
     );
     ensure!(
@@ -555,13 +556,6 @@ fn original_blob_name(index: usize) -> String {
 
 fn original_blob_file_name(index: usize) -> String {
     format!("{index:04}.toml")
-}
-
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

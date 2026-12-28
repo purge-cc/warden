@@ -465,7 +465,7 @@ async fn every_write_path_republishes_the_filter_generation() {
 /// **One install is ONE generation, even through the flat adapter.**
 ///
 /// `swap_blocklist(Default::default())` is a production path, not a fixture:
-/// `cli/commands/start.rs` runs it when the operator removes every list
+/// `cli/commands/start/reload.rs` runs it when the operator removes every list
 /// source from the config, and it reaches the engine through `partition` →
 /// `SortedShard::from_pairs` — the two-mask adapter, which *derives*
 /// `allow_bits` per shard rather than being handed a finished policy.

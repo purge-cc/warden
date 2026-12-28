@@ -1029,7 +1029,7 @@ impl ListStatusRegistry {
     ///
     /// Config rejection and fingerprint skips never own live manager slots,
     /// so they retain the prior completed rows and corpus payloads. The
-    /// rebuild-skip in `start.rs` still must publish one, or a poller waits
+    /// rebuild-skip in `start/reload.rs` still must publish one, or a poller waits
     /// forever for a cycle that already ended.
     pub fn record_cycle(&self, outcome: CycleOutcome) {
         #[cfg(test)]
@@ -1238,24 +1238,8 @@ impl ListStatusRegistry {
         }
     }
 
-    /// Ensure registry slots exist for every source in `sources`.
-    /// so the IPC `snapshot()` returns a row for newly-added sources
-    /// immediately — operators see the new list with `last_outcome =
-    /// "never_fetched"` while the daemon is still downloading, which
-    /// transitions to `"ok"` after the first refresh completes.
-    /// Without this pre-seed, the row would only appear after the
-    /// download landed, leaving the TUI showing nothing for ~1-3s
-    /// post-subscribe.
-    pub fn ensure_slots(&self, sources: &[String]) {
-        for s in sources {
-            self.ensure_slot(s);
-        }
-    }
-
-    /// Drop every slot whose source string is NOT in `keep`. Symmetric
-    /// to [`Self::ensure_slots`] and called right after it in the
-    /// reload pipeline so the registry tracks exactly the current
-    /// representative source set.
+    /// Drop every slot whose source string is NOT in `keep`, so the
+    /// registry tracks exactly the current representative source set.
     pub fn retain_only(&self, keep: &[String]) {
         // Fast-path read: see if anything would actually be removed.
         // Skip the expensive rcu COW when the current map already

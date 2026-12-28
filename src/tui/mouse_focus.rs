@@ -204,28 +204,6 @@ pub(super) fn field(app: &mut App, index: usize) {
                 }
             }
         }
-        Leaf::Rules => {
-            if let Some(modal) = app.rules.add_modal.as_mut() {
-                assign(
-                    &mut modal.focus,
-                    [
-                        super::rule_add_modal::AddFocus::Domain,
-                        super::rule_add_modal::AddFocus::Action,
-                        super::rule_add_modal::AddFocus::Scope,
-                    ],
-                    index,
-                );
-            } else if let Some(modal) = app.rules.edit_modal.as_mut() {
-                assign(
-                    &mut modal.focus,
-                    [
-                        super::app::RuleEditFocus::Action,
-                        super::app::RuleEditFocus::Scope,
-                    ],
-                    index,
-                );
-            }
-        }
         Leaf::CustomLists => {
             if let Some(modal) = app.custom_lists.modal.as_mut() {
                 custom_field(modal, index);

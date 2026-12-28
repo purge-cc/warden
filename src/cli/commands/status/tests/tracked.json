@@ -1,0 +1,80 @@
+{
+  "agent_access": null,
+  "blocked_pct": 20.0,
+  "blocked_total": 21,
+  "cache_cap": 0,
+  "cache_entries": 0,
+  "cache_hit_rate": 85.5,
+  "cache_weighted_size": 0,
+  "daily": [],
+  "dns_load": null,
+  "domain_count": 12,
+  "health": {
+    "level": "ok",
+    "reasons": []
+  },
+  "hourly": [],
+  "ignored_pack_entries": [],
+  "ignored_pack_entries_omitted": 0,
+  "inert_lists": [],
+  "lc2_list_diagnostics": {
+    "active": 0,
+    "failed": 0,
+    "pending": 0,
+    "stale_over_7d": 0
+  },
+  "list_count": 1,
+  "listen": "127.0.0.1:15353",
+  "lists_active": 1,
+  "lists_corpus_freeze": null,
+  "lists_corpus_refusal": null,
+  "lists_cycle": {
+    "generation_degraded": false,
+    "outcome": "installed",
+    "seq": 1,
+    "served_state": "complete",
+    "source_coverage_incomplete": false
+  },
+  "lists_loaded": 1,
+  "lists_memory_bytes": null,
+  "lists_total": 1,
+  "lists_truncated": 0,
+  "pid": 1,
+  "queries_failed": 3,
+  "queries_total": 101,
+  "query_log_client_ips_supported": false,
+  "query_log_drops": {
+    "channel_full": 2,
+    "flush_open_errors": 3,
+    "flush_write_errors": 4
+  },
+  "refused_security_total": 1,
+  "resource_budget": null,
+  "running": true,
+  "top_blocked": [
+    {
+      "count": 12,
+      "count_24h": 9,
+      "domain": "ads.example"
+    },
+    {
+      "count": 8,
+      "count_24h": 5,
+      "domain": "metrics.example"
+    }
+  ],
+  "top_lists_24h_supported": false,
+  "top_queried": [],
+  "tracking_enabled": true,
+  "tracking_needs_token": false,
+  "upstream_count": 1,
+  "upstream_mode": "plain",
+  "upstream_servers": [
+    {
+      "address": "192.0.2.1:53",
+      "kind": "plain"
+    }
+  ],
+  "uptime_secs": 1,
+  "version": "1.2.3"
+}

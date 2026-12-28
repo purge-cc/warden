@@ -2,7 +2,6 @@ pub mod agents;
 pub mod custom_lists;
 pub mod dashboard;
 pub mod devices;
-pub mod file;
 pub mod groups;
 pub mod labels;
 pub mod lists;
@@ -12,9 +11,17 @@ pub mod logs;
 pub mod nodes;
 pub mod profiles;
 pub mod query_log;
-pub mod rules;
 pub mod settings;
 pub mod subnets;
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::Span;
+use ratatui::widgets::{Gauge, Paragraph, Widget};
+use ratatui::Frame;
+
+use crate::tui::theme::{self, CardRole, T};
 
 /// Select `selected` on `state`, then paint `table` against it.
 ///
@@ -39,6 +46,46 @@ pub(super) fn render_table(
 ) {
     state.select(selected);
     f.render_stateful_widget(table, area, state);
+}
+
+/// Fill `ratio` of `area` with `color`: whole cells as `░`, the cell at the
+/// end as a partial block, the rest as the track.
+pub(super) fn percentage_bar(buf: &mut Buffer, area: Rect, ratio: f64, color: Color) {
+    let ratio = ratio.clamp(0.0, 1.0);
+    Gauge::default()
+        .ratio(ratio)
+        .label("")
+        .use_unicode(true)
+        .gauge_style(Style::default().fg(color).bg(T.border_default))
+        .render(area, buf);
+    let full_cells = (f64::from(area.width) * ratio).floor() as u16;
+    for y in area.y..area.bottom() {
+        for x in area.x..area.x + full_cells {
+            buf[(x, y)]
+                .set_symbol("░")
+                .set_fg(color)
+                .set_bg(T.border_default);
+        }
+    }
+}
+
+/// The card a tab shows when the config could not be loaded. The sentence is
+/// the same on every tab; the title, subtitle and role are the tab's own.
+pub(super) fn render_no_config(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    subtitle: &str,
+    role: CardRole,
+) {
+    let content = theme::filled_card(f.buffer_mut(), area, title, subtitle, role);
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            "  could not load config — fix it and press r to retry",
+            Style::default().fg(T.text_muted),
+        )),
+        content,
+    );
 }
 
 /// Runtime-enumerated coverage: every scrollable table in `tabs/` must
@@ -119,11 +166,6 @@ mod scroll_persistence_tests {
         }
         for i in 0..ROWS {
             s += &format!("[[custom_lists]]\nid = \"cl-{i:02}\"\ndisplay_name = \"CL {i:02}\"\n\n");
-        }
-        for i in 0..ROWS {
-            s += &format!(
-                "[[admin_rules]]\nid = \"rule-{i:02}\"\nrule = \"||d{i:02}.example^\"\n\n"
-            );
         }
         for i in 0..ROWS {
             s += &format!(
@@ -348,18 +390,6 @@ mod scroll_persistence_tests {
                 offset: |app| app.devices.table_state.offset(),
             },
             ScrollCase {
-                name: "rules",
-                build: || {
-                    let mut app = App::new();
-                    app.loaded_config = Some(big_loaded_config());
-                    app.rules.table_state.select(Some(DEEP));
-                    app
-                },
-                advance: |app| app.rules.table_state.select(Some(SHALLOW)),
-                render: super::rules::render,
-                offset: |app| app.rules.table_state.offset(),
-            },
-            ScrollCase {
                 name: "lists",
                 build: || {
                     let mut app = App::new();
@@ -434,7 +464,7 @@ mod scroll_persistence_tests {
     /// that drops every `ScrollCase`, or a refactor that stops
     /// constructing the `Vec`) would make the assertion loop below pass
     /// vacuously — the same failure mode `tui_modal_colour_coverage.rs`'s
-    /// `the_modal_set_is_not_empty` exists to catch.
+    /// `the_modal_set_is_complete` exists to catch.
     #[test]
     fn the_case_set_is_not_empty() {
         let cases = scroll_cases();
@@ -521,5 +551,131 @@ mod scroll_persistence_tests {
                 case.name
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    use super::*;
+    use crate::tui::app::App;
+
+    /// Cell of the first match of `needle` in `buf`, searched row by row.
+    fn find(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
+        let area = buf.area;
+        (area.y..area.bottom()).find_map(|y| {
+            (area.x..area.right()).find_map(|x| {
+                let row: String = (x..area.right()).map(|i| buf[(i, y)].symbol()).collect();
+                row.starts_with(needle).then_some((x, y))
+            })
+        })
+    }
+
+    type Render = fn(&mut Frame, Rect, &mut App);
+
+    /// Every tab that can show a card without a config: its own title,
+    /// subtitle and card role, and the one shared sentence.
+    #[test]
+    fn a_tab_without_a_config_says_how_to_retry() {
+        let cases: [(&str, Render, &str, &str, CardRole); 5] = [
+            (
+                "groups",
+                groups::render,
+                "GROUPS",
+                "Configuration Unavailable",
+                CardRole::Analytics,
+            ),
+            (
+                "labels",
+                labels::render,
+                "LABELS",
+                "Device Metadata & Vocabulary",
+                CardRole::Summary,
+            ),
+            (
+                "local_dns",
+                local_dns::render,
+                "LOCAL DNS",
+                "Configuration Unavailable",
+                CardRole::Analytics,
+            ),
+            (
+                "profiles",
+                profiles::render,
+                "PROFILES",
+                "Configuration Unavailable",
+                CardRole::Analytics,
+            ),
+            (
+                "subnets",
+                subnets::render,
+                "SUBNETS",
+                "Configuration unavailable",
+                CardRole::Summary,
+            ),
+        ];
+        for (name, render, title, subtitle, role) in cases {
+            let mut app = App::new();
+            assert!(
+                app.loaded_config.is_none(),
+                "{name}: the case needs no config"
+            );
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            terminal.draw(|f| render(f, f.area(), &mut app)).unwrap();
+            let buf = terminal.backend().buffer();
+
+            let (sub_x, sub_y) =
+                find(buf, subtitle).unwrap_or_else(|| panic!("{name}: no subtitle {subtitle:?}"));
+            let title_row: String = (0..buf.area.width)
+                .map(|x| buf[(x, sub_y - 1)].symbol())
+                .collect();
+            assert!(
+                title_row.contains(title),
+                "{name}: the row above the subtitle must hold {title:?}, got {title_row:?}"
+            );
+            assert_eq!(
+                buf[(sub_x, sub_y - 1)].bg,
+                T.card_title_bg(role),
+                "{name}: the title row must wear the colour of its card role"
+            );
+
+            let (text_x, text_y) = find(buf, "could not load config — fix it and press r to retry")
+                .unwrap_or_else(|| panic!("{name}: no retry sentence"));
+            assert_eq!(buf[(text_x, text_y)].fg, T.text_muted, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_percentage_bar_is_all_track_at_zero_and_all_fill_at_one() {
+        let area = Rect::new(2, 1, 10, 1);
+        let paint = |ratio: f64| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 14, 3));
+            percentage_bar(&mut buf, area, ratio, T.info);
+            buf
+        };
+
+        let empty = paint(0.0);
+        for x in area.x..area.right() {
+            assert_eq!(empty[(x, area.y)].symbol(), " ", "x={x}");
+            assert_eq!(empty[(x, area.y)].bg, T.border_default, "x={x}");
+        }
+
+        let full = paint(1.0);
+        for x in area.x..area.right() {
+            assert_eq!(full[(x, area.y)].symbol(), "░", "x={x}");
+            assert_eq!(full[(x, area.y)].fg, T.info, "x={x}");
+            assert_eq!(full[(x, area.y)].bg, T.border_default, "x={x}");
+        }
+        assert_eq!(full[(area.x - 1, area.y)].symbol(), " ", "left of the bar");
+        assert_eq!(
+            full[(area.right(), area.y)].symbol(),
+            " ",
+            "right of the bar"
+        );
+
+        assert_eq!(paint(7.5), full, "a ratio above 1 is the full bar");
+        assert_eq!(paint(-3.0), empty, "a ratio below 0 is the empty bar");
     }
 }

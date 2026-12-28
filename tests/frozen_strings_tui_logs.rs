@@ -7,11 +7,7 @@
 //! reword that collapses them into one sentence is the regression this
 //! file exists to stop.
 //!
-//! `include_str!` + literal-contains, the same idiom as
-//! `frozen_strings_tui_file_viewer.rs`. `crate::tui::tabs` is private, so
-//! an integration test cannot import the constants — and widening a
-//! module's visibility to suit a test is a worse trade than reading the
-//! source.
+//! Read the private Logs module with `include_str!` to check its literals.
 
 const SEARCH_LABEL: &str = "Search";
 const LEVEL_LABEL: &str = "Level";

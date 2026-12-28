@@ -306,63 +306,6 @@ impl IpcPoller {
         }
     }
 
-    #[cfg(feature = "cluster")]
-    pub async fn preview_nodes(
-        &self,
-        request: crate::cluster::lifecycle::LifecycleRequest,
-    ) -> Result<crate::cluster::lifecycle::LifecyclePreview> {
-        match send_command(
-            &self.socket_path,
-            &IpcCommand::NodesPreview {
-                request,
-                token: None,
-            },
-        )
-        .await?
-        {
-            IpcResponse::NodesPreview { preview } => Ok(*preview),
-            other => Self::bail_unexpected("NodesPreview", other),
-        }
-    }
-
-    #[cfg(feature = "cluster")]
-    pub async fn apply_nodes(
-        &self,
-        preview_id: String,
-    ) -> Result<crate::cluster::lifecycle::LifecycleResult> {
-        match send_command(
-            &self.socket_path,
-            &IpcCommand::NodesApply {
-                preview_id,
-                token: None,
-            },
-        )
-        .await?
-        {
-            IpcResponse::NodesResult { result } => Ok(*result),
-            other => Self::bail_unexpected("NodesApply", other),
-        }
-    }
-
-    #[cfg(feature = "cluster")]
-    pub async fn cancel_nodes(
-        &self,
-        preview_id: String,
-    ) -> Result<crate::cluster::lifecycle::LifecycleResult> {
-        match send_command(
-            &self.socket_path,
-            &IpcCommand::NodesCancel {
-                preview_id,
-                token: None,
-            },
-        )
-        .await?
-        {
-            IpcResponse::NodesResult { result } => Ok(*result),
-            other => Self::bail_unexpected("NodesCancel", other),
-        }
-    }
-
     pub async fn fetch_tracking_stats(&self) -> Result<TrackingData> {
         // P0-3: send_command auto-attaches the plaintext token from
         // ~/.config/purge-warden/token for Mutating/Admin commands, so

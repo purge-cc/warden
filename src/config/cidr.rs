@@ -374,10 +374,7 @@ fn parse_range_friendly(lo: &str, hi: &str, full: &str) -> Result<Cidr, String> 
 /// [`Cidr::contains`] itself is left family-strict — it is the low-level
 /// primitive, and a caller may legitimately want the exact compare.
 pub fn any_contains(allow_from: &[Cidr], ip: IpAddr) -> bool {
-    let ip = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        v4 => v4,
-    };
+    let ip = ip.to_canonical();
     allow_from.iter().any(|c| c.contains(ip))
 }
 
@@ -405,6 +402,15 @@ mod tests {
             !any_contains(&acl, "fd00::1".parse().unwrap()),
             "a genuine IPv6 source is still not matched by an IPv4 CIDR"
         );
+        assert!(
+            !any_contains(&acl, "::10.10.1.5".parse().unwrap()),
+            "the IPv4-compatible form is a different address, not the mapped one"
+        );
+
+        // A plain IPv6 source is matched as written.
+        let acl6 = vec![Cidr::parse("fd00::/8").unwrap()];
+        assert!(any_contains(&acl6, "fd00::1".parse().unwrap()));
+        assert!(!any_contains(&acl6, "fe80::1".parse().unwrap()));
     }
 
     #[test]

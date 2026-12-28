@@ -724,6 +724,146 @@ async fn standalone_name_edit_never_binds_a_listener_or_requests_a_restart() {
     assert_eq!(listeners.prepared.load(Ordering::SeqCst), 0);
 }
 
+fn state_stamp(controller: &NodeController) -> FileStamp {
+    let guard = acquire_for_migration(&controller.master).unwrap();
+    let files = PrivateStore::open_existing(&guard, STORE).unwrap().unwrap();
+    files.stamp(STATE).unwrap()
+}
+
+#[tokio::test]
+async fn idle_tick_neither_creates_stores_nor_replaces_saved_state() {
+    let (directory, controller, _, _) = controller_fixture();
+    assert_eq!(controller.runtime_tick().await.unwrap(), 0);
+    assert!(!directory.path().join(STORE).exists());
+    assert!(!directory.path().join(".warden-node-lifecycle").exists());
+
+    let mut state = ControlState::default();
+    let completed = operation(NodeOperationPhase::Complete, u64::MAX);
+    state
+        .released_corpus_pins
+        .insert(completed.preview.id.clone());
+    state
+        .operations
+        .insert(completed.preview.id.clone(), completed);
+    persist(&controller, &state);
+    let stamp = state_stamp(&controller);
+    // No queue needs the local identity, even with retained history.
+    crate::config::atomic_write::hardened_atomic_write(
+        &controller.master,
+        b"[invalid",
+        crate::config::atomic_write::AtomicWriteOpts::default(),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        assert_eq!(controller.runtime_tick().await.unwrap(), 0);
+        assert!(stamp.is_current());
+    }
+}
+
+#[tokio::test]
+async fn cancelled_remote_edit_leaves_the_local_cleanup_queue() {
+    let (_directory, controller, _, local_id) = controller_fixture();
+    let mut edit = operation(NodeOperationPhase::Cancelled, u64::MAX);
+    edit.preview.kind = NodeOperationKind::Edit;
+    edit.preview.source_node_id = local_id;
+    edit.peer_preview_id = Some(crate::cluster::membership::random_id());
+    let id = edit.preview.id.clone();
+    let mut state = ControlState::default();
+    state.operations.insert(id.clone(), edit);
+    persist(&controller, &state);
+    controller.runtime_tick().await.unwrap();
+    let stored = controller.operation(&id).await.unwrap();
+    assert_eq!(stored.phase, NodeOperationPhase::Cancelled);
+    assert!(stored.peer_preview_id.is_none());
+    let saved = state_stamp(&controller);
+    crate::config::atomic_write::hardened_atomic_write(
+        &controller.master,
+        b"[invalid",
+        crate::config::atomic_write::AtomicWriteOpts::default(),
+    )
+    .unwrap();
+    controller.runtime_tick().await.unwrap();
+    assert!(saved.is_current());
+}
+
+#[tokio::test]
+async fn failed_expiry_write_retries_before_retiring_listener() {
+    let (directory, controller, listeners, local_id) = controller_fixture();
+    let mut state = bootstrap_state(local_id, "a".repeat(64));
+    state.bootstrap.as_mut().unwrap().expires_at = 0;
+    state.control_endpoint = Some(endpoint());
+    state.certificate_pem = Some("certificate".into());
+    state.private_key_pem = Some(SecretString("key".into()));
+    persist(&controller, &state);
+    let stamp = state_stamp(&controller);
+
+    // Block atomic replacement while leaving the authoritative state readable.
+    let stage = directory
+        .path()
+        .join(STORE)
+        .join(crate::private_store::plain_namespace(
+            &controller.master.canonicalize().unwrap(),
+        ))
+        .join(".write.next");
+    std::fs::create_dir(&stage).unwrap();
+    assert!(controller.runtime_tick().await.is_err());
+    assert!(stamp.is_current());
+    assert_eq!(listeners.retired.load(Ordering::SeqCst), 0);
+    std::fs::remove_dir(stage).unwrap();
+
+    controller.runtime_tick().await.unwrap();
+    assert!(!stamp.is_current());
+    assert_eq!(listeners.retired.load(Ordering::SeqCst), 1);
+    let saved = state_stamp(&controller);
+    controller.runtime_tick().await.unwrap();
+    assert!(saved.is_current());
+    assert_eq!(listeners.retired.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn authenticating_an_unchanged_peer_is_read_only() {
+    let (_directory, controller, _, _) = controller_fixture();
+    let (credential, _) = generate_token();
+    let id = crate::cluster::membership::random_id();
+    let mut state = ControlState::default();
+    state
+        .peers
+        .insert(id.clone(), pending_peer(id.clone(), &credential));
+    persist(&controller, &state);
+    let stamp = state_stamp(&controller);
+    controller.authenticate_peer(&credential).await.unwrap();
+    assert!(stamp.is_current());
+    controller.touch_peer(&id).await.unwrap();
+    assert!(!stamp.is_current());
+    assert!(controller
+        .peer(&id)
+        .await
+        .unwrap()
+        .view
+        .last_seen_at
+        .is_some());
+}
+
+#[test]
+fn retained_detach_receipt_retires_credentials_only_once() {
+    let mut state = ControlState::default();
+    let mut removal = operation(NodeOperationPhase::Complete, 0);
+    removal.preview.kind = NodeOperationKind::Remove;
+    let id = removal.preview.target_node_id.clone();
+    let mut peer = pending_peer(id.clone(), "retained");
+    peer.view.state = NodePeerState::Detached;
+    state.peers.insert(id.clone(), peer);
+    state.detach_receipts.insert(removal.preview.id.clone(), 0);
+    state.operations.insert(removal.preview.id.clone(), removal);
+    assert!(expire_state(&mut state, DETACH_RECEIPT_TTL));
+    assert!(state.peers[&id].incoming_credential_hash.is_empty());
+    assert!(!expire_state(&mut state, DETACH_RECEIPT_TTL + 1));
+    assert!(expire_state(&mut state, OPERATION_RETENTION));
+    assert!(state.operations.is_empty());
+    assert!(state.detach_receipts.is_empty());
+    assert!(!expire_state(&mut state, OPERATION_RETENTION + 1));
+}
+
 #[tokio::test]
 async fn expired_claim_cleanup_is_persistable_and_revokes_management_access() {
     let (_directory, controller, _listeners, local_id) = controller_fixture();

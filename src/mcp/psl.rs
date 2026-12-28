@@ -14,7 +14,7 @@ use crate::filter::operator_rules::{parse_rule_ast, OperatorPattern};
 
 /// Publication date of the embedded list. `scripts/update_psl.sh` updates
 /// it with the data file.
-pub const PSL_DATE: &str = "2026-10-22";
+pub const PSL_DATE: &str = "2026-12-23";
 
 /// The Public Suffix List, ICANN and private sections (MPL-2.0).
 const PSL_DATA: &str = include_str!("data/public_suffix_list.dat");

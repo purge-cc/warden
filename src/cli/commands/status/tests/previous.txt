@@ -1,0 +1,13 @@
+purge-warden is running (PID 1)
+
+health:     degraded
+listen:     127.0.0.1:15353
+upstream:   plain (1 servers)
+lists:      1/1 sources fetched, CORPUS REFUSED — NOT INSTALLED
+            15 unique domains exceeds max_total_domains 14; nothing from this cycle was installed
+            largest contributor: source (+15 domains no other list supplies; order-dependent)
+domains:    12 (the PREVIOUS generation — the last refresh was refused, see the lists lines above)
+cache:      0 entries
+uptime:     0m
+
+tracking:   not shown, needs the admin token

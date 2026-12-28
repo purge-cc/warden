@@ -8,7 +8,7 @@
 use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_segmentation::UnicodeSegmentation;
@@ -16,6 +16,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, Leaf};
 use super::mouse::{self, MouseAction};
+use super::theme::T;
 
 #[derive(Debug, Clone)]
 pub struct Information {
@@ -40,21 +41,42 @@ impl Information {
     }
 }
 
-/// Labels, Settings and Nodes share one responsive list/detail composition.
-pub fn columns(area: Rect) -> Option<[Rect; 2]> {
-    if area.width < 108 {
-        return None;
-    }
-    let left = (u32::from(area.width) * 42 / 100) as u16;
-    Some([
-        Rect::new(area.x, area.y, left, area.height),
+/// The list takes 42 % of `area`. The detail card starts one cell inside the
+/// list, so the two cards share one border column. Both parts stay inside
+/// `area` at every width, and the callers check the width they need.
+pub fn split(area: Rect) -> [Rect; 2] {
+    let list_width = ((u32::from(area.width) * 42) / 100) as u16;
+    let overlap = u16::from(list_width > 0 && area.width > 0);
+    [
+        Rect::new(area.x, area.y, list_width, area.height),
         Rect::new(
-            area.x + left.saturating_sub(1),
+            area.x + list_width.saturating_sub(overlap),
             area.y,
-            area.width - left + 1,
+            area.width.saturating_sub(list_width) + overlap,
             area.height,
         ),
+    ]
+}
+
+/// One `label  value` line of a detail card. An empty value shows a dash.
+pub fn detail_value(label: &str, value: impl Into<String>) -> Line<'static> {
+    let value = value.into();
+    Line::from(vec![
+        Span::styled(format!("{label:<14} "), Style::default().fg(T.text_muted)),
+        Span::styled(
+            if value.is_empty() {
+                "—".into()
+            } else {
+                value
+            },
+            Style::default().fg(T.text_primary),
+        ),
     ])
+}
+
+/// Labels, Settings and Nodes share one responsive list/detail composition.
+pub fn columns(area: Rect) -> Option<[Rect; 2]> {
+    (area.width >= 108).then(|| split(area))
 }
 
 pub fn handle_information(app: &mut App, code: KeyCode) -> bool {
@@ -358,5 +380,39 @@ mod tests {
         assert!(app.mouse.detail_offset(Leaf::Groups) > 0);
         prepare(&app, Leaf::Groups, "beta");
         assert_eq!(app.mouse.detail_offset(Leaf::Groups), 0);
+    }
+
+    #[test]
+    fn split_keeps_both_parts_inside_the_area_at_every_width() {
+        for width in [0, 1, 2, 3, 107, 108, 131] {
+            let area = Rect::new(5, 2, width, 9);
+            for part in split(area) {
+                assert!(
+                    part.x >= area.x && part.right() <= area.right(),
+                    "width {width}: {part:?} leaves {area:?}"
+                );
+                assert_eq!((part.y, part.height), (area.y, area.height));
+            }
+        }
+    }
+
+    #[test]
+    fn split_gives_the_list_42_percent_and_shares_one_border_column() {
+        let at = |width| split(Rect::new(5, 2, width, 9));
+        assert_eq!(at(0), [Rect::new(5, 2, 0, 9), Rect::new(5, 2, 0, 9)]);
+        assert_eq!(at(1), [Rect::new(5, 2, 0, 9), Rect::new(5, 2, 1, 9)]);
+        assert_eq!(at(2), [Rect::new(5, 2, 0, 9), Rect::new(5, 2, 2, 9)]);
+        assert_eq!(at(3), [Rect::new(5, 2, 1, 9), Rect::new(5, 2, 3, 9)]);
+        assert_eq!(at(108), [Rect::new(5, 2, 45, 9), Rect::new(49, 2, 64, 9)]);
+        assert_eq!(at(131), [Rect::new(5, 2, 55, 9), Rect::new(59, 2, 77, 9)]);
+    }
+
+    #[test]
+    fn columns_gives_nothing_below_108_and_the_split_from_there() {
+        for width in [0, 1, 2, 3, 107] {
+            assert_eq!(columns(Rect::new(5, 2, width, 9)), None, "width {width}");
+        }
+        let area = Rect::new(5, 2, 108, 9);
+        assert_eq!(columns(area), Some(split(area)));
     }
 }

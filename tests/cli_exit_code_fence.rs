@@ -607,6 +607,85 @@ fn the_named_regressions_stay_fixed() {
     }
 }
 
+/// Every retired rule command. Each one still parses, so that an old script
+/// gets the refusal and not a usage error.
+const RETIRED_RULE_COMMANDS: &[&[&str]] = &[
+    &["profile", "allow", "default", "example.com"],
+    &["profile", "deny", "default", "example.com"],
+    &["device", "allow", "laptop", "example.com"],
+    &["device", "deny", "laptop", "example.com"],
+    &["group", "profile-allow", "family", "example.com"],
+    &["group", "profile-deny", "family", "example.com"],
+    &["subnet", "profile-allow", "lan", "example.com"],
+    &["subnet", "profile-deny", "lan", "example.com"],
+    &["default", "allow", "example.com"],
+    &["default", "deny", "example.com"],
+    &["device", "rules", "laptop", "prune"],
+    &["rule", "undo"],
+];
+
+/// A retired rule command must refuse and say where the capability went. An
+/// exit code of 0 here would acknowledge a policy edit that has no home.
+#[test]
+fn every_retired_rule_command_refuses_and_writes_nothing() {
+    const REFUSAL: &str = "Error: Legacy allow/deny rules and device overlays are retired. \
+        Create a Custom List and mount it on the target profile instead.\n";
+    const ABORTED: &str = "default-scope rule not applied (confirmation aborted).\n";
+    const PROMPT: &str =
+        "This affects every unknown device on your network. Type DEFAULT to confirm: ";
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_valid_config(dir.path());
+    let before = std::fs::read(&config).unwrap();
+
+    let check = |command: &[&str], options: &[&str], input: &str, stdout: &str, stderr: &str| {
+        let typed = dir.path().join("typed");
+        std::fs::write(&typed, input).unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_warden"))
+            .arg("--config")
+            .arg(&config)
+            .args(command)
+            .args(options)
+            .stdin(std::fs::File::open(&typed).unwrap())
+            .output()
+            .expect("spawn a retired rule command");
+        let name = format!("{command:?} {options:?} with {input:?} typed");
+        assert_eq!(String::from_utf8_lossy(&run.stderr), stderr, "{name}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout), stdout, "{name}");
+        assert_eq!(
+            run.status.code(),
+            Some(purge_warden::cli::exit_codes::FAILURE),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&config).unwrap(), before, "{name}");
+    };
+
+    for &command in RETIRED_RULE_COMMANDS {
+        let options: &[&[&str]] = match command {
+            ["rule", ..] => &[&[]],
+            ["device", "rules", ..] => &[&[], &["--into", "devices.d/a.toml"]],
+            _ => &[
+                &[],
+                &["--remove"],
+                &["--id", "my-rule"],
+                &["--into", "rules.d/a.toml"],
+            ],
+        };
+        for &options in options {
+            // Adding to the default scope asks first. The refusal comes only
+            // after the answer.
+            if command[0] == "default" && options != ["--remove"] {
+                check(command, options, "DEFAULT\n", PROMPT, REFUSAL);
+                check(command, options, "default\n", PROMPT, ABORTED);
+                check(command, options, "", PROMPT, ABORTED);
+                check(command, &[options, &["--yes"]].concat(), "", "", REFUSAL);
+            } else {
+                check(command, options, "", "", REFUSAL);
+            }
+        }
+    }
+}
+
 /// A command that falls back to the default socket prints why the config did
 /// not load, so a relocate fence is named instead of hidden behind the
 /// socket error that follows.

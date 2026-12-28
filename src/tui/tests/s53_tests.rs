@@ -1451,7 +1451,7 @@ async fn s53_delete_confirm_typed_id_match_proceeds_and_removes_list() {
 /// confirm, loses both the list and the override.
 ///
 /// **Why it is red under a broken cascade** (the mutation this needed
-/// and could not have): `run_remove_silent` stages every file and runs
+/// and could not have): `run_remove_silent_locked` stages every file and runs
 /// `write_value_validated` before promoting anything. Leave the
 /// override behind and the staged bytes name a `[[blocklists]]` row
 /// that is not there, the validator refuses with `CrossRefMiss`, and
@@ -2061,16 +2061,7 @@ async fn catalog_picker_space_stages_a_row_and_ctrl_s_subscribes_it() {
     );
 }
 
-/// §4.65 UX3 (e): every other modal's `Ctrl+S` guard accepts both
-/// cases (`handle_rule_edit_form_key`, the Lists edit modal's
-/// `handle_edit_mode_key`) — this handler took only lowercase `'s'`.
-/// With caps lock on, or on any terminal that reports Shift on a
-/// Ctrl+letter chord, the key event carries `Char('S')` and this
-/// picker silently swallowed it (falls through to the default arm,
-/// which does nothing — no typo, no crash, just a save that never
-/// happens). Verified by mutation: narrowing the guard back to
-/// `Char('s') if ctrl` makes this test fail — the picker stays open
-/// and the config file is never written.
+/// Terminals may send uppercase S for Ctrl+S with Caps Lock or Shift.
 #[tokio::test]
 async fn catalog_picker_ctrl_shift_s_saves_same_as_ctrl_s() {
     let dir = tempfile::tempdir().unwrap();
@@ -2135,7 +2126,7 @@ async fn catalog_picker_unticking_disables_and_never_removes() {
     );
 }
 
-/// Two staged rows, one write. N `run_add_silent` calls would mean N
+/// Two staged rows, one write. N `run_add_silent_with_direction` calls would mean N
 /// validated writes and N reloads for what the operator experienced as
 /// one action — and a failure halfway would leave the config in a state
 /// neither the operator nor the modal knows about.

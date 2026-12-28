@@ -716,3 +716,80 @@ async fn acquire_auxiliary_honours_client_timeouts() {
     .expect("a per-request timeout replaced the client's limit");
     assert!(result.is_err());
 }
+
+#[test]
+fn cached_preparation_only_publishes_a_complete_verified_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CorpusStore::open(&dir.path().join("config.toml")).unwrap();
+    let bytes = b"old.example\n";
+    put(&store, bytes);
+    let active = CorpusManifest::new(identity(), vec![source(bytes)], vec![]).unwrap();
+    store.install_manifest(&active).unwrap();
+    store
+        .mark_active(&active.generation, &active.artifact)
+        .unwrap();
+
+    let mut policy = identity();
+    policy.artifact_hash = "e".repeat(64);
+    let cached = CorpusManifest::new(policy.clone(), vec![source(bytes)], vec![]).unwrap();
+    let _lease = store.record_desired(&cached).unwrap();
+    assert!(store.prepare_cached(&cached).unwrap().is_empty());
+    assert_eq!(
+        store.manifest_for_artifact(&policy.artifact_hash).unwrap(),
+        cached
+    );
+    let pair = store.pair_state().unwrap();
+    assert_eq!(pair.active.as_ref(), Some(&active.generation));
+    assert_eq!(pair.persisted, pair.active);
+
+    let body = b"new.example\n";
+    let next = CorpusManifest::new(policy.clone(), vec![source(body)], vec![]).unwrap();
+    let _next_lease = store.record_desired(&next).unwrap();
+    let missing = store.prepare_cached(&next).unwrap();
+    assert_eq!(missing, [ObjectRef::of(body)]);
+    let path = store.object_path(&missing[0].sha256).unwrap();
+    std::fs::write(&path, b"bad.example\n").unwrap();
+    assert_eq!(store.prepare_cached(&next).unwrap(), missing);
+    assert_eq!(
+        store.manifest_for_artifact(&policy.artifact_hash).unwrap(),
+        cached
+    );
+    put(&store, body);
+    store.prepare_manifest(&next).unwrap();
+    assert_eq!(
+        store.manifest_for_artifact(&policy.artifact_hash).unwrap(),
+        next
+    );
+    assert_eq!(store.pair_state().unwrap().active, Some(active.generation));
+}
+
+#[test]
+fn cached_preparation_deduplicates_repairs_and_refuses_conflicting_lengths() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CorpusStore::open(&dir.path().join("config.toml")).unwrap();
+    let cached = b"one.example\n";
+    put(&store, cached);
+    let absent = ObjectRef::of(b"two.example\n");
+    let aux = |index, body| CorpusAuxSource {
+        url: format!("https://aux.example.test/{index}"),
+        body,
+        fetched_at: 1_800_000_000,
+    };
+    let candidate = |len| {
+        let mut second = absent.clone();
+        second.bytes = len;
+        CorpusManifest::new(
+            identity(),
+            vec![source(cached)],
+            vec![aux(1, absent.clone()), aux(2, second)],
+        )
+        .unwrap()
+    };
+    let err = store
+        .prepare_cached(&candidate(absent.bytes + 1))
+        .unwrap_err();
+    assert!(err.to_string().contains("CorpusConflictingObjectSize"));
+    let candidate = candidate(absent.bytes);
+    assert_eq!(store.prepare_cached(&candidate).unwrap(), [absent]);
+    assert!(store.pair_state().unwrap().desired.is_none());
+}

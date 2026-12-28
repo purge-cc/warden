@@ -80,27 +80,6 @@ pub(crate) fn load_catalog(path: &Path) -> anyhow::Result<Vec<UpstreamChoice>> {
 /// port, and `validated_upstreams` demands `addr:port`.
 const DETECTED_PORT: u16 = 53;
 
-/// Collapse an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to its IPv4
-/// form, leaving everything else untouched.
-///
-/// Without this, `[::ffff:0.0.0.0]:53` — a spelling clap
-/// accepts, `validated_listen` blesses, and the **kernel binds as a
-/// wildcard over every IPv4 address** — is not `is_unspecified()`,
-/// because its octets are not all zero. The self-loop rule therefore
-/// fell through to an exact `l == ip` comparison that an IPv4 candidate
-/// can never satisfy, warden's own address survived, and `--yes` wrote a
-/// config pointing warden at itself.
-///
-/// Compare canonical forms and both halves work: the mapped wildcard
-/// becomes `0.0.0.0` and reads as unspecified, and a mapped specific
-/// address matches the plain-form candidate it denotes.
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
-    }
-}
-
 /// Reduce raw detected addresses to `addr:port` strings safe to propose.
 ///
 /// `is_local` is injected rather than calling [`is_local_address`]
@@ -120,15 +99,17 @@ pub(crate) fn filter_candidates(
     // self-loop check active rather than disabling it on a typo.
     let listen_addr = listen.parse::<SocketAddr>().ok();
     let listen_port = listen_addr.map(|a| a.port()).unwrap_or(DETECTED_PORT);
-    // Canonicalised: `[::ffff:0.0.0.0]:53` is a wildcard the kernel
-    // honours but `is_unspecified()` denies — see `canonical`.
-    let listen_ip = listen_addr.map(|a| canonical(a.ip()));
+    // Folded with `to_canonical`: `[::ffff:0.0.0.0]:53` is a wildcard the
+    // kernel honours but `is_unspecified()` denies, so warden's own address
+    // would survive the self-loop rule and `--yes` would write a config
+    // that points warden at itself.
+    let listen_ip = listen_addr.map(|a| a.ip().to_canonical());
 
     let mut out: Vec<String> = Vec::new();
     let mut seen: Vec<IpAddr> = Vec::new();
 
     for ip in candidates {
-        let ip = canonical(ip);
+        let ip = ip.to_canonical();
         if ip.is_loopback() {
             continue;
         }

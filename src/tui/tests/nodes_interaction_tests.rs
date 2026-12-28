@@ -175,10 +175,8 @@ async fn nodes_edits_wait_until_saved_membership_is_active() {
 
 #[test]
 fn nodes_is_always_visible_inside_configuration() {
-    let app = App::new();
     assert!(Section::Configuration.leaves().contains(&Leaf::Nodes));
     assert_eq!(Leaf::Nodes.section(), Section::Configuration);
-    assert!(leaf_visible(Leaf::Nodes, &app));
 }
 
 #[tokio::test]
@@ -531,13 +529,36 @@ fn bootstrap_token_writer_round_trips_the_current_encoding() {
 }
 
 #[tokio::test]
+async fn add_node_form_is_inline_at_both_widths() {
+    let mut app = ready_app();
+    handle_nodes_key(&mut app, key(KeyCode::Char('a')), &poller()).await;
+    for (width, height) in [(164, 46), (80, 24)] {
+        let frame = nodes_screen(&mut app, width, height).join("\n");
+        assert_eq!(frame.matches("ADD NODE").count(), 1, "{width}×{height}");
+        assert!(
+            frame.contains("Nodes HTTPS association"),
+            "{width}×{height}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn resize_preserves_inline_form_and_stable_node_selection() {
     let mut app = ready_app();
     app.nodes.selected_id = Some("node-peer".into());
     handle_nodes_key(&mut app, key(KeyCode::Char('e')), &poller()).await;
-    for (width, height) in [(164, 46), (80, 24), (125, 36)] {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    for (width, height, expect_table) in [(164, 46, true), (80, 24, false), (125, 36, true)] {
+        let rows = nodes_screen(&mut app, width, height);
+        let frame = rows.join("\n");
+        assert_eq!(frame.matches("EDIT NODE").count(), 1, "{width}×{height}");
+        assert!(
+            frame.contains("Nodes HTTPS association"),
+            "{width}×{height}"
+        );
+        let has_table = rows
+            .iter()
+            .any(|row| row.contains("ADDRESS") && row.contains("ROLE"));
+        assert_eq!(has_table, expect_table, "{width}×{height}");
         assert!(matches!(
             app.nodes.dialog.as_ref(),
             Some(NodesDialog::Form(_))

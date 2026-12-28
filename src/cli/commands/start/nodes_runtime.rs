@@ -460,7 +460,7 @@ pub(crate) fn preflight_received(
         &manifest.artifact == artifact,
         "received corpus policy mismatch"
     );
-    preflight_against(master, config, &manifest, installed)
+    preflight_against(master, config, &manifest, installed).map(drop)
 }
 
 /// Validate an exact staged corpus without requiring it to be promoted first.
@@ -468,8 +468,12 @@ pub(crate) fn preflight_received_manifest(
     master: &Path,
     config: &ConfigV1,
     manifest: &CorpusManifest,
-) -> anyhow::Result<()> {
-    preflight_against(master, config, manifest, None)
+    active_policy_matches: bool,
+) -> anyhow::Result<Option<crate::lists::manager::PreparedSecondary>> {
+    // With an attested live pair and the exact owned policy, a new fetch
+    // timestamp alone cannot change the parser result.
+    let installed = active_policy_matches.then_some((&manifest.artifact, &config.lists));
+    preflight_against(master, config, manifest, installed)
 }
 
 fn preflight_against(
@@ -477,7 +481,7 @@ fn preflight_against(
     config: &ConfigV1,
     manifest: &CorpusManifest,
     installed: Option<(&ArtifactIdentity, &ListsConfig)>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<crate::lists::manager::PreparedSecondary>> {
     let store = Arc::new(CorpusStore::open(master)?);
     manifest.verify_auxiliary(configured_ip_sources(config))?;
     parse_auxiliary(config, &store, &manifest.auxiliary)?;
@@ -499,7 +503,7 @@ fn preflight_against(
             !super::rejects_declared_empty_plan(config, &plan),
             "declared sources are unresolved"
         );
-        return Ok(());
+        return Ok(None);
     }
     // The active corpus was parsed under the installed `[lists]`. A read
     // error is no proof: the full preflight runs.
@@ -517,9 +521,9 @@ fn preflight_against(
             generation = %manifest.generation,
             "policy preflight: the active corpus has the same bodies and lists; no list parse"
         );
-        return Ok(());
+        return Ok(None);
     }
-    store.verify_manifest_objects(manifest)?;
+    // set_node_corpus_secondary verifies every object before parsing.
     let bits = SourceBitMap::from_plan(&plan)?;
     let masks = bits.project_policy(&config.blocklists, &config.profiles);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -548,12 +552,13 @@ fn preflight_against(
         .apply(&mut manager);
         manager.set_node_corpus_secondary(store, manifest.clone())?;
         manager.refresh_with_mode(RefreshMode::CacheOnly).await;
-        manager.verify_node_corpus()?;
-        ensure!(
-            manager.node_corpus_generation().is_some(),
-            "received corpus has no installed generation"
+        let fingerprint = super::ListsFingerprint::compute(
+            config,
+            &plan,
+            &SourceTokenMap::default(),
+            master.parent().unwrap_or(Path::new(".")),
         );
-        Ok(())
+        manager.prepared_secondary(fingerprint).map(Some)
     })
 }
 
@@ -1257,7 +1262,7 @@ mod tests {
             .manifest_for_artifact(&artifact.artifact_hash)
             .is_err());
 
-        preflight_received_manifest(&master, &ConfigV1::test_scaffold(), &manifest).unwrap();
+        preflight_received_manifest(&master, &ConfigV1::test_scaffold(), &manifest, false).unwrap();
     }
 
     #[test]
@@ -1296,6 +1301,20 @@ mod tests {
         let active = manifest(&installed, bytes);
         store.install_manifest(&active).unwrap();
         store.mark_active(&active.generation, &installed).unwrap();
+        let mut refreshed = active.sources.clone();
+        refreshed[0].fetched_at += 1;
+        let metadata = CorpusManifest::new(installed.clone(), refreshed, Vec::new()).unwrap();
+        assert_ne!(metadata.generation, active.generation);
+        assert!(
+            preflight_received_manifest(&master, &config, &metadata, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            preflight_received_manifest(&master, &config, &metadata, false)
+                .unwrap()
+                .is_some()
+        );
         let received = ArtifactIdentity {
             artifact_hash: "e".repeat(64),
             operator_policy_hash: "f".repeat(64),

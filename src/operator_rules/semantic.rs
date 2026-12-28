@@ -346,60 +346,6 @@ fn semantic_policy_v5(
     })
 }
 
-#[allow(dead_code, reason = "migration/recovery semantic oracle")]
-pub(crate) fn diff_schema4_migration_inventories(
-    before_inventory: &PolicyRevisionInventory,
-    before: &ConfigV1,
-    after_inventory: &PolicyRevisionInventory,
-    after: &ConfigV1,
-) -> Result<SemanticDiff, SemanticError> {
-    let before = semantic_v4_migration_from_inventory(before_inventory, before)?;
-    let after = semantic_v4_migration_from_inventory(after_inventory, after)?;
-    Ok(diff_policies(
-        &before,
-        &after,
-        before_inventory.revision() != after_inventory.revision(),
-    ))
-}
-
-fn semantic_v4_migration_from_inventory(
-    inventory: &PolicyRevisionInventory,
-    config: &ConfigV1,
-) -> Result<SemanticPolicy, SemanticError> {
-    if config.schema_version != 4 {
-        return Err(SemanticError::UnsupportedSchema {
-            expected: 4,
-            actual: config.schema_version,
-        });
-    }
-    let mut packs = Vec::with_capacity(config.custom_lists.len());
-    for list in &config.custom_lists {
-        let path = format!("packs/{}.txt", list.id);
-        let member = inventory
-            .members()
-            .iter()
-            .find(|member| {
-                member.kind() == PolicyMemberKind::Pack
-                    && member.path() == std::path::Path::new(&path)
-            })
-            .ok_or_else(|| SemanticError::MissingPack {
-                id: list.id.to_string(),
-            })?;
-        let PolicyMemberState::Present(bytes) = member.state() else {
-            return Err(SemanticError::MissingPack {
-                id: list.id.to_string(),
-            });
-        };
-        packs.push(SemanticPack {
-            id: list.id.as_str(),
-            body: std::str::from_utf8(bytes).map_err(|_| SemanticError::NonUtf8Pack {
-                id: list.id.to_string(),
-            })?,
-        });
-    }
-    semantic_policy_v4_migration(config, &packs)
-}
-
 pub(crate) fn diff_policy_inventories(
     before_inventory: &PolicyRevisionInventory,
     before: &ConfigV5,
@@ -1095,21 +1041,6 @@ rule = "@@||example.test^"
 "#,
         );
         assert!(decoded.is_err());
-    }
-
-    #[test]
-    fn external_downloaded_corpus_is_not_an_input_to_policy_identity() {
-        let config = config(
-            "\n[[blocklists]]\nid = \"external\"\ndisplay_name = \"External\"\nurl = \"https://lists.example/policy.txt\"\n",
-        );
-        let first_download = "one.example\ntwo.example\n";
-        let later_download = "different.example\n";
-        assert_ne!(first_download, later_download);
-        assert_eq!(
-            hash(&config, "||local.example^\n", PackGrammar::Schema4Migration),
-            hash(&config, "||local.example^\n", PackGrammar::Schema4Migration),
-            "the semantic API intentionally accepts declarations and declared packs only",
-        );
     }
 
     #[test]

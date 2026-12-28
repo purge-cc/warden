@@ -106,47 +106,53 @@ fn custom_list_rules() -> PolicyRules {
     }
 }
 
-/// Drive the complete dispatcher without allowing a broken search gate to
-/// discover credentials when a literal `r` leaks into global refresh.
-async fn dispatch(app: &mut App, key: KeyEvent, poller: &IpcPoller, path: &Path) -> bool {
-    handle_key_with_reload(app, key, poller, path, async {
-        panic!("unexpected reload while entering text")
-    })
-    .await
-}
+#[test]
+fn custom_rule_highlight_and_action_follow_the_row_only_in_its_own_list() {
+    use ratatui::{backend::TestBackend, Terminal};
 
-#[tokio::test]
-async fn file_search_captures_shortcuts_paste_and_navigation_until_closed() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = master(&dir);
-    let poller = ghost(&dir);
-    let mut app = App::new();
-    app.active_leaf = Leaf::File;
-    refresh_config_caches(&mut app, &path);
-    dispatch(&mut app, ch('/'), &poller, &path).await;
-    for c in "sqr12345pg?[]".chars() {
-        assert!(!dispatch(&mut app, ch(c), &poller, &path).await);
-        assert_eq!(app.active_leaf, Leaf::File);
-        assert!(app.resolver_modal.is_none());
-        assert!(!app.paused && !app.pending_goto && !app.show_help);
-        assert!(app.status_text().is_none());
-    }
-    assert_eq!(app.file.section_jump.as_deref(), Some("sqr12345pg?[]"));
-    dispatch(&mut app, key(KeyCode::Tab), &poller, &path).await;
-    dispatch(&mut app, key(KeyCode::Esc), &poller, &path).await;
-    assert!(app.file.section_jump.is_none());
-    dispatch(&mut app, ch('/'), &poller, &path).await;
-    handle_paste(&mut app, "ser\nver\t".into());
-    assert_eq!(app.file.section_jump.as_deref(), Some("server"));
-    dispatch(&mut app, key(KeyCode::Backspace), &poller, &path).await;
-    dispatch(&mut app, ch('r'), &poller, &path).await;
-    dispatch(&mut app, key(KeyCode::Enter), &poller, &path).await;
-    assert!(app.file.section_jump.is_none());
-    assert_eq!(
-        app.file.scroll_offset,
-        file::section_offset(&app.file.config_text, "server").unwrap()
-    );
-    assert!(dispatch(&mut app, ch('q'), &poller, &path).await);
+    let mut app = App::known_standalone_for_test();
+    app.active_leaf = Leaf::CustomLists;
+    let mut catalog = custom_list_catalog();
+    catalog.lists[0].rule_count = 2;
+    let mut rules = custom_list_rules();
+    let first = rules.rows[0].row_ref.clone();
+    let second = "local:pack-r1:2:other";
+    rules.rows.push(RuleRow {
+        line: 2,
+        raw: "||other.example^".into(),
+        row_ref: second.into(),
+        rule_key: Some("other-hash".into()),
+        ..rules.rows[0].clone()
+    });
+    app.operator_catalog = Some(catalog);
+    app.operator_rules = Some(rules);
+    app.custom_lists.selected_id = Some("local".into());
+    app.custom_lists.selected_row_ref = Some(("local".into(), first.clone()));
+
+    let mut terminal = Terminal::new(TestBackend::new(164, 46)).unwrap();
+    let mut check = |app: &mut App, index, expected: &str| {
+        // Draw before reseeding so a stale anchor exercises the renderer's fallback.
+        terminal
+            .draw(|f| tabs::custom_lists::render(f, f.area(), app))
+            .unwrap();
+        assert_eq!(app.custom_lists.rules_table_state.selected(), Some(index));
+        let (id, row) = focused_custom_rule(app).unwrap();
+        assert_eq!(row.row_ref, expected);
+        ensure_custom_list_rule_seeded(app);
+        assert_eq!(app.custom_lists.selected_row_ref, Some((id, row.row_ref)));
+    };
+    check(&mut app, 0, &first);
+    app.operator_rules.as_mut().unwrap().rows.reverse();
+    check(&mut app, 1, &first);
+
+    // Reuse the same row references to expose a missing list-id check.
+    app.operator_catalog.as_mut().unwrap().lists[0].id = "other".into();
+    app.operator_rules.as_mut().unwrap().id = "other".into();
+    app.custom_lists.selected_id = Some("other".into());
+    check(&mut app, 0, second);
+
+    app.custom_lists.selected_row_ref = Some(("other".into(), "gone".into()));
+    check(&mut app, 0, second);
 }
 
 #[tokio::test]
@@ -239,8 +245,8 @@ fn local_dns_paste_cannot_fill_typed_confirmation_or_hidden_filter() {
 }
 
 #[tokio::test]
-async fn manual_refresh_updates_document_sections_and_fences_policy_snapshots() {
-    for leaf in [Leaf::File, Leaf::CustomLists] {
+async fn manual_refresh_updates_profiles_and_fences_policy_snapshots() {
+    for leaf in [Leaf::Settings, Leaf::CustomLists] {
         let dir = tempfile::tempdir().unwrap();
         let path = master(&dir);
         let mut app = App::known_standalone_for_test();
@@ -272,12 +278,13 @@ async fn manual_refresh_updates_document_sections_and_fences_policy_snapshots() 
             app.loaded_config.as_ref().unwrap().config.profiles["default"].display_name,
             "Changed"
         );
-        assert_eq!(app.file.config_text, changed);
         assert!(app
-            .file
-            .sections
-            .iter()
-            .any(|section| section == "profiles.extra"));
+            .loaded_config
+            .as_ref()
+            .unwrap()
+            .config
+            .profiles
+            .contains_key("extra"));
         assert!(app.operator_catalog.is_none());
         assert!(app.operator_rules.is_none());
         assert!(app.custom_lists.selected_row_ref.is_none());
@@ -503,20 +510,6 @@ async fn query_log_rule_submit_uses_one_uor_batch_identity_and_no_reload() {
     assert!(app.query_log_rule_modal.is_none());
 }
 
-#[test]
-fn rules_add_hotkey_points_to_custom_lists_without_opening_a_legacy_modal() {
-    let mut app = App::new();
-    app.active_leaf = Leaf::Rules;
-
-    handle_rules_key(&mut app, ch('a'));
-
-    assert!(app.rules.add_modal.is_none());
-    assert_eq!(
-        app.status_text(),
-        Some(crate::cli::commands::rules::LEGACY_RULES_RETIRED)
-    );
-}
-
 #[tokio::test]
 async fn restored_snapshot_lands_even_when_reload_fails_and_modal_is_closed() {
     use backup_restore_modal::SubmitOutcome;
@@ -604,7 +597,6 @@ async fn restored_snapshot_lands_even_when_reload_fails_and_modal_is_closed() {
             load_current_config(&path).unwrap().config.profiles["default"].display_name,
             "Original"
         );
-        let restored_text = std::fs::read_to_string(&path).unwrap();
         // Applying the owned snapshot must not read the filesystem again.
         std::fs::rename(&path, dir.path().join("saved-config.toml")).unwrap();
         apply_job_result(&mut app, job);
@@ -612,7 +604,6 @@ async fn restored_snapshot_lands_even_when_reload_fails_and_modal_is_closed() {
             app.loaded_config.as_ref().unwrap().config.profiles["default"].display_name,
             "Original"
         );
-        assert_eq!(app.file.config_text, restored_text);
         assert_eq!(app.profiles.selected_id.as_deref(), Some("default"));
         assert!(app.operator_catalog.is_none());
         assert!(app.operator_rules.is_none());
@@ -643,7 +634,6 @@ async fn failed_restore_preserves_existing_snapshot() {
     let path = master(&dir);
     let mut app = App::new();
     refresh_config_caches(&mut app, &path);
-    let text = app.file.config_text.clone();
     let (outcome, config, reload_error) =
         execute_restore_with_reload(dir.path().join("absent.tar.gz"), path, async {
             panic!("failed restore must not reload")
@@ -662,7 +652,6 @@ async fn failed_restore_preserves_existing_snapshot() {
             reload_error,
         },
     );
-    assert_eq!(app.file.config_text, text);
     assert!(app.loaded_config.is_some());
 }
 

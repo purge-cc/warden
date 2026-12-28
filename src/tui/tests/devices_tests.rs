@@ -1,13 +1,4 @@
-//! `devices.rs`'s test module, relocated here because its code region
-//! (~1,486 lines) passes the size trigger for moving to `src/tui/tests/`
-//! and it needs no `include_str!` self-scan of its own source — the two
-//! conditions the test-placement rule keys on. Tests that fail either
-//! condition (need a private item only reachable in-file, or slice their
-//! own file's bytes, as `rules.rs` and `lists.rs` do for their modal-region
-//! colour guard) stay where they are.
-//!
-//! Reached from `tabs/devices.rs` via `#[path]`; `super` here is
-//! `tabs::devices`, exactly as if this module were still inline.
+//! Device view and mapping tests for `tabs::devices`.
 
 use super::*;
 
@@ -480,8 +471,8 @@ fn set_field(form: &mut DeviceFormState, field: DeviceFormField, v: &str) {
 
 /// The ecosystem colour rule, asserted against the rendered buffer.
 ///
-/// The sibling surfaces pin this with a file-wide source scan
-/// (`subnet_modal::no_hand_rolled_colour_in_this_module`), which cannot
+/// The modal files are checked by a scan of their source
+/// (`tests/tui_modal_colour_coverage.rs`), which cannot
 /// work here: this file owns the **tab** as well as the modal, and the
 /// list rows and the detail card hand-roll colour legitimately — §1.1 of
 /// the design doc rules those out of scope explicitly. So this asserts
@@ -1785,7 +1776,12 @@ fn devices_cards_and_mouse_targets_follow_the_solved_table_geometry() {
         list_card.height.saturating_sub(4),
     );
     let table_body = card_body;
-    let solved = solved_table_columns(table_body, &device_column_constraints());
+    let solved = crate::tui::ui::table_column_rects(
+        table_body,
+        &device_column_constraints(),
+        DEVICE_COLUMN_SPACING,
+        0,
+    );
     assert_eq!(buffer[(solved[0].x, solved[0].y)].fg, T.text_secondary);
     assert_eq!(buffer[(solved[0].x, solved[0].y)].bg, T.bg_surface);
     assert_eq!(buffer[(solved[1].x, solved[1].y)].fg, T.warden_teal);

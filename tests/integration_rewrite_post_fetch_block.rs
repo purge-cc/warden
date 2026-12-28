@@ -197,7 +197,8 @@ fn request_for(qname: &str) -> Request {
 /// `TARGET` and denies `EVIL`.
 ///
 /// The deny arrives through the schema-5 compiled Custom List snapshot. That
-/// matters because the post-fetch chain walk (`filter::cname::walk_response`)
+/// matters because the post-fetch chain walk
+/// (`filter::cname::walk_response_with_rewrite`)
 /// is **profile-aware** — it evaluates each CNAME target against the resolved
 /// profile, not through the flat `FilterEngine::is_blocked`. An empty engine is
 /// therefore enough; no downloaded blocklist is involved.

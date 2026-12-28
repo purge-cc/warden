@@ -1,13 +1,13 @@
 //! §4.5 an earlier release integration tests — CNAME chain deep inspection
 //! engine end-to-end.
 //!
-//! an earlier release shipped `filter::cname::walk_response` as a pure
-//! profile-aware walker with 14 unit tests covering the threat
-//! coverage matrix in isolation. an earlier release wires it into the DNS
-//! handler at the cache-hit re-check site (M-12 race fix) and the
-//! post-upstream-fetch site, plus a `[CNAME]` Query Log enrichment row
-//! on each block. The `cname_block` audit log record it also wrote is
-//! gone: the query log keeps CNAME blocks.
+//! `filter::cname::walk_response_with_grant` is the production walker
+//! (`walk_response_with_rewrite`) without a rewrite edge. Its unit tests
+//! cover the threat matrix in isolation. The DNS handler runs the walker at
+//! the cache-hit re-check site (M-12 race fix) and the post-upstream-fetch
+//! site, plus a `[CNAME]` Query Log enrichment row on each block. The
+//! `cname_block` audit log record it also wrote is gone: the query log
+//! keeps CNAME blocks.
 //!
 //! These integration tests pin the behaviour at the crate-public
 //! surface, mirroring the splice the handler does on a real cache
@@ -17,7 +17,7 @@
 //! `the lab host`.
 //!
 //! What this file pins:
-//! 1. Clean chain forwards through `walk_response` with the same
+//! 1. Clean chain forwards through `walk_response_with_grant` with the same
 //!    `ResolvedProfile` the hot path resolves once per query.
 //! 2. Tail-blocked chain trips with the right `BlockSource` (deny set
 //!    via profile rule).
@@ -157,10 +157,8 @@ fn tail_blocked_chain_trips_with_admin_block_source() {
 
 #[test]
 fn cname_loop_chain_trips_with_cname_loop_source() {
-    // A → B → A loop. an earlier release §X decision #2: the visited stack's
-    // slot 0 holds the queried apex (alias of the first CNAME record),
-    // so cycle detection catches the second hop's target=A. Without
-    // that slot, the cycle is invisible to a target-only walker.
+    // A → B → A loop. The walker compares each target with the queried
+    // apex, so it catches the second hop's target=A.
     let filter = FilterEngine::new();
     let profile = compiled_profile("");
     let records = vec![

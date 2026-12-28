@@ -1777,6 +1777,17 @@ pub enum LocalDnsRecordType {
     CNAME,
 }
 
+impl LocalDnsRecordType {
+    /// The type as the config, the CLI and the TUI write it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::AAAA => "AAAA",
+            Self::CNAME => "CNAME",
+        }
+    }
+}
+
 /// A single domain-rewrite rule.
 ///
 /// Rewrites a queried qname before resolution begins. Useful for domain
@@ -1886,6 +1897,13 @@ impl Default for DnssecConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_dns_record_type_as_str_covers_all_variants() {
+        assert_eq!(LocalDnsRecordType::A.as_str(), "A");
+        assert_eq!(LocalDnsRecordType::AAAA.as_str(), "AAAA");
+        assert_eq!(LocalDnsRecordType::CNAME.as_str(), "CNAME");
+    }
 
     // `UpstreamConfig::server_list()` feeds the per-server
     // {address, kind} list the daemon reports on `IpcResponse::Status`.

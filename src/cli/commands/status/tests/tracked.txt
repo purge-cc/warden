@@ -1,0 +1,21 @@
+purge-warden v1.2.3 is running (PID 1)
+
+health:     ok
+listen:     127.0.0.1:15353
+upstream:   plain · 192.0.2.1:53
+lists:      1/1 sources loaded
+            last refresh OK since startup: 1/1
+domains:    12
+cache:      0 entries
+uptime:     0m
+qlog drops: channel_full=2 flush_open_errors=3 flush_write_errors=4
+
+queries:    101 (blocked: 20.0%)
+blocked:    21
+refused:    1 (security, inside blocked)
+cache rate: 85.5%
+prefetch:   pool_size=5 promotions_total=8 demotions_total=3
+
+Top blocked:
+   1. ads.example                              12 hits
+   2. metrics.example                          8 hits

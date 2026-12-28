@@ -4261,3 +4261,79 @@ fn a_cluster_primary_plan_says_it_reaches_every_secondary() {
     assert!(tracking[0].contains("less to audit later"), "{warnings:?}");
     assert!(!tracking[0].contains("secondary"), "{warnings:?}");
 }
+
+/// The one lookup behind the device, schedule, subnet and list verbs. The
+/// CLI prints its two error texts as they are, so they are compared in full.
+#[test]
+fn find_id_entry_mut_handles_every_shape_of_the_document() {
+    use toml::Value;
+    let row = |id: Option<&str>, n: i64| {
+        let mut table = toml::Table::new();
+        if let Some(id) = id {
+            table.insert("id".into(), Value::String(id.into()));
+        }
+        table.insert("n".into(), Value::Integer(n));
+        Value::Table(table)
+    };
+    let doc_with = |devices: Value| {
+        let mut table = toml::Table::new();
+        table.insert("devices".into(), devices);
+        Value::Table(table)
+    };
+    // The document, and what the lookup of `tv` under `devices` gives back:
+    // the `n` of the entry it found, or the exact error text.
+    type Want = Result<Option<i64>, &'static str>;
+    let cases: Vec<(&str, Value, Want)> = vec![
+        (
+            "a root that is not a table",
+            Value::Array(vec![]),
+            Err("config root is not a TOML table"),
+        ),
+        ("a missing key", Value::Table(toml::Table::new()), Ok(None)),
+        (
+            "a key that is not an array",
+            doc_with(Value::String("tv".into())),
+            Err("`devices` must be an array of tables"),
+        ),
+        (
+            "an entry that is not a table is skipped",
+            doc_with(Value::Array(vec![
+                Value::Integer(1),
+                Value::Array(vec![]),
+                row(Some("tv"), 7),
+            ])),
+            Ok(Some(7)),
+        ),
+        (
+            "a missing id",
+            doc_with(Value::Array(vec![row(Some("radio"), 1), row(None, 2)])),
+            Ok(None),
+        ),
+        (
+            "two entries with the same id: the first wins",
+            doc_with(Value::Array(vec![row(Some("tv"), 1), row(Some("tv"), 2)])),
+            Ok(Some(1)),
+        ),
+    ];
+    for (name, mut doc, want) in cases {
+        match (want, find_id_entry_mut(&mut doc, "devices", "tv")) {
+            (Err(text), Err(err)) => assert_eq!(err.to_string(), text, "{name}"),
+            (Ok(n), Ok(entry)) => {
+                let found = entry.map(|e| e.get("n").and_then(Value::as_integer).unwrap());
+                assert_eq!(found, n, "{name}");
+            }
+            (want, got) => panic!("{name}: wanted {want:?}, got {got:?}"),
+        }
+    }
+
+    // The entry is the document's own, not a copy: a write through it shows.
+    let mut doc = doc_with(Value::Array(vec![row(Some("tv"), 1)]));
+    let entry = find_id_entry_mut(&mut doc, "devices", "tv")
+        .unwrap()
+        .unwrap();
+    entry
+        .as_table_mut()
+        .unwrap()
+        .insert("n".into(), Value::Integer(9));
+    assert_eq!(doc["devices"][0]["n"].as_integer(), Some(9));
+}

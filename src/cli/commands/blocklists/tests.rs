@@ -764,7 +764,7 @@ async fn remove_absent_blocklist_is_idempotent() {
     let master = mk_master(&dir);
     let sock = fake_socket(&dir);
     // verbs-02: remove of an absent blocklist returns Ok (exit 0) via the
-    // CLI wrapper's pre-check; run_remove_silent keeps its hard-error
+    // CLI wrapper's pre-check; run_remove_silent_locked keeps its hard-error
     // contract for the TUI seat.
     assert!(run_remove(&master, &sock, "ghost", None).await.is_ok());
 }

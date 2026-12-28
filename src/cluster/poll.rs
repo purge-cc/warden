@@ -25,6 +25,82 @@ const MANAGEMENT_UPGRADE_RETRY: Duration = Duration::from_secs(300);
 /// How long boot waits for the primary before it serves a complete local pair.
 const BOOTSTRAP_NETWORK_DEADLINE: Duration = Duration::from_secs(15);
 
+// A full list rebuild can span several heartbeats. A consumed reload has no
+// completion channel here, so allow a bounded wait before trying repair again.
+const ACTIVATION_RETRY: Duration = Duration::from_secs(120);
+
+#[derive(Debug, thiserror::Error)]
+enum ActivationPending {
+    #[error("CorpusActivationPending: persisted parser inputs await policy and corpus activation")]
+    Corpus,
+    #[error("ArtifactActivationPending: persisted policy awaits a fresh resolver acknowledgement")]
+    Artifact,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ActivationNotice {
+    Started,
+    Waiting,
+    Overdue,
+}
+
+// Only a successful install and reload request in this process can start a
+// wait. Disk markers alone must never skip boot verification or prove sync.
+struct ActivationWait {
+    artifact: super::dto::ArtifactIdentity,
+    generation: String,
+    requested_at: Instant,
+    started_at: Instant,
+    announced: bool,
+    warned: bool,
+}
+
+impl ActivationWait {
+    fn requested(wait: &mut Option<Self>, manifest: &super::corpus::CorpusManifest) {
+        if let Some(wait) = wait {
+            wait.requested_at = Instant::now();
+        } else {
+            *wait = Some(Self {
+                artifact: manifest.artifact.clone(),
+                generation: manifest.generation.clone(),
+                requested_at: Instant::now(),
+                started_at: Instant::now(),
+                announced: false,
+                warned: false,
+            });
+        }
+    }
+
+    fn take_notice(&mut self) -> ActivationNotice {
+        if !self.announced {
+            self.announced = true;
+            ActivationNotice::Started
+        } else if !self.warned && self.started_at.elapsed() >= ACTIVATION_RETRY {
+            self.warned = true;
+            ActivationNotice::Overdue
+        } else {
+            ActivationNotice::Waiting
+        }
+    }
+}
+
+// A missed tick must not start another poll immediately after a long transfer.
+async fn next_poll(
+    previous: Option<tokio::time::Instant>,
+    interval: Duration,
+) -> tokio::time::Instant {
+    if let Some(started) = previous {
+        let elapsed = started.elapsed();
+        tokio::time::sleep(if elapsed >= interval {
+            interval
+        } else {
+            interval - elapsed
+        })
+        .await;
+    }
+    tokio::time::Instant::now()
+}
+
 /// Run the secondary poll loop forever. Captures clones of the daemon's
 /// shared handles; returns only if the reload channel closes (daemon
 /// shutdown). `interval` and the legacy `peer` and `token` are fixed at boot.
@@ -57,13 +133,11 @@ pub(crate) async fn run(
     let mut management_retry_at = Instant::now();
     let mut primary_rebind_proof_complete = false;
 
-    // `interval`'s first tick fires immediately, so the secondary converges on
-    // boot without waiting a full period.
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous = None;
+    let mut activation = None;
     let mut transport = None;
     loop {
-        ticker.tick().await;
+        previous = Some(next_poll(previous, interval).await);
         let (client, peer, token, credential) = match &transport {
             Some(ready) => ready,
             None => match setup_transport(&config_path, &peer, &token).await {
@@ -94,6 +168,7 @@ pub(crate) async fn run(
         };
         if let Some(credential) = credential {
             if let Err(error) = super::pairing::activate(credential).await {
+                tracing::warn!(%error, "cluster secondary: primary activation failed; retrying next tick");
                 observe.store_sync(SyncStatus {
                     last_config_hash: last_config_hash.clone(),
                     last_sync,
@@ -105,7 +180,7 @@ pub(crate) async fn run(
             }
         }
         let roster_error = if let Some(credential) = credential {
-            super::pairing::refresh_roster(credential, &config_path)
+            super::pairing::refresh_roster(credential, &config_path, Some(interval))
                 .await
                 .err()
         } else {
@@ -123,13 +198,15 @@ pub(crate) async fn run(
             profiles.as_deref(),
             &candidate_runtime,
             Some(&observe),
+            &mut activation,
         )
         .await;
         let pinned_poll_succeeded = result.is_ok();
-        let result = result.and_then(|()| match roster_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        });
+        let result = match (result, roster_error) {
+            (Err(error), _) if !error.is::<ActivationPending>() => Err(error),
+            (_, Some(error)) => Err(error),
+            (result, None) => result,
+        };
         if pinned_poll_succeeded && !primary_rebind_proof_complete {
             if let Some(credential) = credential {
                 let endpoint = pinned_primary_endpoint(&credential.primary);
@@ -195,7 +272,22 @@ pub(crate) async fn run(
                     tracing::info!("cluster secondary: reload channel closed; poll loop exiting");
                     return;
                 }
-                tracing::warn!(error = %e, "cluster secondary: poll failed; keeping last-good, retrying next tick");
+                if let Some(wait) = activation.as_mut().filter(|_| e.is::<ActivationPending>()) {
+                    match wait.take_notice() {
+                        ActivationNotice::Started => tracing::info!(
+                            generation = %wait.generation, reason = %e,
+                            "cluster secondary: waiting for activation"
+                        ),
+                        ActivationNotice::Overdue => tracing::warn!(
+                            generation = %wait.generation, reason = %e,
+                            elapsed_secs = wait.started_at.elapsed().as_secs(),
+                            "cluster secondary: activation overdue; keeping last-good and retrying"
+                        ),
+                        ActivationNotice::Waiting => {}
+                    }
+                } else {
+                    tracing::warn!(error = %e, "cluster secondary: poll failed; keeping last-good, retrying next tick");
+                }
                 (false, Some(e.to_string()))
             }
         };
@@ -314,7 +406,7 @@ async fn negotiate_management_capability(
     );
     let approved_ip = pinned_primary_endpoint(peer)?.ip();
     anyhow::ensure!(
-        canonical_ip(grant.endpoint.ip()) == canonical_ip(approved_ip),
+        grant.endpoint.ip().to_canonical() == approved_ip.to_canonical(),
         "management grant endpoint differs from authenticated primary"
     );
     controller.accept_management_grant(grant).await?;
@@ -347,15 +439,6 @@ fn pinned_primary_endpoint(peer: &str) -> anyhow::Result<std::net::SocketAddr> {
     Ok(std::net::SocketAddr::new(ip, port))
 }
 
-fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
-    match ip {
-        std::net::IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map_or(std::net::IpAddr::V6(ip), std::net::IpAddr::V4),
-        ip => ip,
-    }
-}
-
 async fn modern_membership(config_path: &Path) -> bool {
     let path = config_path.to_owned();
     // An unreadable modern configuration must not unlock origin transport.
@@ -382,7 +465,7 @@ pub(crate) async fn bootstrap(
                 .await??;
         let client = super::pairing::secondary_client(&credential)?;
         super::pairing::activate(&credential).await?;
-        if let Err(error) = super::pairing::refresh_roster(&credential, config_path).await {
+        if let Err(error) = super::pairing::refresh_roster(&credential, config_path, None).await {
             eprintln!("node roster refresh failed during bootstrap: {error}");
         }
         let (tx, _rx) = mpsc::channel(2);
@@ -399,6 +482,7 @@ pub(crate) async fn bootstrap(
             None,
             &candidate_runtime,
             None,
+            &mut None,
         )
         .await
     };
@@ -514,20 +598,19 @@ async fn fetch_corpus_inner(
         &manifest.artifact == identity,
         "CorpusArtifactIdentityMismatch"
     );
-    let store = Arc::new(super::corpus::CorpusStore::open(config_path)?);
-    let _transfer_lease = store.record_desired(&manifest)?;
-    let mut objects = std::collections::BTreeMap::new();
-    for object in manifest.objects() {
-        if let Some(previous) = objects.insert(object.sha256.clone(), object.clone()) {
-            anyhow::ensure!(previous == *object, "CorpusConflictingObjectSize");
-        }
+    let master = config_path.to_owned();
+    let candidate = manifest.clone();
+    let (store, _transfer_lease, missing) = tokio::task::spawn_blocking(move || {
+        let store = Arc::new(super::corpus::CorpusStore::open(&master)?);
+        let lease = store.record_desired(&candidate)?;
+        let missing = store.prepare_cached(&candidate)?;
+        anyhow::Ok((store, lease, missing))
+    })
+    .await??;
+    if missing.is_empty() {
+        return Ok(manifest);
     }
-    for object in objects.into_values() {
-        let owned_store = Arc::clone(&store);
-        let checked = object.clone();
-        if tokio::task::spawn_blocking(move || owned_store.has_object(&checked)).await? {
-            continue;
-        }
+    for object in missing {
         let owned_store = Arc::clone(&store);
         let expected = object.clone();
         let mut stage = tokio::task::spawn_blocking(move || owned_store.stage(&expected)).await??;
@@ -593,6 +676,7 @@ async fn poll_once_v2(
         profiles,
         candidate_runtime,
         None,
+        &mut None,
     )
     .await
 }
@@ -629,6 +713,7 @@ async fn poll_once_v2_observed(
     profiles: Option<&crate::profiles::ProfileResolver>,
     candidate_runtime: &Arc<crate::operator_rules::PolicyCandidateRuntime>,
     observe: Option<&ClusterObserve>,
+    activation: &mut Option<ActivationWait>,
 ) -> anyhow::Result<()> {
     let active = profiles.map(crate::profiles::ProfileResolver::active_policy_identity);
     let active_for_attestation = active.clone();
@@ -691,9 +776,22 @@ async fn poll_once_v2_observed(
         })?;
         // Nothing to fetch for the pair this process already serves. Boot has no
         // `observe`, so it keeps the full path that repairs a damaged object.
-        let settled = corpus_ack_ready
-            && identity.as_ref() == Some(&heartbeat.desired)
-            && pair.active.as_deref() == Some(generation);
+        let installed = identity.as_ref() == Some(&heartbeat.desired)
+            && pair.desired.as_deref() == Some(generation)
+            && pair.persisted.as_deref() == Some(generation);
+        let settled = installed && corpus_ack_ready;
+        if let Some(wait) = activation {
+            if !installed
+                || settled
+                || observe.is_none()
+                || wait.artifact != heartbeat.desired
+                || wait.generation != generation
+            {
+                *activation = None;
+            } else if wait.requested_at.elapsed() < ACTIVATION_RETRY {
+                return Err(ActivationPending::Corpus.into());
+            }
+        }
         if settled {
             None
         } else {
@@ -710,6 +808,7 @@ async fn poll_once_v2_observed(
             )
         }
     } else {
+        *activation = None;
         None
     };
     if identity.as_ref() != Some(&heartbeat.desired) {
@@ -786,16 +885,22 @@ async fn poll_once_v2_observed(
             Arc::clone(candidate_runtime),
         )
         .await?;
-        anyhow::bail!(
-            "ArtifactActivationPending: persisted policy awaits a fresh resolver acknowledgement"
-        );
+        if let Some(manifest) = &corpus {
+            ActivationWait::requested(activation, manifest);
+        }
+        return Err(ActivationPending::Artifact.into());
     }
     if let Some(manifest) = &corpus {
         let store = super::corpus::CorpusStore::open(config_path)?;
         if store.pair_state()?.persisted.as_deref() != Some(&manifest.generation) {
             let master = config_path.to_owned();
             let selected = manifest.clone();
-            tokio::task::spawn_blocking(move || {
+            let owned_policy = ack
+                .as_ref()
+                .and(persisted.as_ref())
+                .map(|ledger| ledger.manifest.policy_toml.clone());
+            let live = observe.is_some();
+            let prepared = tokio::task::spawn_blocking(move || {
                 let loaded =
                     crate::config::loader::load_config_v5(&master, time::OffsetDateTime::now_utc())
                         .map_err(|errors| {
@@ -806,18 +911,35 @@ async fn poll_once_v2_observed(
                         })?;
                 // The manifest in hand: the store's pointer stays on the
                 // committed pair of this artifact until the install.
-                crate::cli::commands::start::preflight_received_manifest(
+                let active = owned_policy.as_ref().is_some_and(|owned| {
+                    super::artifact::replicated_policy_object(&loaded.config)
+                        .as_ref()
+                        .ok()
+                        == Some(owned)
+                });
+                let prepared = crate::cli::commands::start::preflight_received_manifest(
                     &master,
                     &loaded.config.validation_projection()?,
                     &selected,
-                )
+                    active,
+                )?;
+                anyhow::Ok(prepared.filter(|_| live))
             })
             .await??;
+            if let Some(prepared) = prepared {
+                candidate_runtime.stage_secondary(prepared, ACTIVATION_RETRY);
+            }
         }
-        let pending = commit_received_corpus(config_path, manifest, reload_tx).await?;
+        let committed = commit_received_corpus(config_path, manifest, reload_tx).await;
+        if !matches!(committed, Ok(true)) {
+            candidate_runtime.discard_secondary(&manifest.generation);
+        }
+        let pending = committed?;
         if pending {
-            anyhow::bail!("CorpusActivationPending: persisted parser inputs await policy and corpus activation");
+            ActivationWait::requested(activation, manifest);
+            return Err(ActivationPending::Corpus.into());
         }
+        *activation = None;
     }
     ensure_active_convergence(
         identity.as_ref(),
@@ -923,9 +1045,8 @@ async fn commit_received_corpus(
 ///
 /// A reload request is deliberately best-effort: a full one-slot channel
 /// already contains the same activation work, so another request would only
-/// amplify pressure. The next poll retries after a rejected or completed
-/// reload until both the local resolver and the primary acknowledge the exact
-/// artifact identity.
+/// amplify pressure. Once the local resolver matches, only a new heartbeat
+/// can supply the missing primary acknowledgement.
 fn ensure_active_convergence(
     persisted: Option<&super::dto::ArtifactIdentity>,
     active: Option<&super::dto::ActiveArtifactAck>,
@@ -933,17 +1054,17 @@ fn ensure_active_convergence(
     active_acknowledged: bool,
     reload_tx: &mpsc::Sender<Option<u32>>,
 ) -> anyhow::Result<()> {
-    let acknowledged = active.is_some_and(|ack| {
+    let locally_active = active.is_some_and(|ack| {
         ack.artifact == *desired && super::acknowledgement::valid_active_ack(ack)
-    }) && active_acknowledged;
-    if acknowledged {
+    });
+    if locally_active && active_acknowledged {
         return Ok(());
     }
 
     // This is only reachable after the fetch/apply branch, so a matching
     // persisted identity means all durable artifact bytes are already owned.
     // Never reapply them just to recover a failed activation.
-    if persisted == Some(desired) {
+    if !locally_active && persisted == Some(desired) {
         match reload_tx.try_send(None) {
             Ok(()) => tracing::debug!(
                 artifact = %desired.artifact_hash,

@@ -1,4 +1,6 @@
 use super::*;
+use ahash::RandomState;
+use std::collections::HashSet;
 use std::str::FromStr;
 
 /// handler-07: `fwd_name_for` must forward the REWRITTEN qname when a
@@ -359,7 +361,7 @@ fn ptr_flood_trips_the_rate_gate_while_reverse_lookups_never_create_a_bucket() {
 #[test]
 fn cname_chain_depth_exceeded_fails_closed() {
     // handler-02 (an internal review): a chain longer than the cap counts as
-    // BLOCKED — mirrors walk_response's CnameDepthExceeded on the
+    // BLOCKED — mirrors walk_response_with_rewrite's CnameDepthExceeded on the
     // request path. Pre-fix the walker returned None here (fail
     // open) and the prefetch paths cached the over-long chain.
     let filter = filter_with_blocked(&["blocked.com"]);
@@ -522,11 +524,9 @@ fn source_allowed_family_mismatch_refused() {
 #[tokio::test]
 async fn a_list_stored_through_the_allow_from_handle_refuses_other_sources() {
     let upstream = Arc::new(RecordingUpstream::default());
-    let handler = handler_with(
+    let handler = handler_with_resolver(
         resolver_with_network_name("lab-host", false, None),
         Arc::clone(&upstream),
-        60,
-        None,
     );
     let open = drive(&handler, &net_name_request("example.com", RecordType::A)).await;
     assert_eq!(open.rcode(), Some(ResponseCode::NoError));
@@ -1057,7 +1057,7 @@ fn prefetch_helper_depth_capped_at_configured_limit() {
     // walked the entire chain unbounded. The cap still stops the
     // scan at cname_max_depth — but per handler-02 (an internal review) the
     // cap trip now FAILS CLOSED (returns the hop at the cap as
-    // blocked) instead of returning None, mirroring walk_response's
+    // blocked) instead of returning None, mirroring walk_response_with_rewrite's
     // CnameDepthExceeded. The filter probe count check below pins
     // that scanning genuinely stops at the cap.
     let filter = filter_with_blocked(&["blocked.example.com"]);
@@ -1099,7 +1099,7 @@ fn check_cname_chain_blocks_via_resolved_profile() {
         cname_record("hop1.example.com.", "evil.example.com.", 300),
     ];
     // §4.5 an earlier release: post wire-in the request-path uses
-    // `walk_response` directly. The flat-filter fallback this test
+    // `walk_response_with_rewrite` directly. The flat-filter fallback this test
     // pinned now lives in `cname_chain_blocked` (still pub(crate) for
     // the prefetch path).
     let blocked = cname_chain_blocked(&records, 16, |t| filter.is_blocked(t));
@@ -1144,196 +1144,12 @@ async fn cached_nodata_response_includes_soa_in_authority() {
     assert_eq!(handler.answer_count(), 0);
 }
 
-// ── an earlier release: per-device overlay path ─────────────────
-
-use ahash::RandomState;
-use std::collections::HashSet;
-
-fn empty_profile() -> Arc<ResolvedProfile> {
-    Arc::new(ResolvedProfile::permissive_default())
-}
-
-fn overlay_with(allow: &[&str], deny: &[&str], override_flag: bool) -> Arc<DeviceOverlay> {
-    let allow_set: HashSet<CompactString, RandomState> =
-        allow.iter().map(|d| CompactString::from(*d)).collect();
-    let deny_set: HashSet<CompactString, RandomState> =
-        deny.iter().map(|d| CompactString::from(*d)).collect();
-    Arc::new(DeviceOverlay {
-        device_id: crate::config::schema::Id::new("dev-test").unwrap(),
-        allow: Arc::new(allow_set),
-        deny: Arc::new(deny_set),
-        override_profile_deny: override_flag,
-    })
-}
-
-/// Snapshot acceptance §8: device with empty overlay produces
-/// byte-identical resolution to the pre-T4 baseline. We verify
-/// this by calling `evaluate_with_overlay` with `overlay = None`
-/// and asserting it agrees with `filter.evaluate(...) == Block`
-/// across both block and forward outcomes.
-#[test]
-fn evaluate_with_overlay_none_overlay_is_byte_identical_baseline() {
-    let filter = filter_with_blocked(&[]);
-    // Use profile.deny_domains so the block path doesn't depend on
-    // list-policy wiring: permissive_default subscribes to nothing, so
-    // the generation's masks for it are inert. (Pre-`plp-s3` this was
-    // spelled `list_bitmask = 0`, on a field that no longer exists.)
-    let mut profile = ResolvedProfile::permissive_default();
-    std::sync::Arc::make_mut(&mut profile.deny_domains).insert(CompactString::from("evil.com"));
-    let profile = Arc::new(profile);
-
-    let (blocked, _) = evaluate_with_overlay("evil.com", &profile, None, &filter);
-    let baseline = filter.evaluate("evil.com", &profile) == FilterResult::Block;
-    assert_eq!(blocked, baseline, "None overlay must match pre-T4 baseline");
-    assert!(blocked, "evil.com is in profile.deny_domains");
-
-    // Allowed domain — both must report Forward.
-    let (blocked, _) = evaluate_with_overlay("good.com", &profile, None, &filter);
-    let baseline = filter.evaluate("good.com", &profile) == FilterResult::Block;
-    assert_eq!(blocked, baseline);
-    assert!(!blocked);
-}
-
-/// Truth table row 4: device.deny alone blocks the query, no
-/// profile rule matches.
-#[test]
-fn evaluate_with_overlay_device_deny_blocks() {
-    let filter = filter_with_blocked(&[]); // empty list
-    let profile = empty_profile();
-    let overlay = overlay_with(&[], &["tiktok.com"], false);
-
-    let (blocked, _) = evaluate_with_overlay("tiktok.com", &profile, Some(&overlay), &filter);
-    assert!(blocked, "device.deny → BLOCK");
-}
-
-/// Sprint B Dashboard v2 — the overlay-Block path returns
-/// `Some(BlockSource::AdminBlock)`. Per-device deny is admin-grade,
-/// so the IPC `top_blocked_lists` aggregator must NOT pin a
-/// Tier 1 list bit for this branch.
-#[test]
-fn evaluate_with_overlay_returns_admin_block_source() {
-    let filter = filter_with_blocked(&[]);
-    let profile = empty_profile();
-    let overlay = overlay_with(&[], &["evil.com"], false);
-
-    let (blocked, source) = evaluate_with_overlay("evil.com", &profile, Some(&overlay), &filter);
-    assert!(blocked, "device.deny → BLOCK");
-    assert_eq!(
-        source,
-        Some(BlockSource::AdminBlock),
-        "overlay-deny is admin-grade, not a list bit"
-    );
-}
-
-/// Truth table row 3: device.allow alone allows the query even
-/// when the filter would default-forward (so this test is more
-/// about exercising the FallThrough path with a hit).
-#[test]
-fn evaluate_with_overlay_device_allow_lets_through() {
-    let filter = filter_with_blocked(&[]); // empty
-    let profile = empty_profile();
-    let overlay = overlay_with(&["bank.example"], &[], false);
-
-    let (blocked, _) = evaluate_with_overlay("bank.example", &profile, Some(&overlay), &filter);
-    assert!(!blocked, "device.allow → FORWARD");
-}
-
-/// Truth table row 5: profile.allow + device.deny → DENY
-/// (Device, additive deny). The HashSet on profile.allow_domains
-/// is populated; the device deny still wins.
-#[test]
-fn evaluate_with_overlay_device_deny_wins_over_profile_allow() {
-    let filter = filter_with_blocked(&[]);
-    let mut profile = ResolvedProfile::permissive_default();
-    std::sync::Arc::make_mut(&mut profile.allow_domains)
-        .insert(CompactString::from("bank.example"));
-    let profile = Arc::new(profile);
-    let overlay = overlay_with(&[], &["bank.example"], false);
-
-    let (blocked, _) = evaluate_with_overlay("bank.example", &profile, Some(&overlay), &filter);
-    assert!(blocked, "additive deny: device.deny over profile.allow");
-}
-
-/// Truth table row 7: profile.deny + device.allow + override=true
-/// → ALLOW [OVERRIDE]. The most ergonomically important case for
-/// the operator.
-#[test]
-fn evaluate_with_overlay_override_unblocks_profile_deny() {
-    let filter = filter_with_blocked(&[]);
-    let mut profile = ResolvedProfile::permissive_default();
-    std::sync::Arc::make_mut(&mut profile.deny_domains).insert(CompactString::from("youtube.com"));
-    let profile = Arc::new(profile);
-    let overlay = overlay_with(&["youtube.com"], &[], true); // override = true
-
-    let (blocked, _) = evaluate_with_overlay("youtube.com", &profile, Some(&overlay), &filter);
-    assert!(!blocked, "override flag must allow past profile.deny");
-}
-
-/// Truth table row 6 (drift defensive): profile.deny +
-/// device.allow + override=false → DENY (Profile). The CLI
-/// refuses this combination at edit time, but if drift slips
-/// through the daemon must default to profile-wins.
-#[test]
-fn evaluate_with_overlay_drift_falls_back_to_profile_deny() {
-    let filter = filter_with_blocked(&[]);
-    let mut profile = ResolvedProfile::permissive_default();
-    std::sync::Arc::make_mut(&mut profile.deny_domains).insert(CompactString::from("youtube.com"));
-    let profile = Arc::new(profile);
-    let overlay = overlay_with(&["youtube.com"], &[], false); // no override
-
-    let (blocked, _) = evaluate_with_overlay("youtube.com", &profile, Some(&overlay), &filter);
-    assert!(blocked, "without override flag, profile.deny wins on drift");
-}
-
-/// Truth table row 8: both deny → BLOCK (Profile attribution).
-/// The block result is the same as row 4; only the attribution
-/// differs (covered by `apply_overlay` unit tests in resolver.rs).
-#[test]
-fn evaluate_with_overlay_both_deny_blocks() {
-    let filter = filter_with_blocked(&[]);
-    let mut profile = ResolvedProfile::permissive_default();
-    std::sync::Arc::make_mut(&mut profile.deny_domains).insert(CompactString::from("evil.com"));
-    let profile = Arc::new(profile);
-    let overlay = overlay_with(&[], &["evil.com"], false);
-
-    let (blocked, _) = evaluate_with_overlay("evil.com", &profile, Some(&overlay), &filter);
-    assert!(blocked);
-}
-
-/// FallThrough rows (0/1/2): no device-side hit — the profile
-/// evaluator decides. We pin via `profile.deny_domains` so the
-/// block path doesn't depend on list-policy wiring: the permissive
-/// default subscribes to nothing, so its masks are inert. (Pre-`plp-s3`:
-/// `list_bitmask = 0`, a field that no longer exists.)
-#[test]
-fn evaluate_with_overlay_fall_through_uses_profile_evaluator() {
-    let filter = filter_with_blocked(&[]);
-    let mut profile = ResolvedProfile::permissive_default();
-    std::sync::Arc::make_mut(&mut profile.deny_domains)
-        .insert(CompactString::from("blocked.example"));
-    let profile = Arc::new(profile);
-    // Overlay exists but neither set matches the queried domain.
-    let overlay = overlay_with(&["bank.example"], &["tiktok.com"], false);
-
-    // Non-matching domain falls through to filter.evaluate which
-    // hits profile.deny_domains.
-    let (blocked, _) = evaluate_with_overlay("blocked.example", &profile, Some(&overlay), &filter);
-    assert!(blocked, "profile.deny takes effect on FallThrough");
-    let (blocked, _) = evaluate_with_overlay("nothing.example", &profile, Some(&overlay), &filter);
-    assert!(!blocked, "domain not in any layer → forward");
-}
-
-/// N7 invariant on the full DNS-handler path: the overlay sets
-/// are domain-only, and `apply_overlay` ignores qtype, so
-/// `evaluate_with_overlay` produces an identical answer
-/// regardless of whether the caller would later return A or AAAA.
-/// We model the qtype-symmetric property as "two independent
-/// invocations produce the same answer".
 // s44-arch-cache-invalidate-on-block (M-12 follow-up):
 // post-cache-hit re-check tests. The splice in `handle_inner`
-// re-runs `check_cname_chain` + `IpFilter::check_response` against
-// the cached `entry.records()` before serving. On trip, the cache
-// tuple is invalidated and a canned block is sent. These tests
+// re-runs `walk_response_with_rewrite` +
+// `IpFilter::check_response_for_profile_with_grant` against the cached
+// `entry.records()` before serving. On trip, the cache tuple is
+// invalidated and a canned block is sent. These tests
 // exercise the wiring at the data-flow level (insert → lookup →
 // re-check predicate → invalidate_key → re-lookup) without the
 // full request/response_handle plumbing — sufficient because the
@@ -1577,28 +1393,6 @@ async fn cache_hit_invalidate_key_targets_only_matched_qtype() {
             .is_some(),
         "AAAA tuple must survive A-only invalidation"
     );
-}
-
-#[test]
-fn evaluate_with_overlay_is_qtype_agnostic_n7() {
-    let filter = filter_with_blocked(&["a.example", "b.example"]);
-    let mut profile = ResolvedProfile::permissive_default();
-    std::sync::Arc::make_mut(&mut profile.deny_domains).insert(CompactString::from("c.example"));
-    let profile = Arc::new(profile);
-    let overlay = overlay_with(&["x.example"], &["d.example"], false);
-
-    for domain in [
-        "a.example",
-        "b.example",
-        "c.example",
-        "d.example",
-        "x.example",
-        "z.example",
-    ] {
-        let (r1, _) = evaluate_with_overlay(domain, &profile, Some(&overlay), &filter);
-        let (r2, _) = evaluate_with_overlay(domain, &profile, Some(&overlay), &filter);
-        assert_eq!(r1, r2, "N7: qtype-agnostic for {domain}");
-    }
 }
 
 // §4.29 — ECS Cache Invalidation Hardening regression tests.
@@ -1987,9 +1781,9 @@ impl Upstream for RecordingUpstream {
 /// upstream, silently defeating the `calls()` assertions.
 const NET_NAME_CLIENT: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 7);
 
-fn resolver_with_empty_operator_policy(
+fn empty_operator_policy(
     config: &crate::config::schema::ConfigV1,
-) -> Arc<ProfileResolver> {
+) -> Arc<crate::filter::operator_rules::CompiledOperatorRules> {
     use crate::filter::operator_rules::{
         CompileAdmission, CompiledOperatorRules, ProfileMounts, RuleCompileLimits,
     };
@@ -2005,10 +1799,15 @@ fn resolver_with_empty_operator_policy(
         .collect();
     let limits = RuleCompileLimits::default();
     let admission = CompileAdmission::new(limits.max_compiled_bytes_total, 1).unwrap();
-    let compiled = CompiledOperatorRules::compile(&[], &mounts, limits, &admission).unwrap();
+    Arc::new(CompiledOperatorRules::compile(&[], &mounts, limits, &admission).unwrap())
+}
+
+fn resolver_with_empty_operator_policy(
+    config: &crate::config::schema::ConfigV1,
+) -> Arc<ProfileResolver> {
     Arc::new(ProfileResolver::build_with_operator_rules(
         config,
-        Arc::new(compiled),
+        empty_operator_policy(config),
     ))
 }
 
@@ -2021,6 +1820,19 @@ fn resolver_with_network_name(
     wildcard: bool,
     device_ip: Option<IpAddr>,
 ) -> Arc<ProfileResolver> {
+    resolver_with_empty_operator_policy(&config_with_network_name(
+        network_name,
+        wildcard,
+        device_ip,
+    ))
+}
+
+/// The config of [`resolver_with_network_name`].
+fn config_with_network_name(
+    network_name: &str,
+    wildcard: bool,
+    device_ip: Option<IpAddr>,
+) -> crate::config::schema::ConfigV1 {
     use crate::config::schema::{ConfigV1, Device, Id, Profile};
     let mut config = ConfigV1 {
         schema_version: crate::config::schema::TARGET_SCHEMA_VERSION_V5,
@@ -2053,24 +1865,12 @@ fn resolver_with_network_name(
         network_name: Some(network_name.to_string()),
         network_name_wildcard: wildcard,
     });
-    resolver_with_empty_operator_policy(&config)
+    config
 }
 
-/// `local_records = None` — a static-table miss is this branch's
-/// precondition, so every test but the precedence pin wants it absent.
 fn handler_with_resolver(
     resolver: Arc<ProfileResolver>,
-    upstream: Arc<RecordingUpstream>,
-    dynamic_ttl: u32,
-) -> ForwardHandler {
-    handler_with(resolver, upstream, dynamic_ttl, None)
-}
-
-fn handler_with(
-    resolver: Arc<ProfileResolver>,
-    upstream: Arc<RecordingUpstream>,
-    dynamic_ttl: u32,
-    local_records: Option<Arc<LocalRecords>>,
+    upstream: Arc<impl Upstream + 'static>,
 ) -> ForwardHandler {
     ForwardHandler::new(
         upstream,
@@ -2079,7 +1879,7 @@ fn handler_with(
         Some(resolver),
         None, // stats
         None, // security — no pre-query gate in the way
-        local_records,
+        None, // local_records: the resolver carries the global table
         None, // ip_filter
         None, // allow_from: accept every source
         60,
@@ -2087,7 +1887,6 @@ fn handler_with(
         0.0,
         16,
     )
-    .with_dynamic_ttl_secs(dynamic_ttl)
 }
 
 fn net_name_request(qname: &str, record_type: RecordType) -> Request {
@@ -2115,32 +1914,20 @@ async fn drive(handler: &ForwardHandler, request: &Request) -> CapturingHandler 
     sink
 }
 
-/// The fallback the handler uses when the boot path never called
-/// [`ForwardHandler::with_dynamic_ttl_secs`] must be the value the
-/// config documents. Drift makes warden answer with a TTL no config
-/// file mentions — invisible until an operator wonders why their name
-/// went stale.
-#[test]
-fn default_dynamic_ttl_matches_config_default() {
-    assert_eq!(
-        DEFAULT_DYNAMIC_TTL_SECS,
-        crate::config::settings::LocalDnsConfig::default().dynamic_ttl_secs,
-    );
-}
-
 #[tokio::test]
 async fn network_name_exact_hit_answers_a_record() {
     let upstream = Arc::new(RecordingUpstream::default());
+    let mut config = config_with_network_name(
+        "desktop-1",
+        false,
+        Some(IpAddr::V4(Ipv4Addr::new(10, 10, 1, 50))),
+    );
+    // Deliberately NOT the default: a test asserting 30 would pass
+    // whether or not the TTL plumbing works at all.
+    config.local_dns.dynamic_ttl_secs = 77;
     let handler = handler_with_resolver(
-        resolver_with_network_name(
-            "desktop-1",
-            false,
-            Some(IpAddr::V4(Ipv4Addr::new(10, 10, 1, 50))),
-        ),
+        resolver_with_empty_operator_policy(&config),
         Arc::clone(&upstream),
-        // Deliberately NOT the default: a test asserting 30 would pass
-        // whether or not the TTL plumbing works at all.
-        77,
     );
 
     let sink = drive(&handler, &net_name_request("desktop-1", RecordType::A)).await;
@@ -2175,7 +1962,6 @@ async fn network_name_unknown_device_falls_through_to_nxdomain_path() {
             Some(IpAddr::V4(Ipv4Addr::new(10, 10, 1, 50))),
         ),
         Arc::clone(&upstream),
-        77,
     );
 
     let sink = drive(&handler, &net_name_request("not-a-device", RecordType::A)).await;
@@ -2198,7 +1984,6 @@ async fn network_name_configured_but_device_offline_answers_nxdomain() {
     let handler = handler_with_resolver(
         resolver_with_network_name("offline-box", false, None),
         Arc::clone(&upstream),
-        77,
     );
 
     let sink = drive(&handler, &net_name_request("offline-box", RecordType::A)).await;
@@ -2230,7 +2015,6 @@ async fn network_name_v6_pinned_device_a_query_falls_through() {
             ))),
         ),
         Arc::clone(&upstream),
-        77,
     );
 
     let sink = drive(&handler, &net_name_request("v6-only", RecordType::A)).await;
@@ -2261,7 +2045,6 @@ async fn network_name_wildcard_descendant_is_owned_by_the_qname() {
             Some(IpAddr::V4(Ipv4Addr::new(10, 10, 10, 10))),
         ),
         Arc::clone(&upstream),
-        77,
     );
 
     let sink = drive(&handler, &net_name_request("app.casamia", RecordType::A)).await;
@@ -2293,7 +2076,6 @@ async fn network_name_aaaa_query_answers_nodata_by_default() {
             Some(IpAddr::V4(Ipv4Addr::new(10, 10, 1, 50))),
         ),
         Arc::clone(&upstream),
-        77,
     );
 
     let sink = drive(&handler, &net_name_request("desktop-1", RecordType::AAAA)).await;
@@ -2319,27 +2101,16 @@ async fn network_name_aaaa_query_answers_nodata_by_default() {
 #[tokio::test]
 async fn network_name_aaaa_query_falls_through_when_nodata_disabled() {
     let upstream = Arc::new(RecordingUpstream::default());
-    let handler = ForwardHandler::new(
-        Arc::clone(&upstream) as Arc<dyn Upstream>,
-        Arc::new(FilterEngine::new()),
-        DnsCache::new(&crate::config::settings::CacheConfig::default()),
-        Some(resolver_with_network_name(
-            "desktop-1",
-            false,
-            Some(IpAddr::V4(Ipv4Addr::new(10, 10, 1, 50))),
-        )),
-        None,
-        None,
-        None,
-        None,
-        None,
-        60,
-        None,
-        0.0,
-        16,
-    )
-    .with_dynamic_ttl_secs(77)
-    .with_nodata_for_missing_types_network_name(false);
+    let mut config = config_with_network_name(
+        "desktop-1",
+        false,
+        Some(IpAddr::V4(Ipv4Addr::new(10, 10, 1, 50))),
+    );
+    config.local_dns.nodata_for_missing_types = false;
+    let handler = handler_with_resolver(
+        resolver_with_empty_operator_policy(&config),
+        Arc::clone(&upstream),
+    );
 
     let sink = drive(&handler, &net_name_request("desktop-1", RecordType::AAAA)).await;
 
@@ -2357,8 +2128,8 @@ async fn network_name_aaaa_query_falls_through_when_nodata_disabled() {
 /// after the static table misses.
 ///
 /// Unpinned, that claim is a comment — a refactor hoisting the branch
-/// above the `local_records` block would break it and stay green, since
-/// every other test here passes `local_records = None`. Only a test can
+/// above the global-table block would break it and stay green, since
+/// every other test here has an empty global table. Only a test can
 /// reach this state at all: the validator refuses a config where a
 /// device `network_name` collides with a `local_dns` record, so the
 /// ordering is defence in depth and this is the only way to exercise it.
@@ -2367,30 +2138,24 @@ async fn network_name_aaaa_query_falls_through_when_nodata_disabled() {
 /// assertion names which one replied rather than merely that someone did.
 #[tokio::test]
 async fn static_local_dns_record_wins_over_a_colliding_network_name() {
-    use crate::config::settings::{LocalDnsConfig, LocalDnsRecord, LocalDnsRecordType};
+    use crate::config::settings::{LocalDnsRecord, LocalDnsRecordType};
 
-    let static_table = LocalRecords::build(&LocalDnsConfig {
-        ttl_secs: 3600,
-        dynamic_ttl_secs: 30,
-        nodata_for_missing_types: true,
-        records: vec![LocalDnsRecord {
-            domain: "desktop-1".into(),
-            record_type: LocalDnsRecordType::A,
-            value: "192.0.2.1".into(),
-            match_subdomains: false,
-            ttl_secs: None,
-        }],
-    });
+    let mut config = config_with_network_name(
+        "desktop-1",
+        false,
+        Some(IpAddr::V4(Ipv4Addr::new(10, 10, 1, 50))),
+    );
+    config.local_dns.records = vec![LocalDnsRecord {
+        domain: "desktop-1".into(),
+        record_type: LocalDnsRecordType::A,
+        value: "192.0.2.1".into(),
+        match_subdomains: false,
+        ttl_secs: None,
+    }];
     let upstream = Arc::new(RecordingUpstream::default());
-    let handler = handler_with(
-        resolver_with_network_name(
-            "desktop-1",
-            false,
-            Some(IpAddr::V4(Ipv4Addr::new(10, 10, 1, 50))),
-        ),
+    let handler = handler_with_resolver(
+        resolver_with_empty_operator_policy(&config),
         Arc::clone(&upstream),
-        77,
-        Some(Arc::new(static_table)),
     );
 
     let sink = drive(&handler, &net_name_request("desktop-1", RecordType::A)).await;
@@ -4086,11 +3851,9 @@ async fn punycode_block_entry_blocks_the_query_with_security_off() {
     // Without the security layer the rules are the only gate: they must see
     // the `xn--` form the list holds, not hickory's Unicode rendering.
     let upstream = Arc::new(RecordingUpstream::default());
-    let handler = handler_with(
+    let handler = handler_with_resolver(
         resolver_with_pack_and_rewrite("||xn--mnchen-3ya.de^", vec![]),
         Arc::clone(&upstream),
-        60,
-        None,
     );
     let sink = drive(
         &handler,
@@ -4106,39 +3869,26 @@ async fn punycode_block_entry_blocks_the_query_with_security_off() {
     assert_eq!(sink.answers()[0].data, RData::A(A(Ipv4Addr::UNSPECIFIED)));
 }
 
-/// The daemon builds the global table even with no records, so a
-/// reload can swap the first one in. An empty table must answer exactly like
-/// no table, for every qtype the global probe handles (PTR included).
+/// A config without global records still gives the resolver a global table.
+/// It must let every query through, for every qtype the global probe handles
+/// (PTR included).
 #[tokio::test]
-async fn empty_global_local_table_behaves_like_none() {
-    use crate::config::settings::LocalDnsConfig;
-
-    let queries = [
+async fn an_empty_global_local_table_sends_every_query_upstream() {
+    let upstream = Arc::new(RecordingUpstream::default());
+    let handler = handler_with_resolver(permissive_test_resolver(), Arc::clone(&upstream));
+    for (before, (qname, qtype)) in [
         ("nas.example", RecordType::A),
         ("nas.example", RecordType::AAAA),
         ("nas.example", RecordType::MX),
         ("50.2.0.192.in-addr.arpa", RecordType::PTR),
-    ];
-    let mut outcomes = Vec::new();
-    for local in [
-        None,
-        Some(Arc::new(LocalRecords::build(&LocalDnsConfig::default()))),
-    ] {
-        let upstream = Arc::new(RecordingUpstream::default());
-        let handler = handler_with(permissive_test_resolver(), Arc::clone(&upstream), 30, local);
-        let mut seen = Vec::new();
-        for (qname, qtype) in queries {
-            let sink = drive(&handler, &net_name_request(qname, qtype)).await;
-            seen.push((sink.rcode(), sink.answers(), upstream.calls()));
-        }
-        outcomes.push(seen);
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sink = drive(&handler, &net_name_request(qname, qtype)).await;
+        assert_eq!(sink.rcode(), Some(ResponseCode::NoError), "{qname} {qtype}");
+        assert_eq!(upstream.calls(), before + 1, "{qname} {qtype}");
     }
-    assert_eq!(outcomes[0], outcomes[1]);
-    assert_eq!(
-        outcomes[1].last().map(|(_, _, calls)| *calls),
-        Some(queries.len()),
-        "every query must reach the upstream"
-    );
 }
 
 /// Keeps every lookup waiting until the test adds permits to `gate`.
@@ -4184,6 +3934,44 @@ impl Upstream for GatedUpstream {
             authority: Vec::new(),
         })
     }
+}
+
+/// Every reload replaces the resolver map, and a query can wait on the upstream
+/// for seconds. It may keep its profile in that time, but not the whole map.
+#[tokio::test]
+async fn a_query_that_waits_on_the_upstream_lets_go_of_the_resolver_map() {
+    let config = config_with_network_name("lab-host", false, None);
+    let rules = empty_operator_policy(&config);
+    let resolver = Arc::new(ProfileResolver::build_with_operator_rules(
+        &config,
+        Arc::clone(&rules),
+    ));
+    let upstream = GatedUpstream::new();
+    let handler = handler_with_resolver(Arc::clone(&resolver), Arc::new(upstream.clone()));
+    let request = net_name_request("slow.example", RecordType::A);
+
+    let reload = async {
+        while upstream.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        resolver.swap_with_operator_rules_and_policy_identity(
+            &config,
+            empty_operator_policy(&config),
+            resolver.active_policy_identity(),
+        );
+        let holders = Arc::strong_count(&rules);
+        upstream.gate.add_permits(1);
+        holders
+    };
+    let (sink, holders) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(drive(&handler, &request), reload)
+    })
+    .await
+    .expect("the query must reach the upstream and come back");
+
+    assert_eq!(sink.rcode(), Some(ResponseCode::NoError));
+    // The old map holds these rules too, itself and through each profile.
+    assert_eq!(holders, 2, "only this test and the profile of the query");
 }
 
 fn handler_with_load(
@@ -4489,6 +4277,34 @@ async fn a_cname_blocked_answer_is_recorded_once_as_blocked() {
     );
 }
 
+/// An operator deny is the operator's block. A blocklist that also holds the
+/// name must not get the count, or the top-lists panel credits the wrong source.
+#[tokio::test]
+async fn a_custom_list_deny_is_not_counted_for_a_blocklist_that_holds_the_name() {
+    for (pack, counted) in [("", 1), ("ads.example", 0)] {
+        let domains = [CompactString::new("ads.example")].into_iter().collect();
+        let filter = Arc::new(FilterEngine::with_domains(domains));
+        filter.fixture_subscribe("demo", 1);
+        let mut handler = operator_rules_handler_with_rewrite_and_filter(
+            Arc::new(FixedResponseUpstream::new(vec![], ResponseCode::NoError)),
+            DnsCache::new(&cache_test_config()),
+            pack,
+            filter,
+        );
+        let recording = Recording::attach(&mut handler);
+        recording.stats.list_blocked.entry(0).or_default();
+
+        query_handler(&handler, "ads.example", RecordType::A).await;
+        recording.assert_one("BLOCKED", 1, 0).await;
+        let count = recording.stats.list_blocked.get(&0).unwrap();
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::Relaxed),
+            counted,
+            "Custom List {pack:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_ip_blocked_answer_is_recorded_once_as_blocked() {
     let load = Arc::new(QueryLoad::new(4));
@@ -4508,6 +4324,83 @@ async fn an_ip_blocked_answer_is_recorded_once_as_blocked() {
         RData::A(A(Ipv4Addr::UNSPECIFIED))
     );
     recording.assert_one("BLOCKED", 1, 0).await;
+}
+
+#[test]
+fn outage_reports_count_suppressed_repeats_and_leave_other_errors_visible() {
+    let mut log = OutageLog::new();
+    assert_eq!(log.report(&DnsError::AllUpstreamsFailed), Some(0));
+    for _ in 0..100 {
+        assert_eq!(log.report(&DnsError::CircuitBreakerOpen), None);
+    }
+    for _ in 0..2 {
+        assert_eq!(log.report(&DnsError::ServerError("send".into())), Some(0));
+        assert_eq!(
+            log.report(&DnsError::UpstreamRequestFailed("other".into())),
+            Some(0)
+        );
+    }
+    log.origin -= std::time::Duration::from_secs(OutageLog::WINDOW_SECS);
+    assert_eq!(log.report(&DnsError::AllUpstreamsFailed), Some(100));
+    assert_eq!(log.report(&DnsError::AllUpstreamsFailed), None);
+    log.origin -= std::time::Duration::from_secs(OutageLog::WINDOW_SECS);
+    assert_eq!(log.report(&DnsError::AllUpstreamsFailed), Some(1));
+}
+
+struct ExhaustedUpstream;
+
+#[async_trait::async_trait]
+impl Upstream for ExhaustedUpstream {
+    async fn lookup(
+        &self,
+        _name: &Name,
+        _record_type: RecordType,
+        _ecs: Option<crate::dns::edns::EdnsClientSubnet>,
+    ) -> Result<crate::upstream::UpstreamResponse, DnsError> {
+        Err(DnsError::AllUpstreamsFailed)
+    }
+}
+
+#[tokio::test]
+async fn an_outage_reports_once_but_every_query_gets_its_reply_and_count() {
+    let cache = stale_cache("stale.example", a_record("stale.example.", 60)).await;
+    let load = Arc::new(QueryLoad::new(4));
+    let mut handler = handler_with_load(Arc::new(ExhaustedUpstream), cache, &load);
+    let stats = Arc::new(StatsEngine::new(
+        &crate::config::settings::TrackingConfig::default(),
+    ));
+    handler.stats = Some(Arc::clone(&stats));
+
+    crate::common::log_capture::arm_log_capture();
+    let stale = query_handler(&handler, "stale.example", RecordType::A).await;
+    assert_eq!(stale.answer_count(), 1);
+    let request = net_name_request("down.example", RecordType::A);
+    for _ in 0..100 {
+        let sink = CapturingHandler::new();
+        handler
+            .handle_request::<_, hickory_net::runtime::TokioTime>(&request, sink.clone())
+            .await;
+        assert_eq!(sink.rcode(), Some(ResponseCode::ServFail));
+    }
+    let events = crate::common::log_capture::take_log_capture();
+    assert!(events.iter().any(|(level, message)| {
+        *level == tracing::Level::WARN && message.contains("serving stale cache")
+    }));
+    let errors: Vec<_> = events
+        .iter()
+        .filter(|(level, _)| *level == tracing::Level::ERROR)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].1.contains("all upstreams failed"));
+    assert_eq!(stats.global.total_queries.load(Ordering::Relaxed), 101);
+    assert_eq!(stats.global.total_failed.load(Ordering::Relaxed), 100);
+    assert_eq!(
+        handler
+            .upstream_failure_log
+            .suppressed
+            .load(Ordering::Relaxed),
+        99
+    );
 }
 
 #[tokio::test]

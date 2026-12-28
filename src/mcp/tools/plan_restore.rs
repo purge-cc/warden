@@ -468,7 +468,7 @@ mod tests {
         let refused = restore(&node, &auto, &request_id).await.unwrap_err();
         assert_eq!(code(&refused), "invalid_request", "{}", text(&refused));
         // A restore cannot put a device on its own profile.
-        let hint = "put that device on its own profile";
+        let hint = "Offer a separate Custom List";
         let shown = text(&refused);
         assert!(
             shown.contains(DEFAULT_STRICTER) && !shown.contains(hint),

@@ -85,6 +85,8 @@ impl VerifiedPolicyCandidate {
 pub(crate) struct PolicyCandidateRuntime {
     admission: crate::filter::operator_rules::CompileAdmission,
     committed: Mutex<Option<Arc<VerifiedPolicyCandidate>>>,
+    #[cfg(feature = "cluster")]
+    secondary: Mutex<Option<Arc<crate::lists::manager::PreparedSecondary>>>,
 }
 
 impl PolicyCandidateRuntime {
@@ -92,6 +94,8 @@ impl PolicyCandidateRuntime {
         Self {
             admission,
             committed: Mutex::new(None),
+            #[cfg(feature = "cluster")]
+            secondary: Mutex::new(None),
         }
     }
 
@@ -109,6 +113,59 @@ impl PolicyCandidateRuntime {
             pack_bodies,
             &self.admission,
         )
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn take_secondary(
+        &self,
+        generation: &str,
+    ) -> Option<Arc<crate::lists::manager::PreparedSecondary>> {
+        self.secondary
+            .lock()
+            .ok()?
+            .take_if(|candidate| candidate.generation() == generation)
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn discard_secondary(&self, generation: &str) {
+        if let Some(old) = self.take_secondary(generation) {
+            tokio::task::spawn_blocking(move || drop(old));
+        }
+    }
+
+    // One consumer, with a bound on retention even if reload is rejected
+    // before list preparation. An old timer cannot clear a newer candidate.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn stage_secondary(
+        self: &Arc<Self>,
+        candidate: crate::lists::manager::PreparedSecondary,
+        ttl: std::time::Duration,
+    ) {
+        let candidate = Arc::new(candidate);
+        let expected = Arc::downgrade(&candidate);
+        let Ok(mut slot) = self.secondary.lock() else {
+            return;
+        };
+        let old = slot.replace(candidate);
+        drop(slot);
+        if let Some(old) = old {
+            tokio::task::spawn_blocking(move || drop(old));
+        }
+        let runtime = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            let Some(runtime) = runtime.upgrade() else {
+                return;
+            };
+            let Ok(mut slot) = runtime.secondary.lock() else {
+                return;
+            };
+            let expired = slot.take_if(|item| expected.ptr_eq(&Arc::downgrade(item)));
+            drop(slot);
+            if let Some(expired) = expired {
+                tokio::task::spawn_blocking(move || drop(expired));
+            }
+        });
     }
 
     pub(crate) fn remember_candidate(
@@ -3542,6 +3599,53 @@ lists = {}
         );
     }
 
+    /// Serial requests, not simultaneous ones: both are made from the same
+    /// revision, then the first is applied before the second is sent.
+    #[test]
+    fn a_stale_add_leaves_the_edit_that_was_applied_first() {
+        for (case, after) in [
+            ("remove", "# keep\n||kept.example^\n"),
+            (
+                "add",
+                "# keep\n||gone.example^\n||kept.example^\n||first.example^\n",
+            ),
+        ] {
+            let (temp, service) = fixture();
+            apply(&service, &request(&service, "create", vec![create()]));
+            let pack = temp.path().join("packs/local.txt");
+            std::fs::write(&pack, "# keep\n||gone.example^\n||kept.example^\n").unwrap();
+            let add = |domain: &str| Operation::AddDomainRule {
+                id: "local".into(),
+                domain: domain.into(),
+                action: RuleAction::Deny,
+            };
+            let first = if case == "remove" {
+                let page = service
+                    .rules("local", PageRequest::default(), TransportLimits::IPC)
+                    .unwrap();
+                Operation::RemoveRule {
+                    id: "local".into(),
+                    row_ref: page.rows[1].row_ref.clone(),
+                }
+            } else {
+                add("first.example")
+            };
+            let first = request(&service, "first", vec![first]);
+            let stale = request(&service, "stale", vec![add("late.example")]);
+            assert_eq!(
+                first.expected_config_revision,
+                stale.expected_config_revision
+            );
+
+            apply(&service, &first);
+            let error = service
+                .apply_with_prepared(&actor(), &stale, TransportLimits::IPC, |_| {})
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::RevisionConflict, "{case}");
+            assert_eq!(std::fs::read_to_string(&pack).unwrap(), after, "{case}");
+        }
+    }
+
     #[test]
     fn remove_occurrence_keeps_other_direction_comments_and_duplicates() {
         let (temp, service) = fixture();
@@ -3570,6 +3674,279 @@ lists = {}
             std::fs::read_to_string(temp.path().join("packs/local.txt")).unwrap(),
             "# keep\n@@||ads.example^\n||ads.example^\n"
         );
+    }
+
+    /// The request is made while the tree is sound, and each link reaches the
+    /// same bytes, so the link is the only reason for the refusal.
+    #[test]
+    fn a_linked_pack_path_refuses_a_write_and_keeps_its_target() {
+        use std::os::unix::fs::symlink;
+
+        for case in ["symlink", "hard link", "packs outside", "packs inside"] {
+            let outside = tempfile::tempdir().unwrap();
+            let (temp, service) = fixture();
+            let add = |domain: &str| Operation::AddDomainRule {
+                id: "local".into(),
+                domain: domain.into(),
+                action: RuleAction::Deny,
+            };
+            apply(
+                &service,
+                &request(&service, "create", vec![create(), add("ads.example")]),
+            );
+            let write = request(&service, "add", vec![add("new.example")]);
+            let packs = temp.path().join("packs");
+            let pack = packs.join("local.txt");
+            let target = match case {
+                "symlink" => {
+                    let target = outside.path().join("local.txt");
+                    std::fs::rename(&pack, &target).unwrap();
+                    symlink(&target, &pack).unwrap();
+                    target
+                }
+                "hard link" => {
+                    let target = outside.path().join("local.txt");
+                    std::fs::hard_link(&pack, &target).unwrap();
+                    target
+                }
+                "packs outside" => {
+                    let target = outside.path().join("packs");
+                    std::fs::rename(&packs, &target).unwrap();
+                    symlink(&target, &packs).unwrap();
+                    target.join("local.txt")
+                }
+                _ => {
+                    let target = temp.path().join("actual-packs");
+                    std::fs::rename(&packs, &target).unwrap();
+                    symlink("actual-packs", &packs).unwrap();
+                    target.join("local.txt")
+                }
+            };
+            let error = service
+                .apply_with_prepared(&actor(), &write, TransportLimits::IPC, |_| {
+                    panic!("a refused write must not reach its intent")
+                })
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnsafePath, "{case}: {error:?}");
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                "||ads.example^\n",
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_writes_an_empty_pack_that_others_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (temp, service) = fixture();
+        apply(&service, &request(&service, "create", vec![create()]));
+        let packs = temp.path().join("packs");
+        let pack = packs.join("local.txt");
+        assert_eq!(std::fs::read_to_string(&pack).unwrap(), "");
+        for (path, mode) in [(&packs, 0o750), (&pack, 0o640)] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode,
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    /// The operator diffs these files: an add appends one line or nothing,
+    /// and whether the rule is there is a question about rules, not text.
+    #[test]
+    fn add_appends_one_line_unless_the_same_rule_is_there() {
+        let (temp, service) = fixture();
+        apply(&service, &request(&service, "create", vec![create()]));
+        let pack = temp.path().join("packs/local.txt");
+        let mut text = "# ||ads.example^ under review\n||Example.COM^\n   @@||CDN.Example.Com^\t\n"
+            .to_string();
+        std::fs::write(&pack, &text).unwrap();
+        let add = |domain: &str, action| {
+            vec![Operation::AddDomainRule {
+                id: "local".into(),
+                domain: domain.into(),
+                action,
+            }]
+        };
+        for (n, (domain, action, line)) in [
+            ("example.com", RuleAction::Deny, ""),
+            ("cdn.example.com", RuleAction::Allow, ""),
+            // The other direction is another rule, and a comment is no rule.
+            ("example.com", RuleAction::Allow, "@@||example.com^\n"),
+            ("ads.example", RuleAction::Deny, "||ads.example^\n"),
+            ("ads.example", RuleAction::Deny, ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let receipt = apply(
+                &service,
+                &request(&service, &format!("add-{n}"), add(domain, action)),
+            );
+            assert_eq!(receipt.changed, !line.is_empty(), "{n}: {domain}");
+            text.push_str(line);
+            assert_eq!(std::fs::read_to_string(&pack).unwrap(), text, "{n}");
+        }
+        for domain in ["evil.example\n@@||x.example", "evil.example^", ""] {
+            let bad = request(&service, "bad", add(domain, RuleAction::Deny));
+            assert_eq!(
+                service
+                    .apply_with_prepared(&actor(), &bad, TransportLimits::IPC, |_| {})
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidRule,
+                "{domain:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&pack).unwrap(), text, "{domain:?}");
+        }
+    }
+
+    #[test]
+    fn replace_rewrites_one_row_and_refuses_a_stale_reference() {
+        let (temp, service) = fixture();
+        apply(&service, &request(&service, "create", vec![create()]));
+        let pack = temp.path().join("packs/local.txt");
+        std::fs::write(
+            &pack,
+            "# ---- one ----\n@@||both.example^\n||both.example^\n\n# ---- two ----\n||ads.example^\n",
+        )
+        .unwrap();
+        let row_ref = |line: usize| {
+            service
+                .rules("local", PageRequest::default(), TransportLimits::IPC)
+                .unwrap()
+                .rows[line - 1]
+                .row_ref
+                .clone()
+        };
+        let replace = |row_ref: &str, rule: &str| {
+            vec![Operation::ReplaceRule {
+                id: "local".into(),
+                row_ref: row_ref.into(),
+                rule: rule.into(),
+            }]
+        };
+        let seen = row_ref(2);
+        apply(
+            &service,
+            &request(&service, "replace", replace(&seen, "@@||renamed.example^")),
+        );
+        let after = "# ---- one ----\n@@||renamed.example^\n||both.example^\n\n# ---- two ----\n||ads.example^\n";
+        assert_eq!(std::fs::read_to_string(&pack).unwrap(), after);
+
+        // The row as it was read before the change, a row past the end, and
+        // the deny line of the domain that line 2 allows.
+        let reference = |line: usize, raw: &str| {
+            format!(
+                "local:{}:{line}:{}",
+                plan::digest(after.as_bytes()),
+                plan::digest(raw.as_bytes())
+            )
+        };
+        let past_the_end = reference(9, "");
+        let other_direction = reference(2, "||renamed.example^\n");
+        let current = row_ref(2);
+        assert_eq!(current, reference(2, "@@||renamed.example^\n"));
+        for (reference, rule, code) in [
+            (&seen, "||late.example^", ErrorCode::RowConflict),
+            (&past_the_end, "||late.example^", ErrorCode::RowConflict),
+            (&other_direction, "||late.example^", ErrorCode::RowConflict),
+            (
+                &current,
+                "||a.example^\n@@||b.example^",
+                ErrorCode::InvalidRule,
+            ),
+            (&current, "", ErrorCode::InvalidRule),
+        ] {
+            let bad = request(&service, "bad", replace(reference, rule));
+            assert_eq!(
+                service
+                    .apply_with_prepared(&actor(), &bad, TransportLimits::IPC, |_| {})
+                    .unwrap_err()
+                    .code,
+                code,
+                "{reference} {rule:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&pack).unwrap(), after);
+        }
+
+        // The same rule in another case is no change, not a duplicate.
+        let same = request(&service, "same", replace(&current, "@@||Renamed.Example^"));
+        assert!(!apply(&service, &same).changed);
+        assert_eq!(std::fs::read_to_string(&pack).unwrap(), after);
+    }
+
+    /// A file over the cap fails the whole load, and every surface that could
+    /// repair it loads the config first, so no write may produce one.
+    #[test]
+    fn no_edit_leaves_a_pack_over_the_file_cap() {
+        let (temp, service) = fixture();
+        std::fs::create_dir(temp.path().join("packs")).unwrap();
+        let pack = temp.path().join("packs/local.txt");
+        std::fs::write(&pack, "||one.example^\n").unwrap();
+        std::fs::write(
+            temp.path().join("config.toml"),
+            CONFIG
+                .replacen(
+                    "schema_version = 5",
+                    "schema_version = 5\n[custom_list_limits]\nmax_file_bytes = 30",
+                    1,
+                )
+                .replace(
+                    "[profiles.household]",
+                    "[[custom_lists]]\nid = \"local\"\n\n[profiles.household]",
+                ),
+        )
+        .unwrap();
+        let add = |domain: &str| Operation::AddDomainRule {
+            id: "local".into(),
+            domain: domain.into(),
+            action: RuleAction::Deny,
+        };
+        apply(
+            &service,
+            &request(&service, "fits", vec![add("two.example")]),
+        );
+        let full = "||one.example^\n||two.example^\n";
+        assert_eq!(full.len(), 30);
+        assert_eq!(std::fs::read_to_string(&pack).unwrap(), full);
+
+        let row_ref = service
+            .rules("local", PageRequest::default(), TransportLimits::IPC)
+            .unwrap()
+            .rows[0]
+            .row_ref
+            .clone();
+        for operation in [
+            add("x.example"),
+            Operation::ReplaceRule {
+                id: "local".into(),
+                row_ref: row_ref.clone(),
+                rule: "||longer.example^".into(),
+            },
+        ] {
+            let error = service
+                .plan(
+                    &request(&service, "over", vec![operation]),
+                    TransportLimits::IPC,
+                )
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::BudgetExceeded, "{error:?}");
+            assert_eq!(error.message, "pack local exceeds max_file_bytes");
+        }
+        assert_eq!(std::fs::read_to_string(&pack).unwrap(), full);
+
+        // A full pack can still be made smaller.
+        let remove = Operation::RemoveRule {
+            id: "local".into(),
+            row_ref,
+        };
+        apply(&service, &request(&service, "shrink", vec![remove]));
+        assert_eq!(std::fs::read_to_string(&pack).unwrap(), "||two.example^\n");
     }
 
     #[test]

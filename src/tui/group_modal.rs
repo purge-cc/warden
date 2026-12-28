@@ -293,7 +293,7 @@ impl AddForm {
             .get(self.profile_idx)
             .cloned()
             .ok_or_else(|| "profile selection is out of range".to_string())?;
-        let priority = parse_priority(&self.priority_input)?;
+        let priority = modal_form::parse_priority(&self.priority_input)?;
         Ok(ResolvedForm {
             id: id_trim.to_string(),
             display_name: if display_trim.is_empty() {
@@ -318,16 +318,6 @@ pub struct ResolvedForm {
     pub devices: Vec<String>,
     pub profile: String,
     pub priority: i32,
-}
-
-/// Parse the operator's priority input. Empty → 0 (the schema default).
-fn parse_priority(input: &str) -> Result<i32, String> {
-    let t = input.trim();
-    if t.is_empty() {
-        return Ok(0);
-    }
-    t.parse::<i32>()
-        .map_err(|_| format!("priority must be an integer, got '{t}'"))
 }
 
 impl GroupModal {
@@ -408,10 +398,9 @@ impl GroupModal {
 // chosen here. That is the ecosystem rule's acceptance criterion, not an
 // aesthetic preference — teal is static, emerald is focus, and there is
 // exactly one implementation of that so the surfaces cannot drift apart.
-// Pinned by `no_hand_rolled_colour_in_this_module` below.
+// Pinned for every modal file by `tests/tui_modal_colour_coverage.rs`.
 
-use ratatui::layout::{Position, Rect};
-use ratatui::text::Line;
+use ratatui::layout::Rect;
 use ratatui::Frame;
 
 use crate::tui::modal_form::{self, Action, ActionKind, NoticeSpec, ProseRow, ValueKind};
@@ -467,36 +456,9 @@ pub fn render_inline_editor(f: &mut Frame, area: Rect, modal: &GroupModal) -> bo
     };
     let (title, desc) = band_text(form);
     let body_area = theme::filled_card(f.buffer_mut(), area, &title, desc, CardRole::History);
-    let (mut body, mut cursor) = form_body(form, body_area.width);
-    // The card supplies the paired bands; retain the modal's intentional
-    // breathing room before the first coloured section rule.
-    body.head = vec![Line::default()];
-    if body.scrollable
-        && modal_form::will_scroll(
-            body_area.height as usize,
-            body.head.len(),
-            body.fields.len(),
-            body.tail.len(),
-        )
-    {
-        (body, cursor) = form_body(form, body_area.width.saturating_sub(1));
-        body.head = vec![Line::default()];
-    }
-    let view = modal_form::render_scroll_body(f, body_area, &body);
-    if let Some((row, caret)) = cursor {
-        if row >= view.offset && row < view.offset + view.view_h {
-            let position = Position {
-                x: body_area
-                    .x
-                    .saturating_add(modal_form::VALUE_COL as u16 + caret),
-                y: body_area
-                    .y
-                    .saturating_add((view.head_h + row - view.offset) as u16),
-            };
-            if position.x < body_area.right() && position.y < body_area.bottom() {
-                f.set_cursor_position(position);
-            }
-        }
+    let render = modal_form::render_inline_form(f, body_area, |w| form_body(form, w));
+    if let Some((row, caret)) = render.cursor {
+        render.place_cursor(f, row, modal_form::VALUE_COL as u16 + caret);
     }
     true
 }
@@ -782,6 +744,7 @@ fn outcome_notice(outcome: &SubmitOutcome) -> NoticeSpec {
 mod tests {
     use super::*;
     use crate::config::schema::Id;
+    use crate::tui::modal_form::inline_form_checks::{column_symbols, draw_inline, save_column};
 
     fn mk_group(id: &str) -> Group {
         Group {
@@ -1300,22 +1263,122 @@ mod tests {
         );
     }
 
+    // ── Inline form: the cursor cell and the scrollbar column ─────────────
+    //
+    // The page hands the form the detail column: its x, y, width, height
+    // for a terminal 108 or 160 columns wide, at 40 rows (the whole form
+    // fits) and at the 24-row minimum (it scrolls).
+
+    fn add_modal() -> GroupModal {
+        GroupModal::open_add(vec!["default".into(), "kids".into()], 0)
+    }
+
     #[test]
-    fn no_hand_rolled_colour_in_this_module() {
-        // The ecosystem colour rule as a test rather than a claim in a
-        // commit message. A surface that reaches for the theme directly is
-        // a surface that will drift from the other twelve. Needles are
-        // split so this assertion cannot match itself.
-        let src = include_str!("group_modal.rs");
-        for needle in [
-            concat!("Style::default()", ".fg("),
-            concat!("Color", "::Rgb("),
-            concat!("T", ".brand_red"),
+    fn inline_form_that_fits_sets_the_cursor_and_draws_no_scrollbar() {
+        // Per terminal: the cursor after "phones" in the id field, the symbols
+        // of the last body column (the section rules reach it, no bar), the
+        // column where `Save` starts, and the cursor in a priority value longer
+        // than its cell.
+        let mut got = Vec::new();
+        for (term, area, bar_x, rows, save_y) in [
+            ((108, 40), (44, 6, 64, 33), 105, 9..38, 37),
+            ((160, 40), (66, 6, 94, 33), 157, 9..38, 37),
         ] {
-            assert!(
-                !src.contains(needle),
-                "{needle} in group_modal.rs — the colour belongs in modal_form"
-            );
+            let mut modal = add_modal();
+            modal.form_mut().unwrap().id = "phones".into(); // focus is on Id on Add
+            let (buf, cursor) =
+                draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+            let column = column_symbols(&buf, bar_x, rows.start, rows.end);
+            let save = save_column(&buf, save_y);
+            let form = modal.form_mut().unwrap();
+            form.focused = FormField::Priority;
+            form.priority_input = "9".repeat(80);
+            let (_, long) =
+                draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+            got.push((term, cursor, column, save, long));
+        }
+        assert_eq!(
+            got,
+            [
+                (
+                    (108, 40),
+                    Some((72, 12)),
+                    " ─    ─   ─                  ".to_string(),
+                    101,
+                    Some((105, 22))
+                ),
+                (
+                    (160, 40),
+                    Some((94, 12)),
+                    " ─    ─   ─                  ".to_string(),
+                    153,
+                    Some((157, 22))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_form_that_scrolls_sets_the_cursor_and_draws_the_scrollbar() {
+        // Per terminal: the cursor after "7" in the priority field (only
+        // visible once scrolled), the symbols of the last body column (one
+        // empty head row, the bar over the field rows, the tail rows: nothing
+        // else is drawn there), the column where `Save` starts (the rows are
+        // built one column narrower than when the form fits), and the cursor in
+        // a priority value longer than its cell (it stops one cell earlier than
+        // when the form fits).
+        let mut got = Vec::new();
+        for (term, area, bar_x, rows, save_y) in [
+            ((108, 24), (44, 3, 64, 20), 105, 6..22, 21),
+            ((160, 24), (66, 3, 94, 20), 157, 6..22, 21),
+        ] {
+            let mut modal = add_modal();
+            let form = modal.form_mut().unwrap();
+            form.focused = FormField::Priority;
+            form.priority_input = "7".into();
+            let (buf, cursor) =
+                draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+            let column = column_symbols(&buf, bar_x, rows.start, rows.end);
+            let save = save_column(&buf, save_y);
+            modal.form_mut().unwrap().priority_input = "9".repeat(80);
+            let (_, long) =
+                draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+            got.push((term, cursor, column, save, long));
+        }
+        assert_eq!(
+            got,
+            [
+                (
+                    (108, 24),
+                    Some((67, 16)),
+                    " │││███████     ".to_string(),
+                    100,
+                    Some((104, 16))
+                ),
+                (
+                    (160, 24),
+                    Some((89, 16)),
+                    " │││███████     ".to_string(),
+                    152,
+                    Some((156, 16))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_form_on_a_selector_sets_no_cursor() {
+        for (term, area) in [
+            ((108, 40), (44, 6, 64, 33)),
+            ((160, 40), (66, 6, 94, 33)),
+            ((108, 24), (44, 3, 64, 20)),
+            ((160, 24), (66, 3, 94, 20)),
+        ] {
+            let mut modal = add_modal();
+            modal.form_mut().unwrap().focused = FormField::Profile;
+            let (_, cursor) =
+                draw_inline(term, area, |f, rect| render_inline_editor(f, rect, &modal));
+            assert_eq!(cursor, None, "{term:?}: a selector has no text cursor");
         }
     }
 

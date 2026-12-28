@@ -795,10 +795,61 @@ impl CorpusStore {
 
     fn publish_manifest(&self, manifest: &CorpusManifest, persisted: bool) -> anyhow::Result<()> {
         manifest.validate()?;
-        let _guard = self.write_lock()?;
+        let guard = self.write_lock()?;
         for object in manifest.objects() {
             self.verified_object(object)?;
         }
+        self.publish_verified(manifest, persisted, guard)
+    }
+
+    /// Prepare a complete local generation in one verification pass. On a
+    /// miss, leave the pointer alone and release the lock before any download.
+    pub(crate) fn prepare_cached(
+        &self,
+        manifest: &CorpusManifest,
+    ) -> anyhow::Result<Vec<ObjectRef>> {
+        manifest.validate()?;
+        let mut objects = BTreeMap::new();
+        for object in manifest.objects() {
+            if let Some(previous) = objects.insert(&object.sha256, object) {
+                ensure!(previous == object, "CorpusConflictingObjectSize");
+            }
+        }
+        // A missing file rules out immediate publication. In that case
+        // hash the remaining objects outside the directory lock, as the
+        // complete set must be checked under lock after transfer anyway.
+        let mut missing = Vec::new();
+        objects.retain(|_, object| {
+            if self.open_object(&object.sha256).is_ok() {
+                true
+            } else {
+                missing.push((*object).clone());
+                false
+            }
+        });
+        let mut guard = if missing.is_empty() {
+            Some(self.write_lock()?)
+        } else {
+            None
+        };
+        for object in objects.into_values() {
+            if !self.has_object(object) {
+                guard = None;
+                missing.push(object.clone());
+            }
+        }
+        if let Some(guard) = guard {
+            self.publish_verified(manifest, false, guard)?;
+        }
+        Ok(missing)
+    }
+
+    fn publish_verified(
+        &self,
+        manifest: &CorpusManifest,
+        persisted: bool,
+        _guard: DirectoryLock,
+    ) -> anyhow::Result<()> {
         let path = self.root.join("manifests").join(&manifest.generation);
         if !path.try_exists()? {
             ensure!(

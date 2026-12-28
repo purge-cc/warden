@@ -53,7 +53,7 @@
 use std::cmp::Ordering;
 use std::net::IpAddr;
 
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
@@ -68,7 +68,7 @@ use crate::cli::commands::local_dns::LocalRecordScope;
 use crate::cli::commands::local_dns::LOCAL_RECORDS_TAB_EMPTY_GLOBAL;
 use crate::config::audit::AuditRecord;
 use crate::config::loader::LoadedConfig;
-use crate::config::settings::{LocalDnsRecord, LocalDnsRecordType};
+use crate::config::settings::LocalDnsRecord;
 use crate::tui::app::{App, Leaf, LocalDnsAuditView};
 use crate::tui::detail_panel;
 use crate::tui::local_dns_modal;
@@ -138,7 +138,7 @@ pub fn display_row_key(row: &LocalDnsDisplayRow) -> Option<(String, String, Stri
         LocalDnsDisplayRow::Record { scope, record } => Some((
             scope_key(scope),
             record.domain.to_ascii_lowercase(),
-            record_type_to_str(record.record_type).to_string(),
+            record.record_type.as_str().to_string(),
         )),
     }
 }
@@ -164,7 +164,7 @@ pub fn row_key(row: &LocalDnsRow) -> Option<(String, String, String)> {
         LocalDnsRow::Record { scope, record } => Some((
             scope_key(scope),
             record.domain.to_ascii_lowercase(),
-            record_type_to_str(record.record_type).to_string(),
+            record.record_type.as_str().to_string(),
         )),
     }
 }
@@ -251,13 +251,15 @@ fn compare_display_rows(
             .domain
             .to_ascii_lowercase()
             .cmp(&right_record.domain.to_ascii_lowercase()),
-        1 => record_type_to_str(left_record.record_type)
-            .cmp(record_type_to_str(right_record.record_type)),
+        1 => left_record
+            .record_type
+            .as_str()
+            .cmp(right_record.record_type.as_str()),
         2 => ip_or_text_order(&left_record.value, &right_record.value, sort.descending),
         3 => left_record
             .match_subdomains
             .cmp(&right_record.match_subdomains),
-        4 => optional_order(left_record.ttl_secs, right_record.ttl_secs, sort.descending),
+        4 => mouse::optional_order(left_record.ttl_secs, right_record.ttl_secs, sort.descending),
         5 => hits_for(hits, &scope_key(left_scope), &left_record.domain).cmp(&hits_for(
             hits,
             &scope_key(right_scope),
@@ -297,22 +299,6 @@ fn display_record(row: &LocalDnsDisplayRow) -> Option<(&LocalRecordScope, &Local
     match row {
         LocalDnsDisplayRow::Record { scope, record } => Some((scope, record)),
         LocalDnsDisplayRow::Header(_) => None,
-    }
-}
-
-fn optional_order<T: Ord>(left: Option<T>, right: Option<T>, descending: bool) -> Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) => {
-            let order = left.cmp(&right);
-            if descending {
-                order.reverse()
-            } else {
-                order
-            }
-        }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
     }
 }
 
@@ -371,7 +357,13 @@ pub fn index_of_display_key(
 
 pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     if app.loaded_config.is_none() {
-        render_no_config(f, area);
+        super::render_no_config(
+            f,
+            area,
+            "LOCAL DNS",
+            "Configuration Unavailable",
+            CardRole::Analytics,
+        );
         return;
     }
 
@@ -401,7 +393,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let cols = (area.width >= NARROW_THRESHOLD).then(|| split_list_detail(area));
+    let cols = (area.width >= NARROW_THRESHOLD).then(|| detail_panel::split(area));
     let list_area = cols.as_ref().map(|cols| cols[0]).unwrap_or(area);
 
     if rows.is_empty() {
@@ -469,10 +461,10 @@ fn render_records_table(
         CardRole::Analytics,
     );
     let constraints = record_constraints();
-    let columns = solved_columns(body, &constraints);
+    let columns = crate::tui::ui::table_column_rects(body, &constraints, COLUMN_SPACING, 0);
     let sort = app.mouse.sort(Leaf::LocalDns);
     let header = Row::new(HEADERS.iter().enumerate().map(|(index, label)| {
-        Cell::from(sort_header(label, index, sort)).style(theme::table_heading_style(
+        Cell::from(mouse::sort_label(label, index, sort)).style(theme::table_heading_style(
             sort.is_some_and(|order| order.column == index),
         ))
     }))
@@ -528,24 +520,6 @@ fn record_constraints() -> [Constraint; HEADERS.len()] {
     ]
 }
 
-fn solved_columns(area: Rect, constraints: &[Constraint]) -> Vec<Rect> {
-    Layout::horizontal(constraints.iter().copied())
-        .flex(Flex::Start)
-        .spacing(COLUMN_SPACING)
-        .split(Rect::new(0, 0, area.width, 1))
-        .iter()
-        .map(|column| Rect::new(area.x + column.x, area.y, column.width, 1))
-        .collect()
-}
-
-fn sort_header(label: &str, index: usize, sort: Option<SortOrder>) -> String {
-    match sort.filter(|sort| sort.column == index) {
-        Some(sort) if sort.descending => format!("{label} ▼"),
-        Some(_) => format!("{label} ▲"),
-        None => label.to_string(),
-    }
-}
-
 /// A group divider, styled like the Devices one: em-dash rule, muted,
 /// italic — visually not a row you can land on, which is what it is.
 fn render_group_header_row<'a>(label: &str, width: u16) -> Row<'a> {
@@ -598,7 +572,7 @@ fn render_record_row<'a>(
     };
     Row::new(vec![
         Cell::from(r.domain.clone()),
-        Cell::from(record_type_to_str(r.record_type)),
+        Cell::from(r.record_type.as_str()),
         Cell::from(r.value.clone()),
         subdomain_label,
         ttl,
@@ -615,23 +589,6 @@ fn render_empty_state(f: &mut Frame, area: Rect, msg: &str) {
         )),
     ];
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
-}
-
-fn render_no_config(f: &mut Frame, area: Rect) {
-    let content = theme::filled_card(
-        f.buffer_mut(),
-        area,
-        "LOCAL DNS",
-        "Configuration Unavailable",
-        CardRole::Analytics,
-    );
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            "  could not load config — fix it and press r to retry",
-            Style::default().fg(T.text_muted),
-        )),
-        content,
-    );
 }
 
 fn render_detail_card(f: &mut Frame, area: Rect, app: &App, rows: &[LocalDnsDisplayRow]) {
@@ -689,7 +646,7 @@ fn render_detail_content(
         ));
         lines.push(modal_form::value_row(
             "type",
-            record_type_to_str(record.record_type),
+            record.record_type.as_str(),
             false,
             ValueKind::Healthy,
             None,
@@ -765,20 +722,6 @@ fn render_detail_content(
     detail_panel::render(f, content, app, Leaf::LocalDns, &key, lines);
 }
 
-fn split_list_detail(area: Rect) -> [Rect; 2] {
-    let list_width = ((u32::from(area.width) * 42) / 100) as u16;
-    let overlap = u16::from(list_width > 0 && area.width > 0);
-    [
-        Rect::new(area.x, area.y, list_width, area.height),
-        Rect::new(
-            area.x + list_width.saturating_sub(overlap),
-            area.y,
-            area.width.saturating_sub(list_width) + overlap,
-            area.height,
-        ),
-    ]
-}
-
 /// Render the audit-history side-card. The card always shows the loaded
 /// `LocalDnsAuditView` regardless of whether the focused row still
 /// matches — keeping the panel stable lets the operator scroll the
@@ -832,11 +775,7 @@ fn render_audit_content(
                 CardRole::Summary,
             ));
             lines.push(kv_str("Domain", rec.domain.as_str(), T.text_primary));
-            lines.push(kv_str(
-                "Type",
-                record_type_to_str(rec.record_type),
-                T.text_primary,
-            ));
+            lines.push(kv_str("Type", rec.record_type.as_str(), T.text_primary));
             lines.push(kv_str("Value", rec.value.as_str(), T.text_primary));
             lines.push(kv_str(
                 "Subdomain",
@@ -1038,17 +977,10 @@ fn kv_str(label: &'static str, value: &str, color: Color) -> Line<'static> {
     )
 }
 
-fn record_type_to_str(rt: LocalDnsRecordType) -> &'static str {
-    match rt {
-        LocalDnsRecordType::A => "A",
-        LocalDnsRecordType::AAAA => "AAAA",
-        LocalDnsRecordType::CNAME => "CNAME",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::settings::LocalDnsRecordType;
     use crate::tui::app::App;
 
     /// Build a row vector from owned records without a `LoadedConfig`.
@@ -1147,13 +1079,6 @@ mod tests {
     // and is rewritten rather than dropped.
 
     #[test]
-    fn t3_record_type_to_str_covers_all_variants() {
-        assert_eq!(record_type_to_str(LocalDnsRecordType::A), "A");
-        assert_eq!(record_type_to_str(LocalDnsRecordType::AAAA), "AAAA");
-        assert_eq!(record_type_to_str(LocalDnsRecordType::CNAME), "CNAME");
-    }
-
-    #[test]
     fn t3_render_empty_state_does_not_panic_on_zero_height() {
         // ratatui rejects zero-height areas internally, so we use a
         // 1×1 minimum which still exercises the render code path.
@@ -1176,7 +1101,13 @@ mod tests {
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| {
             let area = Rect::new(0, 0, 60, 6);
-            render_no_config(f, area);
+            crate::tui::tabs::render_no_config(
+                f,
+                area,
+                "LOCAL DNS",
+                "Configuration Unavailable",
+                CardRole::Analytics,
+            );
         })
         .unwrap();
         let buffer = term.backend().buffer().clone();
@@ -1762,7 +1693,8 @@ local_records = [{ domain = "one.kids", type = "A", value = "10.0.0.1" }]
     #[test]
     fn solved_record_headers_have_exact_click_gutters() {
         let body = Rect::new(3, 6, 100, 1);
-        let columns = solved_columns(body, &record_constraints());
+        let columns =
+            crate::tui::ui::table_column_rects(body, &record_constraints(), COLUMN_SPACING, 0);
         assert_eq!(columns.first().unwrap().x, body.x);
         assert!(columns.last().unwrap().right() <= body.right());
         assert!(columns

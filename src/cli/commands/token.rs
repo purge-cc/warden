@@ -1323,8 +1323,7 @@ display_name = "Default"
                 "{name} uses the normal loader inside its guarded region"
             );
             assert!(
-                !guarded.contains("atomic_write_and_validate")
-                    && !guarded.contains("toml_write::edit_document"),
+                !guarded.contains("atomic_write_and_validate"),
                 "{name} uses a retired path-based writer inside its guarded region"
             );
         }

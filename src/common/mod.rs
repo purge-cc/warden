@@ -6,5 +6,6 @@
 //! next to their consumer.
 
 pub mod domain;
+pub mod hash;
 #[cfg(test)]
 pub(crate) mod log_capture;

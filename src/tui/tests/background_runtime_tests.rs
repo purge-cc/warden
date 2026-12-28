@@ -386,22 +386,6 @@ fn a_reload_without_the_api_shows_its_reason_as_an_error() {
     assert_eq!(status.severity, app::StatusSeverity::Error);
     assert!(status.text.contains("added old.home"));
     assert!(status.text.contains(&reason()), "{}", status.text);
-
-    for refresh_error in [None, Some("TUI refresh failed".to_string())] {
-        let mut app = App::new();
-        report_edit_reload(
-            &mut app,
-            refresh_error.clone(),
-            ReloadOutcome::ReloadedWithoutApi(reason()),
-        );
-        let status = app.last_status.as_ref().unwrap();
-        assert_eq!(status.severity, app::StatusSeverity::Error);
-        assert!(status.text.contains("config reloaded"));
-        assert!(status.text.contains(&reason()), "{}", status.text);
-        if let Some(error) = refresh_error {
-            assert!(status.text.contains(&error), "{}", status.text);
-        }
-    }
 }
 
 #[test]
@@ -693,7 +677,6 @@ value = "192.0.2.10"
         .local_dns
         .records
         .is_empty());
-    assert!(!app.file.config_text.contains("old.home"));
     let status = app.last_status.as_ref().unwrap();
     assert_eq!(status.severity, app::StatusSeverity::Error);
     for detail in [

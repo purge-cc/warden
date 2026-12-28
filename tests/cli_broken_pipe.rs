@@ -15,14 +15,20 @@ fn closed_stdout_exits_141_without_panic_text() {
     // warning, so its only output is the stdout write under test.
     // `completion` writes through clap_complete, whose own panic text
     // the hook does not match: it must reach stdout through `print!`.
-    for args in [&["config", "render-default"][..], &["completion", "bash"]] {
-        let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = offline_config(dir.path());
+    for args in [
+        &["config", "render-default"][..],
+        &["completion", "bash"],
+        &["status"],
+        &["status", "--json"],
+    ] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
 
         let out = Command::new(env!("CARGO_BIN_EXE_warden"))
             .arg("--config")
-            .arg(dir.path().join("absent.toml"))
+            .arg(&config)
             .args(args)
             .stdin(Stdio::null())
             .stdout(writer)
@@ -37,12 +43,8 @@ fn closed_stdout_exits_141_without_panic_text() {
     }
 }
 
-/// `custom-list export` writes the pack bytes with `write_all`, not
-/// `println!`: its EPIPE is an error value that the panic hook never sees.
-#[test]
-fn custom_list_export_into_closed_stdout_exits_141() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("valid.toml");
+fn offline_config(dir: &Path) -> std::path::PathBuf {
+    let config = dir.join("valid.toml");
     std::fs::write(
         &config,
         "schema_version = 5\n\n[server]\nlisten = \"127.0.0.1:15353\"\n\
@@ -50,6 +52,15 @@ fn custom_list_export_into_closed_stdout_exits_141() {
          [profiles.default]\ndisplay_name = \"Default\"\ntags = [\"uncategorized\"]\n\n[upstream]\nservers = [\"192.0.2.1:53\"]\n",
     )
     .unwrap();
+    config
+}
+
+/// `custom-list export` writes the pack bytes with `write_all`, not
+/// `println!`: its EPIPE is an error value that the panic hook never sees.
+#[test]
+fn custom_list_export_into_closed_stdout_exits_141() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = offline_config(dir.path());
     // No daemon acknowledges the offline commits, so 5 (pending) is expected.
     for args in [
         &["create", "mine"][..],

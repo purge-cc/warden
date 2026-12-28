@@ -262,7 +262,7 @@ mod tests {
     }
 
     fn nsec3_rr(opt_out: bool, iters: u16, next: Vec<u8>, types: &[RecordType]) -> NSEC3 {
-        NSEC3::new(
+        NSEC3::try_new(
             Nsec3HashAlgorithm::SHA1,
             opt_out,
             iters,
@@ -270,6 +270,7 @@ mod tests {
             next,
             types.iter().copied(),
         )
+        .unwrap()
     }
 
     fn nsec3_bitmap(types: &[RecordType]) -> NSEC3 {

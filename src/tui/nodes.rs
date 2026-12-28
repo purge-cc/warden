@@ -299,9 +299,7 @@ pub(crate) fn is_replicated_leaf(leaf: Leaf) -> bool {
             | Leaf::Profiles
             | Leaf::Lists
             | Leaf::CustomLists
-            | Leaf::Rules
             | Leaf::Labels
-            | Leaf::File
     )
 }
 
@@ -326,11 +324,6 @@ pub(crate) fn mutation_key(leaf: Leaf, key: crossterm::event::KeyCode) -> bool {
             key,
             KeyCode::Enter | KeyCode::Delete | KeyCode::Char('a' | 'e' | 'd' | 'm')
         ),
-        Leaf::Rules => matches!(
-            key,
-            KeyCode::Enter | KeyCode::Delete | KeyCode::Char('a' | 'd')
-        ),
-        Leaf::File => matches!(key, KeyCode::Char('e')),
         Leaf::Settings => matches!(key, KeyCode::Char('R')),
         // Credentials are node-local: a secondary changes its own.
         Leaf::Dashboard | Leaf::Logs | Leaf::Nodes | Leaf::Agents => false,
@@ -385,10 +378,9 @@ pub(crate) fn close_replicated_editor_if_locked(app: &mut App) -> bool {
         Leaf::CustomLists => {
             app.custom_lists.modal.take().is_some() | app.custom_lists.mount_picker.take().is_some()
         }
-        Leaf::Rules => app.rules.edit_modal.take().is_some() | app.rules.add_modal.take().is_some(),
         Leaf::Labels => app.labels.modal.take().is_some(),
         Leaf::Settings => app.settings.restore_modal.take().is_some(),
-        Leaf::Dashboard | Leaf::File | Leaf::Logs | Leaf::Nodes | Leaf::Agents => false,
+        Leaf::Dashboard | Leaf::Logs | Leaf::Nodes | Leaf::Agents => false,
     };
     let closed = closed_policy | closed_leaf;
     if closed {

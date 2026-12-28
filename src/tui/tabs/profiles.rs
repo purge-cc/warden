@@ -47,7 +47,7 @@ use crate::tui::app::{App, Leaf};
 use crate::tui::detail_panel;
 use crate::tui::format::count as humanize_domains;
 use crate::tui::modal_form::{self, ValueKind};
-use crate::tui::mouse::{self, MouseAction, SortOrder};
+use crate::tui::mouse::{self, MouseAction};
 use crate::tui::profile_modal;
 use crate::tui::theme::{self, CardRole, T};
 
@@ -88,7 +88,13 @@ pub fn inline_editor_visible(_viewport_width: u16, app: &App) -> bool {
 
 pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     if app.loaded_config.is_none() {
-        render_no_config(f, area);
+        super::render_no_config(
+            f,
+            area,
+            "PROFILES",
+            "Configuration Unavailable",
+            CardRole::Analytics,
+        );
         return;
     }
     let profiles = build_display_rows(app);
@@ -122,7 +128,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let cols = proportional_columns(area);
+    let cols = detail_panel::split(area);
 
     render_master(f, cols[0], app, &profiles);
     if inline_editor_visible(area.width, app) {
@@ -131,19 +137,6 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         let loaded = app.loaded_config.as_ref().expect("checked above");
         render_detail(f, cols[1], app, loaded, &profiles);
     }
-}
-
-fn proportional_columns(area: Rect) -> [Rect; 2] {
-    let left = (u32::from(area.width) * 42 / 100) as u16;
-    [
-        Rect::new(area.x, area.y, left, area.height),
-        Rect::new(
-            area.x + left.saturating_sub(1),
-            area.y,
-            area.width.saturating_sub(left).saturating_add(1),
-            area.height,
-        ),
-    ]
 }
 
 // ── Master pane ──────────────────────────────────────────────────────
@@ -161,7 +154,7 @@ fn render_master(f: &mut Frame, area: Rect, app: &mut App, profiles: &[ProfileRo
     let columns = crate::tui::ui::table_column_rects(body, &constraints, COLUMN_SPACING, 0);
     let sort = app.mouse.sort(Leaf::Profiles);
     let header = Row::new(HEADERS.iter().enumerate().map(|(index, label)| {
-        Cell::from(sort_header(label, index, sort)).style(theme::table_heading_style(
+        Cell::from(mouse::sort_label(label, index, sort)).style(theme::table_heading_style(
             sort.is_some_and(|order| order.column == index),
         ))
     }))
@@ -230,14 +223,6 @@ fn profile_constraints() -> [Constraint; HEADERS.len()] {
         Constraint::Length(10),
         Constraint::Length(8),
     ]
-}
-
-fn sort_header(label: &str, index: usize, sort: Option<SortOrder>) -> String {
-    match sort.filter(|sort| sort.column == index) {
-        Some(sort) if sort.descending => format!("{label} ▼"),
-        Some(_) => format!("{label} ▲"),
-        None => label.to_string(),
-    }
 }
 
 /// The sole display sequence for Profiles. Numeric columns use their native
@@ -474,7 +459,7 @@ fn render_empty_master_detail(f: &mut Frame, area: Rect, app: &App) {
         render_empty(f, body);
         return;
     }
-    let cols = proportional_columns(area);
+    let cols = detail_panel::split(area);
     let body = theme::filled_card(
         f.buffer_mut(),
         cols[0],
@@ -971,23 +956,6 @@ fn custom_lists_lines(
 }
 
 // ── Empty / error states ─────────────────────────────────────────────
-
-fn render_no_config(f: &mut Frame, area: Rect) {
-    let content = theme::filled_card(
-        f.buffer_mut(),
-        area,
-        "PROFILES",
-        "Configuration Unavailable",
-        CardRole::Analytics,
-    );
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            "  could not load config — fix it and press r to retry",
-            Style::default().fg(T.text_muted),
-        )),
-        content,
-    );
-}
 
 /// The profile the info overlay shows: the selected one, else the first.
 /// `None` when there is none; the overlay then draws nothing.
@@ -2144,7 +2112,7 @@ url = "https://lists.example/adult.txt"
     /// The wide side card, one string per row, counted from its left edge
     /// so the master table beside it cannot match a needle.
     fn detail_rows(buf: &ratatui::buffer::Buffer, area: Rect) -> Vec<String> {
-        let detail = proportional_columns(area)[1];
+        let detail = detail_panel::split(area)[1];
         (detail.y..detail.bottom())
             .map(|y| {
                 (detail.x..detail.right())

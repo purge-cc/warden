@@ -622,43 +622,8 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
                 .await?;
                 cli::exit_codes::exit_with(code);
             }
-            cli::ProfileAction::Allow {
-                profile_id,
-                domain,
-                id,
-                remove,
-                into,
-            } => {
-                cli::commands::rules::run_apply(
-                    &config_path,
-                    &socket_path,
-                    cli::commands::rules::Scope::Profile(&profile_id),
-                    cli::commands::rules::Action::Allow,
-                    &domain,
-                    id.as_deref(),
-                    remove,
-                    into.as_deref(),
-                )
-                .await?;
-            }
-            cli::ProfileAction::Deny {
-                profile_id,
-                domain,
-                id,
-                remove,
-                into,
-            } => {
-                cli::commands::rules::run_apply(
-                    &config_path,
-                    &socket_path,
-                    cli::commands::rules::Scope::Profile(&profile_id),
-                    cli::commands::rules::Action::Deny,
-                    &domain,
-                    id.as_deref(),
-                    remove,
-                    into.as_deref(),
-                )
-                .await?;
+            cli::ProfileAction::Allow { .. } | cli::ProfileAction::Deny { .. } => {
+                cli::commands::rules::reject_legacy_rule_write()?
             }
         },
 
@@ -764,55 +729,12 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
                 )
                 .await?;
             }
-            cli::DeviceAction::Allow {
-                device_id,
-                domain,
-                id,
-                remove,
-                into,
-            } => {
-                cli::commands::rules::run_apply(
-                    &config_path,
-                    &socket_path,
-                    cli::commands::rules::Scope::Device(&device_id),
-                    cli::commands::rules::Action::Allow,
-                    &domain,
-                    id.as_deref(),
-                    remove,
-                    into.as_deref(),
-                )
-                .await?;
-            }
-            cli::DeviceAction::Deny {
-                device_id,
-                domain,
-                id,
-                remove,
-                into,
-            } => {
-                cli::commands::rules::run_apply(
-                    &config_path,
-                    &socket_path,
-                    cli::commands::rules::Scope::Device(&device_id),
-                    cli::commands::rules::Action::Deny,
-                    &domain,
-                    id.as_deref(),
-                    remove,
-                    into.as_deref(),
-                )
-                .await?;
-            }
-            cli::DeviceAction::Rules { device_id, action } => match action {
-                cli::DeviceRulesAction::Prune { into } => {
-                    cli::commands::rules::run_prune(
-                        &config_path,
-                        &socket_path,
-                        &device_id,
-                        into.as_deref(),
-                    )
-                    .await?;
-                }
-            },
+            cli::DeviceAction::Allow { .. }
+            | cli::DeviceAction::Deny { .. }
+            | cli::DeviceAction::Rules {
+                action: cli::DeviceRulesAction::Prune { .. },
+                ..
+            } => cli::commands::rules::reject_legacy_rule_write()?,
             cli::DeviceAction::SetUnfiltered { id, value, into } => {
                 let parsed = match value.to_ascii_lowercase().as_str() {
                     "true" | "on" | "yes" | "1" => true,
@@ -928,43 +850,8 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
                 cli::commands::groups::run_remove(&config_path, &socket_path, &id, into.as_deref())
                     .await?
             }
-            cli::GroupAction::ProfileAllow {
-                group_id,
-                domain,
-                id,
-                remove,
-                into,
-            } => {
-                cli::commands::rules::run_apply(
-                    &config_path,
-                    &socket_path,
-                    cli::commands::rules::Scope::Group(&group_id),
-                    cli::commands::rules::Action::Allow,
-                    &domain,
-                    id.as_deref(),
-                    remove,
-                    into.as_deref(),
-                )
-                .await?
-            }
-            cli::GroupAction::ProfileDeny {
-                group_id,
-                domain,
-                id,
-                remove,
-                into,
-            } => {
-                cli::commands::rules::run_apply(
-                    &config_path,
-                    &socket_path,
-                    cli::commands::rules::Scope::Group(&group_id),
-                    cli::commands::rules::Action::Deny,
-                    &domain,
-                    id.as_deref(),
-                    remove,
-                    into.as_deref(),
-                )
-                .await?
+            cli::GroupAction::ProfileAllow { .. } | cli::GroupAction::ProfileDeny { .. } => {
+                cli::commands::rules::reject_legacy_rule_write()?
             }
         },
 
@@ -1011,43 +898,8 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
                 cli::commands::subnets::run_remove(&config_path, &socket_path, &id, into.as_deref())
                     .await?
             }
-            cli::SubnetAction::ProfileAllow {
-                subnet_or_cidr,
-                domain,
-                id,
-                remove,
-                into,
-            } => {
-                cli::commands::rules::run_apply(
-                    &config_path,
-                    &socket_path,
-                    cli::commands::rules::Scope::Subnet(&subnet_or_cidr),
-                    cli::commands::rules::Action::Allow,
-                    &domain,
-                    id.as_deref(),
-                    remove,
-                    into.as_deref(),
-                )
-                .await?
-            }
-            cli::SubnetAction::ProfileDeny {
-                subnet_or_cidr,
-                domain,
-                id,
-                remove,
-                into,
-            } => {
-                cli::commands::rules::run_apply(
-                    &config_path,
-                    &socket_path,
-                    cli::commands::rules::Scope::Subnet(&subnet_or_cidr),
-                    cli::commands::rules::Action::Deny,
-                    &domain,
-                    id.as_deref(),
-                    remove,
-                    into.as_deref(),
-                )
-                .await?
+            cli::SubnetAction::ProfileAllow { .. } | cli::SubnetAction::ProfileDeny { .. } => {
+                cli::commands::rules::reject_legacy_rule_write()?
             }
         },
 
@@ -1179,59 +1031,19 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
         }
 
         cli::Commands::Default { action } => match action {
-            cli::DefaultAction::Allow {
-                domain,
-                id,
-                remove,
-                into,
-                yes,
-            } => {
+            cli::DefaultAction::Allow { remove, yes, .. }
+            | cli::DefaultAction::Deny { remove, yes, .. } => {
                 if !remove && !yes && !confirm_default_phrase()? {
                     eprintln!("default-scope rule not applied (confirmation aborted).");
                     std::process::exit(1);
                 }
-                cli::commands::rules::run_apply(
-                    &config_path,
-                    &socket_path,
-                    cli::commands::rules::Scope::Default,
-                    cli::commands::rules::Action::Allow,
-                    &domain,
-                    id.as_deref(),
-                    remove,
-                    into.as_deref(),
-                )
-                .await?;
-            }
-            cli::DefaultAction::Deny {
-                domain,
-                id,
-                remove,
-                into,
-                yes,
-            } => {
-                if !remove && !yes && !confirm_default_phrase()? {
-                    eprintln!("default-scope rule not applied (confirmation aborted).");
-                    std::process::exit(1);
-                }
-                cli::commands::rules::run_apply(
-                    &config_path,
-                    &socket_path,
-                    cli::commands::rules::Scope::Default,
-                    cli::commands::rules::Action::Deny,
-                    &domain,
-                    id.as_deref(),
-                    remove,
-                    into.as_deref(),
-                )
-                .await?;
+                cli::commands::rules::reject_legacy_rule_write()?
             }
         },
 
-        cli::Commands::Rule { action } => match action {
-            cli::RuleVerb::Undo => {
-                cli::commands::rules::run_undo(&config_path, &socket_path).await?;
-            }
-        },
+        cli::Commands::Rule {
+            action: cli::RuleVerb::Undo,
+        } => cli::commands::rules::reject_legacy_rule_write()?,
 
         cli::Commands::FirewallRules => {
             // Rules for a guessed listen address are worse than none: a
@@ -1574,7 +1386,7 @@ async fn async_main(cli: cli::Cli) -> anyhow::Result<()> {
 /// `--yes` to skip the prompt.
 fn confirm_default_phrase() -> anyhow::Result<bool> {
     use std::io::{BufRead, Write};
-    print!("{}", cli::commands::rules::RULES_BATCH_DEFAULT_CONFIRM_CLI);
+    print!("{}", cli::commands::rules::RULES_BATCH_DEFAULT_CONFIRM);
     std::io::stdout().flush().ok();
     let stdin = std::io::stdin();
     let mut line = String::new();

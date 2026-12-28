@@ -1,6 +1,6 @@
-//! Labels tab modals (Add / Edit / Delete).
+//! Labels tab inline editor, removal confirmation and submission notice.
 //!
-//! Opens over [`crate::tui::app::Leaf::Labels`] via `a` (Add), `e` (Edit)
+//! On [`crate::tui::app::Leaf::Labels`] use `a` (Add), `e` (Edit)
 //! or `d` / Delete (Remove). Submits through
 //! `cli::commands::labels::{add_inner, set_inner, remove_inner}` — the
 //! **sync** inner writers, never the `run_*` verbs: those `println!` their
@@ -351,7 +351,7 @@ impl LabelModal {
 // chosen here. That is the ecosystem rule's acceptance criterion, not an
 // aesthetic preference — teal is static, emerald is focus, and there is
 // exactly one implementation of that so the surfaces cannot drift apart.
-// Pinned by `no_hand_rolled_colour_in_this_module` below.
+// Pinned for every modal file by `tests/tui_modal_colour_coverage.rs`.
 
 use ratatui::layout::Rect;
 use ratatui::Frame;
@@ -399,14 +399,8 @@ pub fn render_inline_editor(f: &mut Frame, area: Rect, modal: &LabelModal) -> bo
 pub fn render_overlay(f: &mut Frame, anchor: Rect, modal: &LabelModal) {
     const W: u16 = 64;
     match &modal.stage {
-        Stage::EditingForm(form) => {
-            let render = modal_form::render_modal(f, anchor, W, |w| form_body(form, w));
-            // The focused text field hosts the real terminal cursor.
-            // `place_cursor` no-ops when that row is scrolled out of view.
-            if let Some((row, caret)) = render.cursor {
-                render.place_cursor(f, row, modal_form::VALUE_COL as u16 + caret);
-            }
-        }
+        // The Labels tab draws the form inline at every width.
+        Stage::EditingForm(_) => {}
         Stage::ConfirmingRemove(rc) => {
             let spec = remove_notice(rc);
             modal_form::render_modal(f, anchor, W, |w| (modal_form::notice_body(&spec, w), ()));
@@ -420,18 +414,7 @@ pub fn render_overlay(f: &mut Frame, anchor: Rect, modal: &LabelModal) {
     }
 }
 
-/// Title + description band copy for the add/edit form.
-///
-/// **The title names the kind, and that is load-bearing rather than
-/// decorative.** Below 90 columns `tabs::labels::menu_is_painted` returns
-/// false, the kind menu is not drawn at all and the focus is clamped onto
-/// the table — so at the declared 80-column floor this title is the
-/// *only* place the operator can see which vocabulary they are writing
-/// into. Pinned by `the_title_names_the_kind_on_add_and_edit`.
-///
-/// The kind is spelled with [`LabelKind::as_str`], the wire form, rather
-/// than the menu's prettified plural: it is the exact token the operator
-/// would pass to `--kind`, so the two surfaces teach one vocabulary.
+/// The title uses the same kind token as the CLI's `--kind` argument.
 fn band_text(form: &AddForm) -> (String, String) {
     let desc = format!(
         "declared values for a device's {} field",
@@ -450,11 +433,6 @@ fn band_text(form: &AddForm) -> (String, String) {
 /// pinned head, scrolling field region, pinned tail — plus the real-cursor
 /// target (index **within the field region** + caret offset) for the
 /// focused text field, if any.
-///
-/// Nothing here branches on `width`: [`modal_form::render_modal`] sizes
-/// the chrome from the first build and may call this a second time one
-/// column narrower, so a width-dependent row count would silently
-/// mis-size the modal.
 fn form_body(form: &AddForm, width: u16) -> (modal_form::ScrollBody, Option<(usize, u16)>) {
     let focus = form.focused;
     let chars = |s: &String| s.chars().count() as u16;
@@ -500,24 +478,8 @@ fn form_body(form: &AddForm, width: u16) -> (modal_form::ScrollBody, Option<(usi
         "kind",
         form.kind.as_str(),
         ValueKind::Identity,
-        // The note carries its own separator — `state_row` concatenates
-        // value and note with no space between them.
-        //
-        // **Branched, because one sentence was false in one of the two
-        // modes.** On Add the kind really does come from the focused
-        // pane, and saying so is what makes the context rule legible. On
-        // Edit it is read off the row itself, so the same words would name
-        // the wrong source — noticed on a real terminal, where the Edit
-        // modal read "from the selected pane" over a row the operator had
-        // reached by walking the table.
-        // **Both notes are inside a budget that `state_row` enforces by
-        // DROPPING, not clipping** — so an over-long note does not look
-        // wrong, it looks absent, and nothing on screen says a sentence
-        // went missing. The first draft of the Edit note was 35 columns
-        // and vanished; only a test caught it. The budget is
-        // `body_width - VALUE_COL - len("◆ " + kind)`, and the worst kind
-        // is `device-type`. `the_kind_note_survives_the_narrow_rebuild`
-        // pins it there rather than here, where a comment would rot.
+        // A new label inherits the selected category. An existing label keeps
+        // its own kind. Include the separator so it disappears with the note.
         match form.mode {
             FormMode::Add => " \u{2014} from the selected pane",
             FormMode::Edit => " \u{2014} not editable here",
@@ -745,20 +707,58 @@ mod tests {
         out
     }
 
-    fn render_overlay_in(modal: &LabelModal, w: u16, h: u16) -> String {
+    fn draw(w: u16, h: u16, render: impl FnOnce(&mut Frame)) -> String {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| render_overlay(f, f.area(), modal)).unwrap();
+        term.draw(render).unwrap();
         dump_buffer(term.backend().buffer())
     }
 
-    /// **The title is the only kind indicator at the 80-column floor**, so
-    /// it is pinned at that width rather than at a roomy one.
-    /// `tabs::labels::menu_is_painted` returns false below 90 columns: the
-    /// kind menu is not drawn and `clamp_labels_focus_to_layout` moves the
-    /// focus off it, which leaves nothing else on screen naming the
-    /// vocabulary the operator is writing into.
+    fn render_overlay_in(modal: &LabelModal, w: u16, h: u16) -> String {
+        draw(w, h, |f| render_overlay(f, f.area(), modal))
+    }
+
+    fn render_editor_in(modal: &LabelModal, w: u16, h: u16) -> String {
+        draw(w, h, |f| {
+            let (_, list, details) = crate::tui::tabs::labels::columns(f.area());
+            assert!(render_inline_editor(f, details.unwrap_or(list), modal));
+        })
+    }
+
+    #[test]
+    fn labels_tab_shows_the_editor_title_in_both_layouts() {
+        use crate::config::loader::LoadedConfig;
+        use crate::config::schema::ConfigV1;
+        use crate::tui::app::{App, Leaf};
+
+        let mut app = App::known_standalone_for_test();
+        app.active_leaf = Leaf::Labels;
+        let row = label("office", LabelKind::Department, "Office", None);
+        app.labels.selected_kind = row.kind;
+        app.loaded_config = Some(LoadedConfig {
+            config: ConfigV1 {
+                labels: vec![row.clone()],
+                ..Default::default()
+            },
+            master_path: "config.toml".into(),
+            files_loaded: Vec::new(),
+            total_bytes: 0,
+            provenance: Default::default(),
+            custom_lists: Default::default(),
+        });
+        for (modal, title) in [
+            (LabelModal::open_add(row.kind), "ADD DEPARTMENT"),
+            (LabelModal::open_edit(&row), "EDIT DEPARTMENT · OFFICE"),
+        ] {
+            app.labels.modal = Some(modal);
+            for (w, h) in [(164, 46), (80, 24)] {
+                let frame = draw(w, h, |f| crate::tui::ui::render(f, &mut app));
+                assert_eq!(frame.matches(title).count(), 1, "{w}x{h}: {title}\n{frame}");
+            }
+        }
+    }
+
     #[test]
     fn the_title_names_the_kind_at_the_floor_width() {
         for kind in [
@@ -766,7 +766,7 @@ mod tests {
             LabelKind::DeviceType,
             LabelKind::Department,
         ] {
-            let dump = render_overlay_in(&LabelModal::open_add(kind), 80, 14);
+            let dump = render_editor_in(&LabelModal::open_add(kind), 80, 14);
             assert!(
                 dump.contains(&format!("ADD {}", kind.as_str().to_uppercase())),
                 "the Add title must name {kind}; got:\n{dump}"
@@ -778,7 +778,7 @@ mod tests {
     #[test]
     fn the_edit_title_names_the_kind_and_the_row() {
         let l = label("apple-tv", LabelKind::DeviceType, "Apple TV", None);
-        let dump = render_overlay_in(&LabelModal::open_edit(&l), 80, 14);
+        let dump = render_editor_in(&LabelModal::open_edit(&l), 80, 14);
         assert!(
             dump.contains("EDIT DEVICE-TYPE") && dump.contains("apple-tv"),
             "got:\n{dump}"
@@ -789,7 +789,7 @@ mod tests {
     /// [`FormField::ALL`], so no amount of Tab lands on it.
     #[test]
     fn the_kind_is_shown_and_is_not_a_tab_stop() {
-        let dump = render_overlay_in(&LabelModal::open_add(LabelKind::Department), 100, 30);
+        let dump = render_editor_in(&LabelModal::open_add(LabelKind::Department), 100, 30);
         assert!(dump.contains("kind"), "the kind row is drawn; got:\n{dump}");
         assert!(
             dump.contains("department"),
@@ -828,11 +828,11 @@ mod tests {
     /// modes, so there are two.
     #[test]
     fn the_kind_note_names_the_source_that_actually_applies() {
-        let add = render_overlay_in(&LabelModal::open_add(LabelKind::Owner), 100, 30);
+        let add = render_editor_in(&LabelModal::open_add(LabelKind::Owner), 100, 30);
         assert!(add.contains("from the selected pane"), "got:\n{add}");
 
         let l = label("dweller", LabelKind::Owner, "Dweller", None);
-        let edit = render_overlay_in(&LabelModal::open_edit(&l), 100, 30);
+        let edit = render_editor_in(&LabelModal::open_edit(&l), 100, 30);
         assert!(
             !edit.contains("from the selected pane"),
             "Edit reads the kind off the row, not off the pane; got:\n{edit}"
@@ -843,27 +843,29 @@ mod tests {
         );
     }
 
-    /// **The note budget is nearly spent, and `state_row` fails by
-    /// silence.** It drops a note that does not fit rather than clipping
-    /// it, so an over-long string does not look wrong — it looks absent.
-    /// The worst case is the longest kind at the narrowest width
-    /// `render_modal` can rebuild to, and this asserts it there so
-    /// lengthening either string reddens a test instead of quietly
-    /// deleting a sentence.
     #[test]
-    fn the_kind_note_survives_the_narrow_rebuild() {
-        // 80x24 is the declared floor; `render_modal` may re-run one
-        // column narrower than its nominal 64 when the body scrolls.
-        let dump = render_overlay_in(&LabelModal::open_add(LabelKind::DeviceType), 80, 14);
-        assert!(
-            dump.contains("from the selected pane"),
-            "the longest kind must still leave room for the note at the \
-             floor — it is dropped, not clipped, so its absence is silent; \
-             got:\n{dump}"
-        );
+    fn the_kind_note_fits_at_the_floor_and_returns_when_the_detail_card_grows() {
+        // At 108 columns the editor moves into a narrower detail card.
+        // The device-type note fits again at 132, while the kind stays visible.
+        let add = LabelModal::open_add(LabelKind::DeviceType);
+        for (width, fits) in [
+            (80, true),
+            (107, true),
+            (108, false),
+            (131, false),
+            (132, true),
+        ] {
+            let dump = render_editor_in(&add, width, 14);
+            assert!(dump.contains("◆ device-type"), "{width}: {dump}");
+            assert_eq!(
+                dump.contains("from the selected pane"),
+                fits,
+                "{width}: {dump}"
+            );
+        }
 
         let l = label("apple-tv", LabelKind::DeviceType, "Apple TV", None);
-        let edit = render_overlay_in(&LabelModal::open_edit(&l), 80, 14);
+        let edit = render_editor_in(&LabelModal::open_edit(&l), 80, 14);
         assert!(edit.contains("not editable here"), "got:\n{edit}");
     }
 
@@ -966,24 +968,5 @@ mod tests {
             !dump.contains("type the id"),
             "an inert action must not be priced at the typed-id bar; got:\n{dump}"
         );
-    }
-
-    #[test]
-    fn no_hand_rolled_colour_in_this_module() {
-        // The ecosystem colour rule as a test rather than a claim in a
-        // commit message. A surface that reaches for the theme directly is
-        // a surface that will drift from the other thirteen. Needles are
-        // split so this assertion cannot match itself.
-        let src = include_str!("label_modal.rs");
-        for needle in [
-            concat!("Style::default()", ".fg("),
-            concat!("Color", "::Rgb("),
-            concat!("T", ".brand_red"),
-        ] {
-            assert!(
-                !src.contains(needle),
-                "{needle} in label_modal.rs — the colour belongs in modal_form"
-            );
-        }
     }
 }

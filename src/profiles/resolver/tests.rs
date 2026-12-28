@@ -479,6 +479,26 @@ fn ipv4_compatible_source_is_not_folded_like_a_mapped_one() {
 }
 
 #[test]
+fn device_pinned_plain_ipv6_resolves_unchanged() {
+    // A genuine IPv6 pin is keyed as written, so only the same address finds it.
+    let mut cfg = base_config();
+    cfg.devices[0].ip = Some("2001:db8::42".parse().unwrap());
+    let resolver = ProfileResolver::build(
+        &cfg,
+        &SourceBitMap::default(),
+        &crate::config::custom_list::CustomListStore::new(),
+    );
+
+    let r = resolver.resolve(&"2001:db8::42".parse().unwrap());
+    assert_eq!(r.level, Some(ResolveLevel::DeviceDirect));
+    assert_eq!(
+        resolver.device_name(&"2001:db8::43".parse().unwrap()),
+        None,
+        "a neighbouring IPv6 address is a different device"
+    );
+}
+
+#[test]
 fn device_name_resolves_from_mapped_source() {
     // Query-log attribution probes `devices_by_ip` directly, above the
     // resolution chain, so it needs the same normalisation.
@@ -570,6 +590,12 @@ fn mapped_device_dto_carries_network_name() {
     assert!(!dto.network_name_wildcard);
 }
 
+/// The address that a new query for `qname` gets.
+fn network_name_ip(resolver: &ProfileResolver, qname: &str) -> Option<IpAddr> {
+    let resolution = resolver.resolve(&IpAddr::from([192, 0, 2, 1]));
+    resolver.resolve_network_name(&resolution, qname)
+}
+
 #[test]
 fn resolve_network_name_exact_match_returns_configured_ip() {
     let mut cfg = base_config();
@@ -584,8 +610,8 @@ fn resolve_network_name_exact_match_returns_configured_ip() {
     );
     let expected: IpAddr = "192.168.1.42".parse().unwrap();
 
-    assert_eq!(resolver.resolve_network_name("desktop-1"), Some(expected));
-    assert_eq!(resolver.resolve_network_name("DESKTOP-1"), Some(expected));
+    assert_eq!(network_name_ip(&resolver, "desktop-1"), Some(expected));
+    assert_eq!(network_name_ip(&resolver, "DESKTOP-1"), Some(expected));
 }
 
 #[test]
@@ -606,7 +632,7 @@ fn resolve_network_name_follows_live_arp_when_no_pinned_ip() {
     let live: IpAddr = "192.168.1.99".parse().unwrap();
     resolver.test_only_set_arp_snapshot(&[(live, "AA:BB:CC:DD:EE:01")]);
 
-    assert_eq!(resolver.resolve_network_name("laptop"), Some(live));
+    assert_eq!(network_name_ip(&resolver, "laptop"), Some(live));
 }
 
 #[test]
@@ -626,7 +652,7 @@ fn resolve_network_name_follows_live_arp_via_mac_alias() {
     // Only the alias answers — the primary pin has no ARP entry.
     resolver.test_only_set_arp_snapshot(&[(live, "AA:BB:CC:DD:EE:0A")]);
 
-    assert_eq!(resolver.resolve_network_name("laptop"), Some(live));
+    assert_eq!(network_name_ip(&resolver, "laptop"), Some(live));
 }
 
 #[test]
@@ -643,10 +669,10 @@ fn resolve_network_name_wildcard_matches_subdomain() {
     let expected: IpAddr = "192.168.1.42".parse().unwrap();
 
     // The apex resolves through the exact index, not the suffix walk.
-    assert_eq!(resolver.resolve_network_name("casamia"), Some(expected));
+    assert_eq!(network_name_ip(&resolver, "casamia"), Some(expected));
     // Proper descendants, one and several labels deep.
-    assert_eq!(resolver.resolve_network_name("sub.casamia"), Some(expected));
-    assert_eq!(resolver.resolve_network_name("a.b.casamia"), Some(expected));
+    assert_eq!(network_name_ip(&resolver, "sub.casamia"), Some(expected));
+    assert_eq!(network_name_ip(&resolver, "a.b.casamia"), Some(expected));
 }
 
 #[test]
@@ -665,10 +691,10 @@ fn resolve_network_name_without_wildcard_rejects_subdomain() {
     );
 
     assert_eq!(
-        resolver.resolve_network_name("casamia"),
+        network_name_ip(&resolver, "casamia"),
         Some("192.168.1.42".parse().unwrap())
     );
-    assert_eq!(resolver.resolve_network_name("sub.casamia"), None);
+    assert_eq!(network_name_ip(&resolver, "sub.casamia"), None);
 }
 
 #[test]
@@ -688,9 +714,9 @@ fn resolve_network_name_unknown_device_or_offline_returns_none() {
     resolver.test_only_set_arp_snapshot(&[]);
 
     // Configured, but no pinned IP and no ARP entry → offline.
-    assert_eq!(resolver.resolve_network_name("phone"), None);
+    assert_eq!(network_name_ip(&resolver, "phone"), None);
     // Never configured at all.
-    assert_eq!(resolver.resolve_network_name("not-a-configured-name"), None);
+    assert_eq!(network_name_ip(&resolver, "not-a-configured-name"), None);
 }
 
 #[test]
@@ -713,14 +739,15 @@ fn network_name_is_configured_separates_offline_from_unknown() {
     );
     resolver.test_only_set_arp_snapshot(&[]);
 
-    assert_eq!(resolver.resolve_network_name("phone"), None);
-    assert!(resolver.network_name_is_configured("phone"));
-    assert!(!resolver.network_name_is_configured("not-a-configured-name"));
+    assert_eq!(network_name_ip(&resolver, "phone"), None);
+    let resolution = resolver.resolve(&IpAddr::from([192, 0, 2, 1]));
+    assert!(resolution.network_name_is_configured("phone"));
+    assert!(!resolution.network_name_is_configured("not-a-configured-name"));
     // Case folded on the probe path too.
-    assert!(resolver.network_name_is_configured("PHONE"));
+    assert!(resolution.network_name_is_configured("PHONE"));
     // Wildcard descendants count as configured.
-    assert!(resolver.network_name_is_configured("sub.casamia"));
-    assert!(!resolver.network_name_is_configured("sub.phone"));
+    assert!(resolution.network_name_is_configured("sub.casamia"));
+    assert!(!resolution.network_name_is_configured("sub.phone"));
 }
 
 fn resolver_with_mac_device_at(ip: IpAddr, mac: &str) -> ProfileResolver {

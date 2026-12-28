@@ -16,6 +16,7 @@ use ratatui::Frame;
 
 use crate::config::schema::{Label, LabelKind};
 use crate::tui::app::{App, LabelsFocus, Leaf};
+use crate::tui::detail_panel::detail_value;
 use crate::tui::mouse::{self, MouseAction, SortOrder};
 use crate::tui::theme::{self, T};
 
@@ -108,7 +109,13 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
             area.right().saturating_sub(list.x),
             list.height,
         );
-        render_no_config(f, unavailable);
+        super::render_no_config(
+            f,
+            unavailable,
+            "LABELS",
+            "Device Metadata & Vocabulary",
+            theme::CardRole::Summary,
+        );
         return;
     }
     let editing = app
@@ -310,21 +317,6 @@ fn detail_kind_label(kind: LabelKind) -> &'static str {
         LabelKind::DeviceType => "Device Types",
         LabelKind::Department => "Departments",
     }
-}
-
-fn detail_value(label: &str, value: impl Into<String>) -> Line<'static> {
-    let value = value.into();
-    Line::from(vec![
-        Span::styled(format!("{label:<14} "), Style::default().fg(T.text_muted)),
-        Span::styled(
-            if value.is_empty() {
-                "—".into()
-            } else {
-                value
-            },
-            Style::default().fg(T.text_primary),
-        ),
-    ])
 }
 
 fn body_width_for(area: Rect) -> u16 {
@@ -610,30 +602,14 @@ fn render_empty_for_kind(f: &mut Frame, area: Rect, kind: LabelKind, whole_vocab
     f.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_no_config(f: &mut Frame, area: Rect) {
-    let content = theme::filled_card(
-        f.buffer_mut(),
-        area,
-        "LABELS",
-        "Device Metadata & Vocabulary",
-        theme::CardRole::Summary,
-    );
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            "  could not load config — fix it and press r to retry",
-            Style::default().fg(T.text_muted),
-        )),
-        content,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::loader::LoadedConfig;
     use crate::config::schema::{ConfigV1, Device, Id};
     use crate::tui::cfg_scan::{
-        classify_tail, is_test_cfg_marker, split_leading_attr, without_line_comment, StripState,
+        classify_tail, is_test_cfg_marker, sources, split_leading_attr, without_line_comment,
+        StripState,
     };
 
     fn label(id: &str, kind: LabelKind, display: &str) -> Label {
@@ -1172,25 +1148,7 @@ mod tests {
     }
 
     fn scan(dir: &std::path::Path, hits: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).expect("src/tui must be readable") {
-            let path = entry.expect("readable dir entry").path();
-            if path.is_dir() {
-                // `src/tui/tests/` holds `#[path]`-relocated `#[cfg(test)]`
-                // module bodies: the cfg marker lives on the `mod` item back
-                // in the file that declares it, not in these files, so a
-                // plain recursive scan would read every line here as
-                // production code and misfire on any test fixture that
-                // happens to contain a forbidden call.
-                if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
-                    continue;
-                }
-                scan(&path, hits);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let src = std::fs::read_to_string(&path).expect("readable .rs file");
+        for (path, src) in sources(dir) {
             // The scanner protects against this tab reaching the label CLI
             // helpers. Files with no label namespace cannot contain that
             // edge, and may be independently edited while this test runs;
@@ -1287,11 +1245,7 @@ mod tests {
 
     #[test]
     fn scan_source_does_not_scan_inside_a_cfg_all_test_module() {
-        // The fix for the exact-string-spelling gap: `editor_failure_tests`
-        // in `tui/mod.rs` is spelled exactly this way. Before this fix, a
-        // module gated like this was left unskipped, so a legitimate
-        // reference to a forbidden name inside its own test code would have
-        // been reported as a false positive.
+        // A test module can have multiple conditions in its cfg attribute.
         let mut hits = Vec::new();
         let src = "#[cfg(all(test, unix))]\nmod t {\nlabels::run_add(x)\n}\n";
         scan_source(&mut hits, "fixture", src);

@@ -160,53 +160,40 @@ async fn ux13_paste_is_inert_in_the_groups_remove_confirm() {
 // author writing `Char('Y') | Char('y')` gets a red on otherwise
 // correct code and should reorder rather than relax the scan.
 
-/// `mod.rs` with every `#[cfg(test)]` item removed.
-///
-/// Stripping is not a nicety: this module's own literals spell out
-/// the exact patterns the scan looks for, so a self-referencing scan
-/// would pass on its own text. A structural pin was deleted from this
-/// file once before for precisely that reason — see the note in
-/// `dispatch_routing_tests`.
-///
-/// **Column-0 delimiters, not brace depth.** Every `#[cfg(test)]`
-/// module here sits at column 0 and rustfmt closes it with a `}` at
-/// column 0, whereas brace counting is fooled by braces inside live
-/// string literals — this file has
-/// `panic!("expected Submitted{{ok:true,..}}, got {other:?}")` in a
-/// test module. The indented markers belong to `TerminalGuard::with_restore`
-/// and the two polling fallbacks; none introduces a key handler.
-/// `ux14_the_stripper_actually_strips` pins the exact set of indented
-/// survivors, so a walk that quietly gave up cannot pass.
-///
-/// **Scope, stated because it is a real boundary and not an obvious
-/// one.** This reads `mod.rs` and nothing else. That is complete
-/// today — measured 2026-08-08,
-/// `grep -rn "KeyCode::Char('y')" src/ --include=*.rs` returns hits in
-/// this file only, as does the same needle for `Y`/`n`/`N` — because
-/// every key handler in the TUI lives here. It is not complete by
-/// construction: a modal whose handler is added in a *new* file gets a
-/// green scan no matter what case it accepts. Such a handler needs
-/// either its own scan or to move here.
+// Key handlers live in the dispatcher and in modal files. Strip each
+// file separately so an unterminated test item cannot hide the next file.
 fn production_source() -> String {
-    strip_test_items(include_str!("../mod.rs"))
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui");
+    crate::tui::cfg_scan::sources(&root)
+        .into_iter()
+        .filter(|(file, _)| {
+            let path = file.to_string_lossy();
+            path == "mod.rs" || path.ends_with("_modal.rs") || path.contains("_modal/")
+        })
+        .map(|(_, text)| strip_test_items(&text))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Whitespace-collapsed view, so a rustfmt line-break between the two
 /// halves of an or-pattern neither hides a compliant site nor excuses
-/// a bare one. Both wrapped forms exist in this file today: the scope
-/// modal's guarded arm and the Local DNS tuple arms all exceed 100
-/// columns once both cases are spelled out.
+/// a bare one.
 fn collapsed(src: &str) -> String {
     src.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Every occurrence of `needle`, each with the text that follows it —
+/// Each key outside a mouse action binding, with the text that follows it —
 /// enough to name the offending site in a failure message.
 fn sites_of<'a>(hay: &'a str, needle: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(i) = hay[from..].find(needle) {
         let start = from + i;
+        from = start + needle.len();
+        // Buttons synthesize one key. Only the handler must accept both cases.
+        if hay[..start].ends_with(".on_key(") {
+            continue;
+        }
         let mut end = (start + 96).min(hay.len());
         // The file is not pure ASCII (box glyphs, em dashes) and
         // slicing mid-codepoint panics.
@@ -214,7 +201,6 @@ fn sites_of<'a>(hay: &'a str, needle: &str) -> Vec<&'a str> {
             end -= 1;
         }
         out.push(&hay[start..end]);
-        from = start + needle.len();
     }
     out
 }
@@ -234,7 +220,7 @@ fn ux14_every_single_key_confirm_accepts_both_cases() {
         .into_iter()
         .filter(|site| {
             let tail = &site[CONFIRM.len()..];
-            tail.starts_with(" |") || tail.starts_with(" =>")
+            tail.starts_with(" |") || tail.starts_with(" =>") || tail.starts_with(" if ")
         })
         .collect();
 
@@ -264,22 +250,7 @@ fn ux14_every_single_key_confirm_accepts_both_cases() {
     );
 }
 
-/// The cancel half. Bare `n` is permitted only for the Nodes rename action,
-/// which is not a confirmation gate.
-///
-/// It used to allow exactly one bare `n`, by identity: the Local DNS
-/// leaf bound `n` to "next profile" and `N` to "previous profile" —
-/// the vim search idiom, where the two cases mean *opposite* things,
-/// so merging those arms would have been a bug rather than a fix.
-///
-/// N6 retired the panel model those two keys served. Nodes later assigned
-/// bare `n` to Rename; the typed lifecycle operation in the match arm is
-/// the narrow carve-out that keeps this scan about cancel gates.
-///
-/// The floor was lowered rather than removed, exactly as the message
-/// on the `y` twin instructs — a count of zero would make this test
-/// pass over an empty set, which is how a scan quietly stops
-/// scanning.
+/// The New List shortcut also accepts both cases of `n`.
 #[test]
 fn ux14_every_single_key_cancel_accepts_both_cases() {
     let src = collapsed(&production_source());
@@ -296,7 +267,6 @@ fn ux14_every_single_key_cancel_accepts_both_cases() {
 
     let bare: Vec<&str> = sites
         .iter()
-        .filter(|s| !s.contains("LifecycleOperation::Rename"))
         .filter(|s| !s[CANCEL.len()..].starts_with(CANCEL_SHIFTED))
         .copied()
         .collect();
@@ -304,28 +274,21 @@ fn ux14_every_single_key_cancel_accepts_both_cases() {
     assert!(
         bare.is_empty(),
         "these cancel gates take `n` but ignore `N` — an operator with \
-             CapsLock presses a key that does nothing and is told nothing. \
-             The only legitimate bare `n` is the typed Nodes Rename action:\n{}",
+             CapsLock presses a key that does nothing and is told nothing:\n{}",
         bare.join("\n\n")
     );
 }
 
-/// The two scans are worth exactly as much as the stripper.
-///
-/// A walk that terminated early would leave this module's own
-/// literals in scope — and they are written to satisfy the very rule
-/// being checked, so the invariant would pass by reading itself. The
-/// marker below lives in the file's **last** test module, which is
-/// the one an early-terminating walk keeps.
+// Confirm that the real scan sees both owners. The indented test seams
+// checked below belong to the dispatcher alone.
 #[test]
 fn ux14_the_stripper_actually_strips() {
-    let raw = include_str!("../mod.rs");
-    let stripped = production_source();
+    let combined = production_source();
+    assert!(combined.contains("fn paste_into_group_modal"));
+    assert!(combined.contains("pub struct GroupModal {"));
 
-    assert!(
-        stripped.contains("fn paste_into_group_modal"),
-        "production code must survive the strip"
-    );
+    let raw = include_str!("../mod.rs");
+    let stripped = strip_test_items(raw);
 
     // Presence in `raw` is asserted before absence in `stripped`. An
     // absence-only assertion goes silently vacuous the day its needle moves
@@ -383,7 +346,7 @@ fn ux14_the_stripper_actually_strips() {
 /// { ... }` block that lived in `mod.rs` has been relocated to
 /// `src/tui/tests/<name>.rs` via `#[path]`. Unlike
 /// `ux14_the_stripper_actually_strips` (which checks what
-/// `production_source()` leaves *after* stripping), this scans the raw
+/// `strip_test_items` leaves *after* stripping), this scans the raw
 /// file directly for any marker that still opens a brace-delimited
 /// block — so a future rebase or merge that pastes a test module back
 /// into `mod.rs` fails here, loud, instead of quietly regrowing the

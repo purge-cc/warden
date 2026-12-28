@@ -7,9 +7,8 @@
 //!
 //! # Domain validator
 //!
-//! [`validate_domain`] is the single seat that vets operator-supplied
-//! domain strings before they land in a synthesised `||domain^` or
-//! `@@||domain^` rule. It enforces LDH ASCII + length caps + control-char
+//! [`validate_domain`] vets the domain of a filter query from IPC, the
+//! HTTP API or MCP. It enforces LDH ASCII + length caps + control-char
 //! rejection + IDN-as-Punycode requirement without taking any new crate
 //! dependency. NFKC + Punycode round-trip collapse to identity on ASCII
 //! LDH input; non-ASCII input is rejected with a friendly hint pointing
@@ -42,18 +41,6 @@ pub struct AdminRule {
 }
 
 // ── domain validation pipeline ──────────────────────────────────────
-
-/// Frozen template for [`format_rule_invalid_domain`]. Pinned by
-/// `tests/frozen_strings_s43.rs` and the const-pin test below.
-pub const RULE_INVALID_DOMAIN: &str =
-    "'{input}' is not a valid domain (got: {reason}). Examples: example.com, mail.google.com";
-
-/// Substitute `{input}` and `{reason}` into [`RULE_INVALID_DOMAIN`].
-pub fn format_rule_invalid_domain(input: &str, reason: &str) -> String {
-    RULE_INVALID_DOMAIN
-        .replace("{input}", input)
-        .replace("{reason}", reason)
-}
 
 /// Maximum total length of a domain in octets, per RFC 1035 §3.1.
 const MAX_DOMAIN_OCTETS: usize = 253;
@@ -191,26 +178,6 @@ description = "unexpected"
     }
 
     // ── domain validator ───────────────────────────────────────────────
-
-    #[test]
-    fn rule_invalid_domain_const_pinned() {
-        // Byte-for-byte freeze. `tests/frozen_strings_s43.rs` re-pins
-        // this from outside the module; the in-module pin keeps the
-        // const honest.
-        assert_eq!(
-            RULE_INVALID_DOMAIN,
-            "'{input}' is not a valid domain (got: {reason}). Examples: example.com, mail.google.com"
-        );
-    }
-
-    #[test]
-    fn format_rule_invalid_domain_substitutes_input_and_reason() {
-        let s = format_rule_invalid_domain("foo.bar", "leading dot");
-        assert_eq!(
-            s,
-            "'foo.bar' is not a valid domain (got: leading dot). Examples: example.com, mail.google.com"
-        );
-    }
 
     #[test]
     fn validate_domain_accepts_simple_apex() {

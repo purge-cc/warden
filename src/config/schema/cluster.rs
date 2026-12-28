@@ -149,119 +149,6 @@ pub const CLUSTER_SECONDARY_REQUIRES_PEER_CERT: &str =
      Run `warden cluster join --peer <primary-url> --token-file <path> --peer-cert <pem>`, \
      or set peer_cert = \"/etc/purge-warden/primary-cert.pem\" in [cluster].";
 
-// ── `warden cluster enable` refusals (S4) ──────────────────────
-//
-// All seven live in this UNGATED module for the reason spelled out on
-// `CLUSTER_SECONDARY_REQUIRES_PEER_CERT` above: a const behind
-// `--features cluster` is unpinned in the build almost everyone runs, so a
-// drift in the operator-facing text would ship unnoticed. Pinned by
-// `tests/frozen_strings_cluster.rs`.
-//
-// Every one of them is emitted BEFORE anything is written — the verb's tests
-// assert the master is byte-identical after each, and assert on the const
-// itself so a test cannot go green on the wrong refusal.
-
-/// R1 — `enable --role secondary`. Frozen.
-///
-/// `EnableRole` deliberately carries a `Secondary` variant it refuses: with
-/// only `primary`, clap's own "invalid value for --role" is what a mistaken
-/// operator sees, and that error cannot name the verb they actually wanted.
-pub const CLUSTER_ENABLE_ROLE_SECONDARY_USE_JOIN: &str =
-    "cluster: `enable --role secondary` is not how a secondary is turned on. A secondary must \
-     also record the primary it follows, the token it authenticates with, and the certificate \
-     it pins — none of which this verb takes. \
-     Run `warden cluster join --peer <primary-url> --token-file <path> --peer-cert <pem>`. \
-     Nothing has been written.";
-
-/// R2 — no `[cluster] token_hash`. Frozen.
-pub const CLUSTER_ENABLE_REQUIRES_TOKEN_HASH: &str =
-    "cluster: `token_hash` is unset, so an enabled primary would reject every secondary's poll. \
-     Run `warden cluster token` first — it mints the bearer credential and prints the plaintext \
-     ONCE, to carry to the secondary. Nothing has been written.";
-
-/// R3 — the resulting `api.listen` is loopback. Frozen.
-///
-/// The default listen IS loopback, so this fires on a node that passed no
-/// `--api-listen` and never set one by hand — which is every fresh node.
-pub const CLUSTER_ENABLE_LISTEN_IS_LOOPBACK: &str =
-    "cluster: a primary whose `api.listen` is a loopback address can serve no remote secondary — \
-     the sync channel is the API server. Pass an address the secondary can reach, e.g. \
-     `--api-listen 192.0.2.10:8053`. Nothing has been written.";
-
-/// R4 — no `[api] token_hash`. Frozen.
-///
-/// Not a nicety: `api.enabled = true` without it is refused by the validator
-/// (`API_ENABLED_REQUIRES_TOKEN_HASH`), so without this check the verb would
-/// build a master the daemon cannot start from and fail late, in the staged
-/// write, naming a temp path the operator can no longer look at.
-pub const CLUSTER_ENABLE_REQUIRES_API_TOKEN_HASH: &str =
-    "api: `token_hash` is unset. Enabling clustering turns the API server on — the cluster \
-     routes mount on it — and an API without a token hash is refused at every load. \
-     Run `warden token generate` first. Nothing has been written.";
-
-/// R5 — minting, with no `--san`. Frozen.
-pub const CLUSTER_ENABLE_REQUIRES_SAN: &str =
-    "cluster: this node carries no `api.tls_cert`, so `enable` has to mint one — and a \
-     certificate needs at least one subject alternative name. Pinning does not disable \
-     hostname verification: rustls checks the SAN against the host the secondary dials, so a \
-     certificate minted without it fails every poll while looking perfectly well-formed. \
-     Pass `--san <ADDR>` once per address a secondary will use, e.g. `--san 192.0.2.10`. \
-     Nothing has been written.";
-
-/// R6 — `api.crt` / `api.key` already on disk. `{paths}` substituted by
-/// [`format_cluster_enable_cert_already_exists`]. Frozen.
-///
-/// The paths are not decoration. There is no `--force` in S4, so an operator
-/// who hits this and is not told exactly what to remove has no way forward at
-/// all.
-pub const CLUSTER_ENABLE_CERT_ALREADY_EXISTS: &str =
-    "cluster: TLS material already exists beside the master config, and minting over it would \
-     invalidate the pin of every secondary that has already joined. There is no `--force`: if \
-     replacing the certificate is what you mean to do, remove these files yourself first, then \
-     re-run — {paths}. Nothing has been written.";
-
-/// Substitute `{paths}` into [`CLUSTER_ENABLE_CERT_ALREADY_EXISTS`]. Public so
-/// the frozen-strings test exercises const and helper together — the const
-/// alone would stay green while the substitution dropped a path.
-pub fn format_cluster_enable_cert_already_exists(paths: &[std::path::PathBuf]) -> String {
-    let joined = paths
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    CLUSTER_ENABLE_CERT_ALREADY_EXISTS.replace("{paths}", &joined)
-}
-
-/// R7 — `--san` passed while the config already carries operator TLS
-/// material. Frozen.
-///
-/// Its mirror is deliberately NOT a refusal: an existing `tls_cert` and no
-/// `--san` means "use what I already have", which is a supported way to run a
-/// primary.
-pub const CLUSTER_ENABLE_SAN_WITH_EXISTING_CERT: &str =
-    "cluster: `--san` was passed, but this node already carries its own `api.tls_cert` — a \
-     minted certificate would be written and never used. Drop `--san` to enable clustering \
-     with the certificate you already have, or clear `api.tls_cert` and `api.tls_key` first. \
-     Nothing has been written.";
-
-/// Validate a cluster `peer_cert` path.
-///
-/// Path-shaped validation only — emptiness and absoluteness. Readability and
-/// PEM well-formedness are deliberately **not** checked here: both are
-/// time-of-check-to-time-of-use races against a file the operator may install
-/// after writing the config, and both are caught for real when the client is
-/// built.
-pub fn validate_peer_cert_path(path: &str) -> Result<(), String> {
-    let path = path.trim();
-    if path.is_empty() {
-        return Err("must not be empty".to_string());
-    }
-    if !std::path::Path::new(path).is_absolute() {
-        return Err("must be an absolute path".to_string());
-    }
-    Ok(())
-}
-
 /// Is `peer` a loopback address — the case where pinning is not required?
 ///
 /// Mirrors the exemption [`validate_peer_url`] already grants: a same-host peer
@@ -327,8 +214,8 @@ pub fn validate_peer_cert_pem(pem: &[u8]) -> Result<(), String> {
 /// `localhost`) so the ad-hoc/loopback CT-smoke and lab rigs keep working over
 /// plain HTTP. Mirrors the DoH `https://`-only guard (`upstream/doh.rs`).
 ///
-/// Used at `cluster join` time (fail fast) and in the config validator (defence
-/// in depth — catches a hand-edited peer at lint/boot/reload).
+/// Used in the config validator: it catches a hand-edited peer at
+/// lint/boot/reload.
 pub fn validate_peer_url(peer: &str) -> Result<(), String> {
     let peer = peer.trim();
     if peer.is_empty() {
@@ -456,18 +343,6 @@ mod tests {
             "  https://10.0.0.1:8053  ", // trimmed
         ] {
             assert!(validate_peer_url(ok).is_ok(), "should accept: {ok}");
-        }
-    }
-
-    #[test]
-    fn peer_cert_path_accepts_absolute_and_rejects_the_rest() {
-        assert!(validate_peer_cert_path("/etc/purge-warden/primary-cert.pem").is_ok());
-        assert!(validate_peer_cert_path("  /etc/primary.pem  ").is_ok()); // trimmed
-        for bad in ["", "   ", "primary-cert.pem", "./primary.pem", "../x.pem"] {
-            assert!(
-                validate_peer_cert_path(bad).is_err(),
-                "should reject: {bad:?}"
-            );
         }
     }
 

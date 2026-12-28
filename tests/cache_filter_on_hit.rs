@@ -122,7 +122,7 @@ async fn m12_cname_race_post_population_rule_add_invalidates_on_hit() {
     //   T1: operator runs `warden rule add deny tracker.evil.com`. The
     //       filter snapshot now contains tracker.evil.com.
     //   T2: dig alias.example.com (again). The handler:
-    //       (a) evaluate_with_overlay(alias.example.com) is allow (not
+    //       (a) the policy check of alias.example.com is allow (not
     //           directly blocked).
     //       (b) cache.lookup returns Fresh.
     //       (c) post-cache-hit re-check (this branch) runs
@@ -193,9 +193,10 @@ async fn m12_cname_race_post_population_rule_add_invalidates_on_hit() {
 // `Err(FetchFailure { stale: Some(entry), error })` arm). Pre-fix, a
 // deny rule added at runtime while upstream was unreachable was
 // silently bypassed for any pre-existing cached entry. Post-fix, the
-// stale arm runs the same `walk_response` + `ip_filter.check_response`
-// guards before serving the cached records, invalidates on trip, and
-// dispatches the canned block response via the shared helper.
+// stale arm runs the same `walk_response_with_rewrite` +
+// `ip_filter.check_response_for_profile_with_grant` guards before
+// serving the cached records, invalidates on trip, and dispatches the
+// canned block response via the shared helper.
 //
 // These tests follow the same composition shape as the M-12 tests
 // above: drive the lower-level walker against records pulled from the
@@ -216,9 +217,10 @@ async fn stale_path_cname_block_re_check_invalidates() {
     //       when upstream fails).
     //   T2: operator runs `warden rule add deny tracker.evil.com`.
     //   T3: upstream fails. handler.rs's `Err(FetchFailure { stale:
-    //       Some(entry), .. })` arm (post-§4.42) re-runs walk_response
-    //       on entry.records() — must trip on tracker.evil.com instead
-    //       of serving the cached A record via send_cached.
+    //       Some(entry), .. })` arm (post-§4.42) re-runs
+    //       walk_response_with_rewrite on entry.records() — must trip on
+    //       tracker.evil.com instead of serving the cached A record via
+    //       send_cached.
     let cfg = CacheConfig {
         min_ttl_secs: 0,
         ..config()

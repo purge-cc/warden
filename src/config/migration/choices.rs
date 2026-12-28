@@ -372,6 +372,32 @@ mod tests {
         );
     }
 
+    /// A repaired row's digest is hex of either case; the strict lower-case
+    /// check is `common::hash::is_lower_sha256_hex`.
+    #[test]
+    fn a_repair_row_digest_may_be_upper_case_hex() {
+        let revision = "b".repeat(64);
+        let validated = |row_digest: String| {
+            let mut choices = MigrationChoicesV1::empty(revision.clone());
+            choices.finding_decisions = vec![FindingDecisionV1 {
+                finding_id: "f-repair".into(),
+                decision: MigrationDecisionV1::RepairInactiveRows {
+                    repairs: vec![InactiveRowRepairV1 {
+                        list_id: "list".into(),
+                        line: 3,
+                        row_digest,
+                        replacement: None,
+                    }],
+                },
+            }];
+            choices.validate(&revision)
+        };
+        validated("A".repeat(64)).unwrap();
+        validated("aB".repeat(32)).unwrap();
+        assert!(validated("A".repeat(63)).is_err());
+        assert!(validated("G".repeat(64)).is_err());
+    }
+
     #[test]
     fn finding_decision_refuses_unknown_and_foreign_keys() {
         for json in [

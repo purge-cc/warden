@@ -41,25 +41,6 @@ async fn press(app: &mut App, k: KeyEvent, master: &Path) {
     handle_key(app, k, &poller(master.parent().unwrap()), master).await;
 }
 
-// ── N9 ──────────────────────────────────────────────────────────
-
-/// `/` on Tags takes the `InputMode` path, not the popup. Driven
-/// through `handle_key` because the modal gate sits ahead of the leaf
-/// match — a leaf-handler test could not tell the two apart.
-// `plp-s5d` removed the five `n9_*` tests with the Tags tab.
-//
-// N9 put the Tags search on the same `drive_text_input` path as Lists
-// and Rules instead of a bespoke popup, and these pinned it end to
-// end: `/` enters filter-input mode, the buffer seeds from the
-// committed filter, Enter commits while Esc discards the EDIT and not
-// the filter, Normal-mode Esc clears both search and chip, and a
-// commit re-anchors the selection immediately.
-//
-// **The path they were protecting is not gone** — `drive_text_input`
-// still serves the Lists and Rules filters, and their own `n9`-shaped
-// coverage is unaffected by this lane. What left is the Tags-specific
-// wiring into it.
-
 #[tokio::test]
 async fn n14_ctrl_s_saves_the_label_modal() {
     let dir = tempfile::tempdir().unwrap();

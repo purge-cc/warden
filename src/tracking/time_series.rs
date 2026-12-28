@@ -219,12 +219,6 @@ impl TimeSeries {
         dedupe_by_timestamp_summing(result)
     }
 
-    /// Per-type sums for the current UTC hour and preceding 23 hours.
-    /// Uses the same timestamp window as the IPC traffic and cache aggregates.
-    pub fn per_type_24h_snapshot(&self) -> ([u64; TYPE_BUCKET_COUNT], [u64; TYPE_BUCKET_COUNT]) {
-        per_type_24h_from_buckets(&self.hourly_snapshot(), now_secs())
-    }
-
     /// Get up to ten UTC days, including the current partial day.
     /// Missing intervals remain absent; they are not synthesized as zero traffic.
     pub fn daily_snapshot(&self) -> Vec<TimeBucket> {

@@ -1,16 +1,9 @@
 //! Terminal event reader — bridges crossterm events into an async channel.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event as CtEvent, KeyEvent, MouseEvent};
 use tokio::sync::mpsc;
-
-/// How long the reader sleeps between checks while parked across the `$EDITOR`
-/// handoff (mod-02). Short enough that resume is near-instant, long enough not
-/// to spin a core while the operator edits.
-const PARK_POLL: Duration = Duration::from_millis(20);
 
 /// Events consumed by the main TUI loop.
 #[derive(Debug, PartialEq, Eq)]
@@ -140,11 +133,7 @@ fn classify(read: Option<CtEvent>, tick_due: bool) -> ReaderEmit {
 /// `huponexit` is off), `warden` is reparented to PID 1 with a closed pty, and
 /// the reader pegs a core forever. The watchdog catches that out of band, in
 /// well under a second.
-pub fn spawn_event_reader(
-    tick_rate: Duration,
-    suspended: Arc<AtomicBool>,
-    parked: Arc<AtomicBool>,
-) -> mpsc::UnboundedReceiver<Event> {
+pub fn spawn_event_reader(tick_rate: Duration) -> mpsc::UnboundedReceiver<Event> {
     let (tx, rx) = mpsc::unbounded_channel();
 
     // Hangup watchdog — see the fn-level docs for why this must be separate
@@ -176,21 +165,6 @@ pub fn spawn_event_reader(
         // heartbeat dot). Single tick-emit site → no double-emit on the idle path.
         let mut last_tick = Instant::now();
         loop {
-            // Editor handoff (mod-02): while suspended, the $EDITOR owns the tty.
-            // Park — stop calling event::poll/read so no byte is consumed and no
-            // Eof is synthesised — and ack via `parked` so the editor flow knows
-            // it is safe to leave raw mode. The hangup watchdog keeps running, so
-            // a pty death during editing is still caught.
-            if suspended.load(Ordering::Acquire) {
-                if tx.is_closed() {
-                    return; // receiver gone while parked — exit, don't spin
-                }
-                parked.store(true, Ordering::Release);
-                std::thread::sleep(PARK_POLL);
-                continue;
-            }
-            parked.store(false, Ordering::Release);
-
             let timeout = tick_rate.saturating_sub(last_tick.elapsed());
             let ready = match event::poll(timeout) {
                 Ok(ready) => ready,
@@ -384,37 +358,6 @@ mod tests {
         let emit = classify(Some(CtEvent::Paste("a.example.com".to_string())), false);
         assert_eq!(emit.event, Some(Event::Paste("a.example.com".to_string())));
         assert!(!emit.tick);
-    }
-
-    /// mod-02: when started already suspended the reader must park (ack via
-    /// `parked`) without ever reading the tty. Starting suspended means the
-    /// park gate trips on the very first iteration, so this is tty-independent
-    /// — it exercises the suspend→park ack the $EDITOR handoff relies on.
-    #[test]
-    fn reader_parks_when_suspended() {
-        let suspended = Arc::new(AtomicBool::new(true));
-        let parked = Arc::new(AtomicBool::new(false));
-        let rx = spawn_event_reader(
-            Duration::from_millis(33),
-            suspended.clone(),
-            Arc::clone(&parked),
-        );
-
-        // The reader should ack `parked` promptly without touching stdin.
-        let mut acked = false;
-        for _ in 0..50 {
-            if parked.load(Ordering::Acquire) {
-                acked = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(acked, "reader should ack parked while suspended");
-
-        // Clearing suspension is observed; dropping the receiver then exits the
-        // thread (no spin-forever leak).
-        suspended.store(false, Ordering::Release);
-        drop(rx);
     }
 
     // ── event-poll-hangup-eintr-spurious-eof ───────────────────────────

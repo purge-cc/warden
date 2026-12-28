@@ -58,7 +58,7 @@ A change that weakens a profile a device uses is tier 2:
 - A profile that a subnet, a schedule or the default profile setting names counts as holding more than one device. An unmapped device counts as being on the default profile.
 - An allow-direction blocklist on a profile in use is tier 2, however many devices it reaches.
 
-The repair path stays tier 1. One device may gain allow rules, each for a registrable domain, on a profile that holds no other device after the plan, as long as the device keeps every deny coverage it has now. To unblock a domain for one device: create a profile for it with the same deny coverage, add the allow rule there, and move the device onto it, in one plan.
+The repair path stays tier 1. One device may gain allow rules, each for a registrable domain, on a profile that holds no other device after the plan, as long as the device keeps every deny coverage it has now. If the device needs a new profile, keep the same deny coverage, add the allow rule there and move the device onto it in one plan.
 
 ## Tier 3: never through MCP
 
@@ -77,7 +77,7 @@ There is no tool for cluster and node changes, and no tool that approves a plan.
 
 ## Guardrails
 
-The default profile, the one unknown clients get, only gets stricter. A plan that weakens it in any way is refused whole. It is never tier 2: the operator cannot approve it through the agent, only make the change by hand. The refusals include:
+Through an agent the default profile only gets stricter, even with Automatic. A plan that weakens it in any way is refused whole. It is never tier 2: the operator cannot approve it through the agent, only make the change by hand. The refusals include:
 
 - `block_all` from true to false, or a list override to allow or ignore;
 - mounting a list that has allow rules on it, or adding an allow rule to a list mounted on it;
@@ -85,14 +85,11 @@ The default profile, the one unknown clients get, only gets stricter. A plan tha
 - unsubscribing from a deny list the default profile inherits;
 - changing which profile is the default, or replacing or deleting the default profile.
 
-To change filtering for one device, take the repair path above: put that device on its own profile and change that profile.
+The default profile can cover guests and unknown clients that no subnet places, as well as mapped devices with no other applicable profile. An agent reads untrusted data such as device names and log rows. Warden limits how widely a change prompted by that data can open access.
 
-Why the default profile only gets stricter: every unknown device and every guest gets it. An agent reads names it cannot trust, such as device names and query-log rows. An agent that such text steered must not be able to open the whole network.
-
-There are two ways through:
-
-- Put the device on a profile of its own, as the repair path says. Profiles do not inherit from each other. A later change to the default profile's Custom Lists, list overrides or `block_all` does not reach that profile, so the operator keeps the two in step by hand. Block lists are the exception: a profile with no override for a list uses the list's base direction, so a new subscription reaches both (object model topic).
-- Ask the operator to change the default profile by hand on the Warden host. To allow a domain on a Custom List the default profile mounts, the operator runs `warden custom-list add LIST DOMAIN --allow`. That rule also reaches every other profile that mounts the list. For a new list, the operator runs `warden custom-list create LIST`, adds the rule, and then runs `warden profile mount PROFILE --custom-list LIST` with PROFILE set to the default profile.
+- First try a targeted allow on the device's own profile if it covers only the selected devices and is separate from the default. Use a separate Custom List if the current list reaches others.
+- Otherwise ask before creating a dedicated profile or moving devices. Copy the old profile's lists, overrides, Custom List mounts and `block_all`, then add the requested allow on a separate list. Profiles do not inherit later changes to each other's settings. Edits to shared lists still reach both. Before asking for approval, explain who gains access and what else would be unblocked, including subdomains (troubleshoot workflow).
+- If the operator wants to loosen the default profile itself, explain how to do so by hand on the Warden host. To allow a domain on a Custom List the default profile mounts, the operator runs `warden custom-list add LIST DOMAIN --allow`. That rule also reaches every other profile that mounts the list. For a new list, the operator runs `warden custom-list create LIST`, adds the rule, and then runs `warden profile mount PROFILE --custom-list LIST` with PROFILE set to the default profile.
 
 Deletes take only unused objects: an empty group, a profile that nothing uses and that is not the default profile, an unmounted list, a label no device carries. A delete of an object in use is refused, and the refusal names what uses it. Move what uses it in one plan, then delete it in a later plan.
 

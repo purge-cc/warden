@@ -50,7 +50,7 @@ use crate::tui::app;
 use crate::tui::app::{App, EditField, EditListModal, EditModalMode, IntervalChoice, Leaf};
 use crate::tui::format::count as format_count;
 use crate::tui::modal_form;
-use crate::tui::mouse::{self, MouseAction, SortOrder};
+use crate::tui::mouse::{self, MouseAction};
 use crate::tui::theme::{self, T};
 
 /// Frozen empty-state message, pinned byte-for-byte by
@@ -163,7 +163,7 @@ fn compare_rows(a: &ListRowMeta, b: &ListRowMeta, column: usize, descending: boo
         4 => format_label(a.format).cmp(format_label(b.format)),
         5 => entries_display_count(a).cmp(&entries_display_count(b)),
         6 => a.dto.last_outcome.cmp(&b.dto.last_outcome),
-        7 => optional_order(refresh_timestamp(a), refresh_timestamp(b), descending),
+        7 => mouse::optional_order(refresh_timestamp(a), refresh_timestamp(b), descending),
         8 => a.used_by_profiles.cmp(&b.used_by_profiles),
         _ => Ordering::Equal,
     };
@@ -182,22 +182,6 @@ fn refresh_timestamp(meta: &ListRowMeta) -> Option<OffsetDateTime> {
         .last_refresh_at
         .as_deref()
         .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
-}
-
-fn optional_order<T: Ord>(left: Option<T>, right: Option<T>, descending: bool) -> Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) => {
-            let order = left.cmp(&right);
-            if descending {
-                order.reverse()
-            } else {
-                order
-            }
-        }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
 }
 
 fn direction_label(base: BlocklistBase) -> &'static str {
@@ -898,13 +882,16 @@ fn render_table(f: &mut Frame, area: Rect, app: &mut App, grouped: &[ListRowMeta
     let columns = list_columns(content.width);
     let sort = app.mouse.sort(Leaf::Lists);
     let header = Row::new(columns.iter().map(|column| {
-        Cell::from(sort_header(column.label, column.sort_column, sort)).style(
-            theme::table_heading_style(
-                column
-                    .sort_column
-                    .is_some_and(|index| sort.is_some_and(|order| order.column == index)),
-            ),
-        )
+        // A column without a sort index has no arrow.
+        let label = column.sort_column.map_or_else(
+            || column.label.to_string(),
+            |index| mouse::sort_label(column.label, index, sort),
+        );
+        Cell::from(label).style(theme::table_heading_style(
+            column
+                .sort_column
+                .is_some_and(|index| sort.is_some_and(|order| order.column == index)),
+        ))
     }))
     .style(theme::table_heading_style(false));
 
@@ -1200,14 +1187,6 @@ fn source_label(meta: &ListRowMeta) -> &'static str {
     }
 }
 
-fn sort_header(label: &str, column: Option<usize>, sort: Option<SortOrder>) -> String {
-    match sort.filter(|sort| Some(sort.column) == column) {
-        Some(sort) if sort.descending => format!("{label} ▼"),
-        Some(_) => format!("{label} ▲"),
-        None => label.to_string(),
-    }
-}
-
 fn status_of(s: &BlocklistStatusDto) -> (String, ratatui::style::Color) {
     let raw = s.last_outcome.as_str();
     if raw == "ok" {
@@ -1256,7 +1235,7 @@ fn status_of(s: &BlocklistStatusDto) -> (String, ratatui::style::Color) {
 /// is the failure class here, and this surface is where a
 /// disagreement costs the most.
 ///
-/// **Note what it deliberately is NOT.** `run_remove_silent`'s cascade
+/// **Note what it deliberately is NOT.** `run_remove_silent_locked`'s cascade
 /// rewrites the profiles that carry an *override* for the list
 /// (`p.lists.keys()`); this is the wider set that *depends* on it,
 /// override or inherited `base`. The two numbers can legitimately differ
@@ -1855,14 +1834,25 @@ fn catalog_on_cell(row: &app::CatalogPickerRow) -> (&'static str, ratatui::style
     }
 }
 
+// Match the character widths used by the catalog column formatters.
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('\u{2026}');
+        out
+    }
+}
+
 /// Left-pad-to-width, truncating with `…` when the text overruns.
 fn cat_cell(text: &str, width: usize) -> String {
-    format!("{:<width$}", super::rules::truncate(text, width))
+    format!("{:<width$}", truncate(text, width))
 }
 
 /// Right-aligned variant for the numeric column.
 fn cat_cell_right(text: &str, width: usize) -> String {
-    format!("{:>width$}", super::rules::truncate(text, width))
+    format!("{:>width$}", truncate(text, width))
 }
 
 /// The two pinned rows that name the columns: labels, then the `─┼─` rule.

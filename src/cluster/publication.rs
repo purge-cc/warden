@@ -9,6 +9,7 @@ use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::manifest::is_hash;
 use super::store::PrivateStore;
 use crate::config::write_lock::MigrationWriteLock;
 
@@ -931,13 +932,6 @@ fn validate_receipt_id(value: &str) -> anyhow::Result<()> {
         "invalid publication receipt identity"
     );
     Ok(())
-}
-
-fn is_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn digest(bytes: &[u8]) -> String {

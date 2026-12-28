@@ -18,16 +18,10 @@
 //!
 //! [`create_profile`]: purge_warden::cli::commands::target::create_profile
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
-
-use purge_warden::auth::token::hash_token;
-use purge_warden::dns::cache::DnsCache;
-use purge_warden::filter::FilterEngine;
 use purge_warden::ipc::protocol::{EcsPatch, IpcCommand, IpcResponse, ProfileUpdatePatch};
 use purge_warden::ipc::socket_client;
-use purge_warden::ipc::socket_server::{spawn_ipc_server, DaemonState};
+
+use super::{spawn_fixture, Fixture};
 
 const MASTER_SEED: &str = r#"schema_version = 5
 
@@ -40,99 +34,6 @@ display_name = "Default"
 [upstream]
 servers = ["192.0.2.1:53"]
 "#;
-
-/// Per-test fixture. Owns the tempdir (kept alive for the test scope),
-/// the spawned server `JoinHandle` (aborted on drop), the live socket
-/// path the client connects to, and the master config path the daemon
-/// edits.
-struct Fixture {
-    _tmp: tempfile::TempDir,
-    _server: tokio::task::JoinHandle<()>,
-    socket_path: PathBuf,
-    master: PathBuf,
-    token: String,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self._server.abort();
-    }
-}
-
-async fn spawn_fixture() -> Fixture {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let master = tmp.path().join("config.toml");
-    std::fs::write(&master, MASTER_SEED).expect("seed master config");
-    let socket_path = tmp.path().join("control.sock");
-
-    let token = "test-token-very-secret".to_string();
-    let token_hash = hash_token(&token);
-
-    let cache_config = purge_warden::config::settings::CacheConfig::default();
-    let state = DaemonState {
-        filter: Arc::new(FilterEngine::new()),
-        cache: DnsCache::new(&cache_config),
-        profiles: None,
-        query_load: Default::default(),
-        stats: None,
-        listen_addr: "127.0.0.1:15353".into(),
-        upstream_mode: "plain".into(),
-        upstream_count: 0,
-        upstream_servers: Vec::new(),
-        upstream_runtime: None,
-        list_count: 0,
-        started_at: Instant::now(),
-        shutdown_tx: None,
-        reload_tx: None,
-        api_token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(Some(token_hash))),
-        config_path: Some(master.clone()),
-        config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-        operator_rule_jobs: None,
-        list_statuses: None,
-        list_state: None,
-        local_records_hits: None,
-        log_ring: None,
-        notification_tx: None,
-        reload_coalescer: None,
-        oui_table: None,
-        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
-        list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
-            purge_warden::ipc::socket_server::ListManagerEndpoint::EmptyStable,
-        )),
-        // §4.32: integration test uses the test process's own euid so
-        // the peer-uid gate is a no-op (test connects through its own
-        // uid).
-        daemon_uid: purge_warden::ipc::socket_server::current_euid(),
-        resource_budget_store: purge_warden::resource_budget::types::new_store(),
-        #[cfg(feature = "cluster")]
-        cluster_observe: None,
-        #[cfg(feature = "cluster")]
-        node_controller: None,
-        mcp: None,
-        dns_allow_from: None,
-        audit: None,
-    };
-
-    let handle = spawn_ipc_server(socket_path.clone(), Arc::new(state))
-        .await
-        .expect("spawn_ipc_server");
-
-    // The listener is bound by `spawn_ipc_server` synchronously before
-    // returning, so the very first `socket_client::send_command` would
-    // succeed without a wait — but the accept loop spawns in a fresh
-    // tokio task that has not necessarily polled yet. Yield once so the
-    // accept loop is at `listener.accept().await` before the test fires
-    // its first command.
-    tokio::task::yield_now().await;
-
-    Fixture {
-        _tmp: tmp,
-        _server: handle,
-        socket_path,
-        master,
-        token,
-    }
-}
 
 fn read_master(fx: &Fixture) -> String {
     std::fs::read_to_string(&fx.master).expect("read master")
@@ -153,7 +54,7 @@ async fn expect_ok(fx: &Fixture, cmd: IpcCommand) -> String {
 /// the second step would fail with `no profile with id "hotfix-prof"`.
 #[tokio::test]
 async fn roundtrip_full_chain_create_to_remove() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     let id = "hotfix-prof";
 
     // 1. create
@@ -299,7 +200,7 @@ async fn roundtrip_full_chain_create_to_remove() {
 /// `IpcResponse::Error { message: "no profile with id \"X\"..." }`.
 #[tokio::test]
 async fn roundtrip_create_then_find_for_update() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     let id = "regression-prof";
 
     expect_ok(
@@ -342,7 +243,7 @@ async fn roundtrip_create_then_find_for_update() {
 /// disk state so a future regression in either function fails here.
 #[tokio::test]
 async fn roundtrip_remove_clears_named_map() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     let id = "ephemeral-prof";
 
     expect_ok(
@@ -420,7 +321,7 @@ fn line_diff(out: &mut String, before: &str, after: &str) {
 /// the transcript instead of comparing it, set `WARDEN_PIN_PRINT=1`.
 #[tokio::test]
 async fn ipc_writes_pin_replies_and_master_diffs() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
     let token = Some(fx.token.clone());
     let steps = vec![
         IpcCommand::ProfileCreate {

@@ -7,12 +7,8 @@
 //! config with no groups that field is dead by construction and no
 //! TUI path could create the first group without this leaf.
 //!
-//! *This module* still holds no write path and issues no IPC — it
-//! renders. The `a`/`e`/`d` modal, its submit path and the two writers
-//! behind it all live in `tui/mod.rs` and `tui/group_modal.rs`. The
-//! source here is `app.loaded_config`, read from disk: the same
-//! offline cohort the Subnets/Profiles/Rules leaves belong to. A
-//! successful write re-reads that field rather than adding a poller.
+//! The view reads `app.loaded_config`. A successful write refreshes that
+//! snapshot, so the view needs no separate poller.
 //!
 //! ## The distinction this view exists to make legible
 //!
@@ -65,7 +61,7 @@
 
 use std::cmp::Ordering;
 
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table};
@@ -76,7 +72,7 @@ use crate::tui::app::{App, Leaf};
 use crate::tui::detail_panel;
 use crate::tui::group_modal;
 use crate::tui::modal_form::{self, ValueKind};
-use crate::tui::mouse::{self, MouseAction, SortOrder};
+use crate::tui::mouse::{self, MouseAction};
 use crate::tui::theme::{self, CardRole, T};
 
 /// Below this width the master/detail split collapses to master-only.
@@ -116,14 +112,20 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         .as_ref()
         .map(|loaded| loaded.config.devices.clone())
     else {
-        render_no_config(f, area);
+        super::render_no_config(
+            f,
+            area,
+            "GROUPS",
+            "Configuration Unavailable",
+            CardRole::Analytics,
+        );
         return;
     };
     let groups = build_display_rows(app);
 
     if groups.is_empty() {
         if area.width >= NARROW_THRESHOLD {
-            let cols = split_list_detail(area);
+            let cols = detail_panel::split(area);
             let body = theme::filled_card(
                 f.buffer_mut(),
                 cols[0],
@@ -177,7 +179,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let cols = split_list_detail(area);
+    let cols = detail_panel::split(area);
 
     render_master(f, cols[0], app, &groups, &devices);
     if inline_editor_visible(area.width, app) {
@@ -185,20 +187,6 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         render_detail(f, cols[1], app, &groups, &devices);
     }
-}
-
-fn split_list_detail(area: Rect) -> [Rect; 2] {
-    let list_width = ((u32::from(area.width) * 42) / 100) as u16;
-    let overlap = u16::from(list_width > 0 && area.width > 0);
-    [
-        Rect::new(area.x, area.y, list_width, area.height),
-        Rect::new(
-            area.x + list_width.saturating_sub(overlap),
-            area.y,
-            area.width.saturating_sub(list_width) + overlap,
-            area.height,
-        ),
-    ]
 }
 
 // ── Membership ───────────────────────────────────────────────────────
@@ -286,10 +274,10 @@ fn render_master(f: &mut Frame, area: Rect, app: &mut App, groups: &[Group], dev
         CardRole::Analytics,
     );
     let constraints = group_constraints();
-    let columns = solved_columns(body, &constraints);
+    let columns = crate::tui::ui::table_column_rects(body, &constraints, COLUMN_SPACING, 0);
     let sort = app.mouse.sort(Leaf::Groups);
     let header = Row::new(HEADERS.iter().enumerate().map(|(index, label)| {
-        Cell::from(sort_header(label, index, sort)).style(theme::table_heading_style(
+        Cell::from(mouse::sort_label(label, index, sort)).style(theme::table_heading_style(
             sort.is_some_and(|order| order.column == index),
         ))
     }))
@@ -347,24 +335,6 @@ fn group_constraints() -> [Constraint; HEADERS.len()] {
         Constraint::Length(4),
         Constraint::Length(8),
     ]
-}
-
-fn solved_columns(area: Rect, constraints: &[Constraint]) -> Vec<Rect> {
-    Layout::horizontal(constraints.iter().copied())
-        .flex(Flex::Start)
-        .spacing(COLUMN_SPACING)
-        .split(Rect::new(0, 0, area.width, 1))
-        .iter()
-        .map(|column| Rect::new(area.x + column.x, area.y, column.width, 1))
-        .collect()
-}
-
-fn sort_header(label: &str, index: usize, sort: Option<SortOrder>) -> String {
-    match sort.filter(|sort| sort.column == index) {
-        Some(sort) if sort.descending => format!("{label} ▼"),
-        Some(_) => format!("{label} ▲"),
-        None => label.to_string(),
-    }
 }
 
 /// Index of `selected_id` in the current group list, or `None` when the
@@ -588,23 +558,6 @@ pub fn render_detail_overlay(f: &mut Frame, area: Rect, app: &App) {
     detail_panel::prepare(app, Leaf::Groups, group.id.as_str());
 }
 
-fn render_no_config(f: &mut Frame, area: Rect) {
-    let content = theme::filled_card(
-        f.buffer_mut(),
-        area,
-        "GROUPS",
-        "Configuration Unavailable",
-        CardRole::Analytics,
-    );
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            "  could not load config — fix it and press r to retry",
-            Style::default().fg(T.text_muted),
-        )),
-        content,
-    );
-}
-
 fn render_empty(f: &mut Frame, area: Rect) {
     let lines = vec![
         Line::from(Span::styled(
@@ -745,7 +698,8 @@ mod tests {
     #[test]
     fn solved_group_headers_have_exact_click_gutters() {
         let body = Rect::new(4, 8, 80, 1);
-        let columns = solved_columns(body, &group_constraints());
+        let columns =
+            crate::tui::ui::table_column_rects(body, &group_constraints(), COLUMN_SPACING, 0);
         assert_eq!(columns.first().unwrap().x, body.x);
         assert!(columns.last().unwrap().right() <= body.right());
         assert!(columns

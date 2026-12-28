@@ -545,7 +545,7 @@ fn owner_candidate_files_keeps_an_undeclared_class_dir() {
 
 /// A file reachable both through the convention AND through a declared
 /// glob is visited once, in the caller's own path spelling. A duplicate
-/// would make `undo_inner` stage two writes for one file.
+/// would make a caller stage two writes for one file.
 #[test]
 fn owner_candidate_files_dedups_a_doubly_reachable_file() {
     let dir = tmpdir();
@@ -709,8 +709,6 @@ servers = ["192.0.2.1:53"]
         effective_profile_for_device(&cfg, dev).map(|p| p.as_str().to_string()),
         Some("kids".to_string()),
     );
-    assert_eq!(count_devices_on_profile(&master, "kids"), 1);
-    assert_eq!(count_devices_on_profile(&master, "default"), 0);
 }
 
 // ── resolve_explicit_into_under containment (rev2606 rewrite-01) ──
@@ -2258,39 +2256,6 @@ ip = "192.0.2.50"
             let original = std::fs::read(&node.master).unwrap();
             let error = node.write_one("config.toml", &candidate).unwrap_err();
             assert_is_cs8_refusal(&error);
-            assert_eq!(std::fs::read(&node.master).unwrap(), original);
-        }
-    }
-
-    #[test]
-    fn legacy_membership_seam_refuses_modern_identity_and_unreviewed_policy() {
-        for (candidate, expected) in [
-            (
-                secondary_master(true).replace(
-                    "role = \"secondary\"",
-                    "role = \"secondary\"\nmembership_version = 1",
-                ),
-                "modern membership requires",
-            ),
-            (
-                secondary_master(true).replace("devices.d/*.toml", "unreviewed.d/*.toml"),
-                "cannot alter unrelated includes",
-            ),
-            (
-                format!("{}\n{DEVICE_SLICE}", secondary_master(true)),
-                "cannot replace policy",
-            ),
-        ] {
-            let node = Node::secondary();
-            let original = std::fs::read(&node.master).unwrap();
-            let guard = crate::config::write_lock::acquire_for_write(&node.master).unwrap();
-            let error = write_legacy_membership_validated_locked(
-                &guard,
-                &node.master,
-                &toml_value(&candidate),
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains(expected), "{error}");
             assert_eq!(std::fs::read(&node.master).unwrap(), original);
         }
     }

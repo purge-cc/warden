@@ -4,10 +4,9 @@
 //! `warden rule add …`, etc.) ends with `IpcCommand::Reload`. A script
 //! that fires 100 such commands in quick succession used to schedule
 //! 100 actual rebuild passes — 100 `ResolverMap` rebuilds, 100
-//! audit-log lines, 100 reload-loop trips. As the per-device overlay
-//! grows the rebuild cost, a coalescing window keeps this bounded:
-//! notifications received within 250 ms of the **first** wake collapse
-//! into a single rebuild request.
+//! audit-log lines, 100 reload-loop trips. A coalescing window keeps
+//! this bounded: notifications received within 250 ms of the **first**
+//! wake collapse into a single rebuild request.
 //!
 //! 100 sequential `IpcCommand::Reload` complete in ≤ 2 × 250 ms
 //! (≤ 8 actual rebuilds).

@@ -30,11 +30,6 @@
 //! `load_current_config` and the renderer — so the write half and the read half
 //! are measured against one artefact rather than two mocks.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
-
-use purge_warden::auth::token::hash_token;
 use purge_warden::cli::commands::profiles_v1::{
     format_list_policy_row, list_policy_clear_command, list_policy_rows, list_policy_set_command,
     parse_list_policy, ListPolicyRow, LIST_POLICY_DISABLED_NOTE, LIST_POLICY_INHERITED,
@@ -42,11 +37,10 @@ use purge_warden::cli::commands::profiles_v1::{
 };
 use purge_warden::config::loader::load_current_config;
 use purge_warden::config::schema::blocklist::ListPolicy;
-use purge_warden::dns::cache::DnsCache;
-use purge_warden::filter::FilterEngine;
 use purge_warden::ipc::protocol::{IpcCommand, IpcResponse};
 use purge_warden::ipc::socket_client;
-use purge_warden::ipc::socket_server::{spawn_ipc_server, DaemonState};
+
+use super::{spawn_fixture, Fixture};
 
 /// Five lists chosen so each row of the renderer is separately falsifiable.
 ///
@@ -119,88 +113,6 @@ lists = { flipped = "allow", same-as-base = "deny" }
 "#;
 
 // ── fixture ─────────────────────────────────────────────────────────
-
-struct Fixture {
-    _tmp: tempfile::TempDir,
-    _server: tokio::task::JoinHandle<()>,
-    socket_path: PathBuf,
-    master: PathBuf,
-    token: String,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self._server.abort();
-    }
-}
-
-/// Shape mirrors `tests/plp_s4b_ipc_list_policy.rs`. A local copy rather
-/// than an import: that file belongs to another lane, and a shared harness
-/// would make one lane's fixture edit break the other's tests.
-async fn spawn_fixture() -> Fixture {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let master = tmp.path().join("config.toml");
-    std::fs::write(&master, MASTER_SEED).expect("seed master config");
-    let socket_path = tmp.path().join("control.sock");
-
-    let token = "test-token-very-secret".to_string();
-    let token_hash = hash_token(&token);
-
-    let cache_config = purge_warden::config::settings::CacheConfig::default();
-    let state = DaemonState {
-        filter: Arc::new(FilterEngine::new()),
-        cache: DnsCache::new(&cache_config),
-        profiles: None,
-        query_load: Default::default(),
-        stats: None,
-        listen_addr: "127.0.0.1:15353".into(),
-        upstream_mode: "plain".into(),
-        upstream_count: 0,
-        upstream_servers: Vec::new(),
-        upstream_runtime: None,
-        list_count: 0,
-        started_at: Instant::now(),
-        shutdown_tx: None,
-        reload_tx: None,
-        api_token_hash: Arc::new(arc_swap::ArcSwap::from_pointee(Some(token_hash))),
-        config_path: Some(master.clone()),
-        config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-        operator_rule_jobs: None,
-        list_statuses: None,
-        list_state: None,
-        local_records_hits: None,
-        log_ring: None,
-        notification_tx: None,
-        reload_coalescer: None,
-        oui_table: None,
-        list_labels: Arc::new(arc_swap::ArcSwap::from_pointee(vec![None; 64])),
-        list_cmd_tx: Arc::new(arc_swap::ArcSwap::from_pointee(
-            purge_warden::ipc::socket_server::ListManagerEndpoint::EmptyStable,
-        )),
-        daemon_uid: purge_warden::ipc::socket_server::current_euid(),
-        resource_budget_store: purge_warden::resource_budget::types::new_store(),
-        #[cfg(feature = "cluster")]
-        cluster_observe: None,
-        #[cfg(feature = "cluster")]
-        node_controller: None,
-        mcp: None,
-        dns_allow_from: None,
-        audit: None,
-    };
-
-    let handle = spawn_ipc_server(socket_path.clone(), Arc::new(state))
-        .await
-        .expect("spawn_ipc_server");
-    tokio::task::yield_now().await;
-
-    Fixture {
-        _tmp: tmp,
-        _server: handle,
-        socket_path,
-        master,
-        token,
-    }
-}
 
 /// Send a command the CLI built, with the fixture's token attached.
 ///
@@ -370,7 +282,7 @@ fn plp_s4a_a_disabled_list_is_annotated_not_reported_as_ignore() {
 /// builder lands on disk and reads back through the renderer.
 #[tokio::test]
 async fn plp_s4a_each_of_the_three_states_round_trips_through_the_file() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
 
     for policy in LIST_POLICY_TOKENS {
         let resp = send(&fx, list_policy_set_command("default", "inherits", policy)).await;
@@ -399,7 +311,7 @@ async fn plp_s4a_each_of_the_three_states_round_trips_through_the_file() {
 /// easiest way to lose the model while every other test stays green.
 #[tokio::test]
 async fn plp_s4a_clear_is_not_set_ignore() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
 
     let resp = send(
         &fx,
@@ -446,7 +358,7 @@ async fn plp_s4a_clear_is_not_set_ignore() {
 /// and an empty table is removed rather than left as `lists = {}`.
 #[tokio::test]
 async fn plp_s4a_clearing_the_last_override_leaves_no_lists_table() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
 
     expect_ok(
         send(
@@ -481,7 +393,7 @@ async fn plp_s4a_clearing_the_last_override_leaves_no_lists_table() {
 /// defect this repo has already paid for once.
 #[tokio::test]
 async fn plp_s4a_an_unconsented_allow_override_is_refused_actionably() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
 
     let resp = send(
         &fx,
@@ -533,7 +445,7 @@ async fn plp_s4a_an_unconsented_allow_override_is_refused_actionably() {
 /// about the direction and not about the list.
 #[tokio::test]
 async fn plp_s4a_deny_and_ignore_on_an_unconsented_list_are_not_refused() {
-    let fx = spawn_fixture().await;
+    let fx = spawn_fixture(MASTER_SEED).await;
 
     for policy in [ListPolicy::Deny, ListPolicy::Ignore] {
         let resp = send(

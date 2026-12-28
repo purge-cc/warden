@@ -84,6 +84,8 @@ pub fn normalize_name(domain: &str) -> String {
 mod tests {
     use std::str::FromStr;
 
+    use hickory_proto::{serialize::binary::DecodeError, ProtoError};
+
     use super::*;
 
     #[test]
@@ -108,11 +110,10 @@ mod tests {
     fn label_too_long() {
         let long_label = "a".repeat(64);
         let domain = format!("{long_label}.com.");
-        let name = LowerName::from_str(&domain);
-        // hickory may reject this at parse time, which is also acceptable
-        if let Ok(name) = name {
-            assert!(matches!(validate_query(&name), Err(DnsError::LabelTooLong)));
-        }
+        assert!(matches!(
+            LowerName::from_str(&domain),
+            Err(ProtoError::Decode(DecodeError::LabelBytesTooLong(64)))
+        ));
     }
 
     #[test]
@@ -120,21 +121,9 @@ mod tests {
         // Build a name > 253 chars: 26 labels of 10 chars each = 285 chars
         let labels: Vec<String> = (0..26).map(|i| format!("abcdefgh{i:02}")).collect();
         let domain = format!("{}.", labels.join("."));
-        let name = LowerName::from_str(&domain);
-        if let Ok(name) = name {
-            assert!(matches!(validate_query(&name), Err(DnsError::NameTooLong)));
-        }
-    }
-
-    #[test]
-    fn too_many_labels() {
-        // 16 real labels exceeds our limit of 15
-        let labels: Vec<&str> = (0..16).map(|_| "a").collect();
-        let domain = format!("{}.", labels.join("."));
-        let name = LowerName::from_str(&domain).unwrap();
         assert!(matches!(
-            validate_query(&name),
-            Err(DnsError::TooManyLabels)
+            LowerName::from_str(&domain),
+            Err(ProtoError::Decode(DecodeError::DomainNameTooLong(_)))
         ));
     }
 

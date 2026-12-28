@@ -147,6 +147,112 @@ async fn secondary_force_and_scheduled_refresh_use_only_pinned_body_and_private_
         .is_none());
 }
 
+#[tokio::test]
+async fn secondary_wait_ignores_origin_attempts_and_preserves_the_ledger() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(CorpusStore::open(&root.path().join("config.toml")).unwrap());
+    let plan = plan(&["https://origin.example.test/rules"]);
+    let manifest = manifest(&store, &plan, &[b"blocked.example\n"]);
+    let mut live = manager(plan, Arc::new(FilterEngine::new()));
+    live.set_node_corpus_secondary(store, manifest).unwrap();
+    live.refresh_interval = Duration::from_secs(12 * 60 * 60);
+    let key = live.source_schedules.values().next().unwrap().key.clone();
+    let path = root.path().join("list_schedule_state.toml");
+    let now = time::macros::datetime!(2026-09-05 10:00:00 UTC);
+    for attempt in [
+        None,
+        Some(now - time::Duration::days(30)),
+        Some(now - time::Duration::seconds(1)),
+        Some(now + time::Duration::days(1)),
+    ] {
+        let mut ledger = ListScheduleState::default();
+        if let Some(at) = attempt {
+            ledger.record_success(key.clone(), at);
+        }
+        ledger.write_atomic(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        live.set_schedule_state(ledger.clone(), Some(path.clone()), true);
+        live.refresh_at_with_mode(now, RefreshMode::Scheduled).await;
+        assert_serves(&live, 1);
+        assert_eq!(live.next_loop_wait(now), live.refresh_interval);
+        assert_eq!(live.schedule_state, ledger);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    live.status_registry.record_cycle_with_qualifiers(
+        CycleOutcome::SpillRollbackFailed,
+        true,
+        true,
+        1,
+    );
+    assert_eq!(live.next_loop_wait(now), MAX_DEGRADED_REFRESH_INTERVAL);
+    live.refresh_at_with_mode(now, RefreshMode::Scheduled).await;
+    assert_serves(&live, 1);
+    assert_eq!(live.next_loop_wait(now), live.refresh_interval);
+
+    live.refresh_interval = Duration::from_secs(i64::MAX as u64);
+    let wait = live.next_loop_wait(now);
+    assert!(wait >= MIN_REFRESH_INTERVAL);
+    assert!(tokio::time::Instant::now().checked_add(wait).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn loaded_secondary_waits_a_full_interval_before_each_scheduled_check() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(CorpusStore::open(&root.path().join("config.toml")).unwrap());
+    let plan = plan(&["https://origin.example.test/rules"]);
+    let manifest = manifest(&store, &plan, &[b"blocked.example\n"]);
+    let filter = Arc::new(FilterEngine::new());
+    let mut live = manager(plan, Arc::clone(&filter));
+    live.set_node_corpus_secondary(store, manifest.clone())
+        .unwrap();
+    live.refresh_with_mode(RefreshMode::CacheOnly).await;
+    assert_serves(&live, 1);
+    let shards = filter.filter_gen_ids();
+    let registry = live.status_registry();
+    let (tx, rx) = mpsc::channel(1);
+    live.set_command_channel(rx);
+    let (started, mut worker) = oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let mut started = Some(started);
+    live.set_worker_hook_for_test(move |at| {
+        if at == "start" {
+            started.take().unwrap().send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    });
+    let task = live.spawn_refresh_loop();
+
+    // A same-body rebind waits behind any active worker without starting a cycle.
+    let rebind = || async {
+        let (completed, result) = oneshot::channel();
+        tx.send(ListManagerCommand::RebindSecondary {
+            manifest: manifest.clone(),
+            completed,
+        })
+        .await
+        .unwrap();
+        result.await.unwrap().unwrap();
+    };
+    tokio::time::advance(Duration::from_secs(59)).await;
+    tokio::select! {
+        _ = &mut worker => panic!("worker started before the first deadline"),
+        _ = rebind() => {}
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    worker.await.unwrap();
+    // A slow check spans several heartbeats. Its next interval starts on completion.
+    tokio::time::advance(Duration::from_secs(45)).await;
+    release.send(()).unwrap();
+    for (seconds, expected) in [(0, 2), (59, 2), (2, 3)] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        rebind().await;
+        assert_eq!(registry.cycle().seq, expected);
+        assert_eq!(filter.filter_gen_ids(), shards);
+    }
+    task.retire().await.unwrap();
+}
+
 /// A policy-only manifest moves a live secondary without a parse, and the
 /// pair it names can then be marked active. A manifest with another body, a
 /// damaged one, or a live corpus that never verified is refused.
@@ -571,6 +677,34 @@ async fn prepared_status_install_preserves_success_and_live_sequence_waiters() {
     assert_eq!(live.cycle().seq, previous + 1);
     assert_eq!(live.cycle().served_state, ServedState::IntentionalEmpty);
     assert!(Arc::ptr_eq(&candidate.status_registry, &live));
+}
+
+#[tokio::test]
+async fn cached_primary_can_wait_only_after_publication_with_no_auxiliary_work() {
+    let root = tempfile::tempdir().unwrap();
+    let lists = tempfile::tempdir().unwrap();
+    let store = Arc::new(CorpusStore::open(&root.path().join("config.toml")).unwrap());
+    write_list(lists.path(), FIRST, "blocked.example\n");
+    let mut primary = boot(&store, &[FIRST], lists.path()).await;
+    assert_serves(&primary, 1);
+    let now = OffsetDateTime::now_utc();
+    let schedule = primary.source_schedules[FIRST].clone();
+    primary.schedule_state.record_success(schedule.key, now);
+    assert_eq!(primary.initial_loop_wait(now), schedule.interval);
+    primary.set_node_auxiliary_refresh(Arc::new(|_, _| unreachable!()));
+    assert_eq!(primary.initial_loop_wait(now), Duration::ZERO);
+
+    let mut unpublished = on_lists(&[FIRST], lists.path());
+    unpublished.set_node_ip_sources(vec![SECOND.to_owned()]);
+    unpublished
+        .set_node_corpus_primary(store, artifact(), vec![])
+        .unwrap();
+    unpublished.load_disk_cache();
+    unpublished.refresh_with_mode(RefreshMode::CacheOnly).await;
+    unpublished.schedule_state = primary.schedule_state.clone();
+    assert_eq!(unpublished.served_state(), ServedState::Complete);
+    assert!(unpublished.node_corpus_generation().is_none());
+    assert_eq!(unpublished.initial_loop_wait(now), Duration::ZERO);
 }
 
 #[tokio::test]
@@ -1366,4 +1500,98 @@ async fn a_primary_publishes_no_corpus_until_every_ip_source_has_a_body() {
         .unwrap()
         .verify_auxiliary(&ips)
         .unwrap();
+}
+
+#[tokio::test]
+async fn verified_secondary_requires_exact_manifest_and_fingerprint_and_keeps_history() {
+    use crate::cli::commands::start::ListsFingerprint;
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(CorpusStore::open(&root.path().join("config.toml")).unwrap());
+    let url = "https://origin.example.test/rules";
+    let plan = plan(&[url]);
+    let first = manifest(&store, &plan, &[b"blocked.example\n"]);
+    store
+        .mark_active(&first.generation, &first.artifact)
+        .unwrap();
+    let make = |manifest| {
+        let mut m = manager(plan.clone(), Arc::new(FilterEngine::new()));
+        m.set_node_corpus_secondary(store.clone(), manifest)
+            .unwrap();
+        m
+    };
+    let mut origin = make(first.clone());
+    origin.refresh_with_mode(RefreshMode::CacheOnly).await;
+    let mut config = crate::config::schema::ConfigV1::test_scaffold();
+    let fingerprint = |cfg: &crate::config::schema::ConfigV1| {
+        ListsFingerprint::compute(cfg, &plan, &SourceTokenMap::default(), root.path())
+    };
+    let input = fingerprint(&config);
+    let prepared = origin.prepared_secondary(input.clone()).unwrap();
+    drop(origin);
+    let mut next = make(first.clone());
+    config.lists.max_entries += 1;
+    assert_eq!(next.adopt_secondary(&prepared, &fingerprint(&config)), None);
+    assert_eq!(next.filter.domain_count(), 0);
+    let different = manifest(&store, &plan, &[b"changed.example\n"]);
+    let mut mismatch = make(different);
+    assert_eq!(mismatch.adopt_secondary(&prepared, &input), None);
+    assert_eq!(mismatch.filter.domain_count(), 0);
+    let mut history = (*next.status_registry.status_for_url(url).unwrap()).clone();
+    let last = Some(OffsetDateTime::now_utc());
+    history.last_refresh_at = last;
+    next.status_registry.update_for_url(url, history);
+    assert_eq!(next.adopt_secondary(&prepared, &input), Some(1));
+    assert_serves(&next, 1);
+    let snapshot = next.status_registry.consistent_snapshot();
+    assert_eq!(snapshot.domain_count, 1);
+    assert_eq!(snapshot.rows[0].1.entries, 1);
+    assert_eq!(snapshot.rows[0].1.last_refresh_at, last);
+    assert_eq!(next.adopt_secondary(&prepared, &input), None);
+    std::fs::remove_file(store.object_path(&first.sources[0].body.sha256).unwrap()).unwrap();
+    assert!(next.verify_node_corpus().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn secondary_preflight_expires_only_the_matching_candidate() {
+    use crate::cli::commands::start::ListsFingerprint;
+    use crate::filter::operator_rules::{CompileAdmission, RuleCompileLimits};
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(CorpusStore::open(&root.path().join("config.toml")).unwrap());
+    let plan = plan(&["https://origin.example.test/rules"]);
+    let fingerprint = ListsFingerprint::compute(
+        &crate::config::schema::ConfigV1::test_scaffold(),
+        &plan,
+        &SourceTokenMap::default(),
+        root.path(),
+    );
+    let mut origin = manager(plan.clone(), Arc::new(FilterEngine::new()));
+    let first = manifest(&store, &plan, &[b"first.example\n"]);
+    origin
+        .set_node_corpus_secondary(store.clone(), first.clone())
+        .unwrap();
+    origin.refresh_with_mode(RefreshMode::CacheOnly).await;
+    let limits = RuleCompileLimits::default();
+    let runtime = Arc::new(crate::operator_rules::PolicyCandidateRuntime::new(
+        CompileAdmission::new(limits.max_compiled_bytes_total, 1).unwrap(),
+    ));
+    let stage = |secs| {
+        runtime.stage_secondary(
+            origin.prepared_secondary(fingerprint.clone()).unwrap(),
+            Duration::from_secs(secs),
+        )
+    };
+    stage(2);
+    tokio::task::yield_now().await;
+    stage(10);
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert!(runtime.take_secondary("different generation").is_none());
+    assert!(runtime.take_secondary(&first.generation).is_some());
+    assert!(runtime.take_secondary(&first.generation).is_none());
+    stage(2);
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert!(runtime.take_secondary(&first.generation).is_none());
 }

@@ -152,49 +152,6 @@ fn paste_is_inert_in_subnet_remove_confirm() {
     assert!(app.subnets.modal.is_some());
 }
 
-// ── modals-01: the three arms `focused_text_buffer` was missing ────────
-
-#[test]
-fn paste_reaches_rule_add_modal_domain_field() {
-    let mut app = App::new();
-    app.active_leaf = Leaf::Rules;
-    app.rules.add_modal = Some(rule_add_modal::RuleAddModal::open(&app));
-    // `RuleAddModal::open` defaults focus to Domain.
-    handle_paste(&mut app, "ads.example.com".to_string());
-    assert_eq!(
-        app.rules.add_modal.as_ref().unwrap().domain,
-        "ads.example.com"
-    );
-}
-
-#[test]
-fn paste_is_inert_in_rule_edit_modal() {
-    use crate::filter::rules::RuleAction;
-    use crate::tui::app::{RuleEditFocus, RuleEditModal, RuleEditMode, RuleScope, ScopeChoice};
-
-    let mut app = App::new();
-    app.active_leaf = Leaf::Rules;
-    app.rules.edit_modal = Some(RuleEditModal {
-        rule_id: "r-1".into(),
-        raw_rule: "||ads.example.com^".into(),
-        original_action: RuleAction::Block,
-        original_scope: RuleScope::Default,
-        original_references: Vec::new(),
-        current_action: RuleAction::Block,
-        current_scope_choice: ScopeChoice::Default,
-        scope_options: vec![ScopeChoice::Default],
-        focus: RuleEditFocus::Action,
-        mode: RuleEditMode::Edit,
-        error_message: None,
-        status_message: None,
-        submitting: false,
-    });
-    assert!(
-        focused_text_buffer(&mut app).is_none(),
-        "picker/confirm only — paste must not fall through past this gate"
-    );
-}
-
 #[test]
 fn paste_reaches_custom_list_add_form_id_field() {
     let mut app = App::new();

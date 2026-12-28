@@ -288,16 +288,6 @@ impl RuleField {
         RuleField::Submit,
         RuleField::Cancel,
     ];
-
-    pub fn next(self) -> Self {
-        let i = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
-    }
-
-    pub fn prev(self) -> Self {
-        let i = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
-        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
-    }
 }
 
 /// What the rule form does to the pack on Enter.
@@ -502,7 +492,7 @@ pub struct RuleRemoveConfirm {
     pub domain: String,
     /// Every backend row that names this domain, in snapshot order.
     ///
-    /// **`remove_rule` matches on the domain alone and takes BOTH
+    /// **The removal takes every simple rule that names the domain, in BOTH
     /// directions**, so a domain present as an allow and as a deny loses
     /// two lines to one keystroke. The row under the cursor shows one of
     /// them and nothing on it hints at the other, so the confirm counts
@@ -1021,9 +1011,9 @@ fn rule_hint(f: RuleField, edit: bool) -> &'static str {
 ///
 /// Single-key rather than a typed gate: one rule is recoverable by typing
 /// it again, where a whole list is not. What it MUST carry instead is the
-/// bidirectionality — `remove_rule` matches the domain alone, so the
-/// operator who meant to drop one direction has no way to learn from the
-/// row that the other one goes too.
+/// bidirectionality — the removal takes every simple rule that names the
+/// domain, so the operator who meant to drop one direction has no way to
+/// learn from the row that the other one goes too.
 pub fn rule_remove_notice(rc: &RuleRemoveConfirm) -> NoticeSpec {
     let mut prose = vec![ProseRow::emphasis(rc.domain.clone(), ValueKind::Blocking)];
     if rc.takes_more_than_one_line() {

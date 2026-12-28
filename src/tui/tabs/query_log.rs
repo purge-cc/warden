@@ -254,17 +254,6 @@ pub(crate) fn advanced_predicate_count(app: &App) -> usize {
         .count()
 }
 
-/// Char-count truncation keeping the **tail**, with a leading ellipsis.
-/// The Filters search fields append-edit at the end (the `_` cursor is the
-/// last char), so when a long query exceeds its width budget we keep the
-/// trailing window and drop the head — the operator always sees what they
-/// are typing. Distinct from `tabs::rules::truncate`, which keeps the head
-/// for id/rule labels. UTF-8-correct (counts chars, never byte-slices).
-/// Shared by `tabs::lists` and `tabs::rules` filter cards (qlog-02 root).
-pub(crate) fn truncate_tail(s: &str, max_chars: usize) -> String {
-    crate::tui::text::fit_tail(s, max_chars)
-}
-
 /// Re-anchor to the same complete record when polling shifts the page.
 /// Timestamp/domain/IP alone collide for semantically different requests.
 pub fn entry_key(e: &crate::ipc::protocol::QueryLogDto) -> crate::tui::app::QueryLogEntryKey {
@@ -601,7 +590,7 @@ mod tests {
 
     #[test]
     fn tail_truncation_uses_display_cells_and_keeps_graphemes() {
-        let clipped = truncate_tail("cafe\u{301}-端末.example", 8);
+        let clipped = crate::tui::text::fit_tail("cafe\u{301}-端末.example", 8);
         assert!(crate::tui::text::width(&clipped) <= 8);
         assert!(!clipped.contains('\u{fffd}'));
         assert!(clipped.starts_with('…'));

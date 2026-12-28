@@ -233,6 +233,47 @@ fn root_file_no_follow_planner_refuses_symlink_parents_and_leaves() {
     assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
 }
 
+/// Every managed pack write names its target here, so these spellings must
+/// fail even when the file they reach is inside the tree.
+#[test]
+fn root_file_no_follow_planner_refuses_paths_that_do_not_name_a_file_under_the_root() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("packs")).unwrap();
+    let pack = root.path().join("packs/a.txt");
+    std::fs::write(&pack, "sentinel").unwrap();
+    let guard = acquire_for_write(&root.path().join("config.toml")).unwrap();
+
+    for (path, reason) in [
+        (pack.as_path(), "must be root-relative"),
+        (Path::new("/outside/a.txt"), "must be root-relative"),
+        (Path::new("../a.txt"), "must not contain `..`"),
+        (Path::new("packs/../packs/a.txt"), "must not contain `..`"),
+        (Path::new("packs/a.txt/"), "must name a file"),
+        (Path::new("packs/a.txt/."), "must name a file"),
+        (Path::new(""), "non-canonical member key"),
+        (Path::new("."), "non-canonical member key"),
+        (
+            Path::new("packs/.warden-config.lock"),
+            "reserved config namespace",
+        ),
+    ] {
+        let error = guard
+            .tree_io()
+            .plan_root_file_no_follow(path)
+            .err()
+            .unwrap_or_else(|| panic!("{} must be refused", path.display()));
+        assert!(
+            error.to_string().contains(reason),
+            "{}: {error:#}",
+            path.display()
+        );
+    }
+    assert!(guard
+        .tree_io()
+        .plan_root_file_no_follow(Path::new("packs/a.txt"))
+        .is_ok());
+}
+
 #[test]
 fn root_file_no_follow_planner_accepts_only_regular_single_link_existing_leaves() {
     let root = tempfile::tempdir().unwrap();

@@ -1695,5 +1695,7 @@ fn a_drifted_done_record_does_not_fence_but_refuses_a_reverse_run() {
 #[test]
 fn relocate_remedies_never_name_warden_tui() {
     // `warden tui` is not a command; the remedies name `warden dashboard`.
-    assert!(!include_str!("../relocate.rs").contains("warden tui"));
+    let source = include_str!("../relocate.rs");
+    assert!(source.contains("`warden dashboard`"));
+    assert!(!source.contains("warden tui"));
 }

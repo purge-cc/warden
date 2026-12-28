@@ -1,26 +1,16 @@
 //! an earlier release (Query Log Quick-Action UX) — T5 frozen-strings test.
 //!
 //! Pins byte-for-byte the three neutral footer messages introduced in
-//! T2 (`QUERY_NOT_ACTIONABLE_*` in `src/tui/tabs/query_log.rs`) plus a
-//! regression net over the four rule-action templates already pinned
-//! by an earlier release in `tests/frozen_strings_s43.rs`. Re-asserting the
-//! S43 strings here is intentional: an accidental removal of the S43
-//! file (or a careless edit) cannot leave them unprotected, because
-//! this file would still fail.
+//! T2 (`QUERY_NOT_ACTIONABLE_*` in `src/tui/tabs/query_log.rs`).
 //!
 //! See the design notes §3 for the authoritative
-//! status → message mapping the three new strings implement, and §4 for
-//! the lexicon decision (D3) that keeps the four S43 templates locked
-//! while the modal title/header copy changes around them.
+//! status → message mapping the three strings implement.
 //!
 //! When a string MUST change for legitimate reasons (UX re-wording,
-//! typo fix), update the literal here AND the §3 / §4 design-doc
-//! tables in the same commit. Byte-for-byte equality has no escape
+//! typo fix), update the literal here AND the §3 design-doc table in the
+//! same commit. Byte-for-byte equality has no escape
 //! hatch — that is the entire point of this trip-wire.
 
-use purge_warden::cli::commands::rules::{
-    RULE_APPLIED_DEFAULT, RULE_APPLIED_DEVICE, RULE_APPLIED_PROFILE, RULE_UNDO_OK,
-};
 use purge_warden::tui::{
     QUERY_NOT_ACTIONABLE_LOCAL, QUERY_NOT_ACTIONABLE_REFUSED, QUERY_NOT_ACTIONABLE_UNKNOWN,
 };
@@ -54,35 +44,4 @@ fn query_not_actionable_unknown_byte_for_byte() {
         QUERY_NOT_ACTIONABLE_UNKNOWN,
         "This query status is not actionable from the Query Log."
     );
-}
-
-// ── an earlier release — rule action templates (regression net) ────────────
-
-#[test]
-fn rule_applied_device_byte_for_byte() {
-    assert_eq!(
-        RULE_APPLIED_DEVICE,
-        "{verb} {domain} on {device}. Other devices unaffected. To undo: warden rule undo"
-    );
-}
-
-#[test]
-fn rule_applied_profile_byte_for_byte() {
-    assert_eq!(
-        RULE_APPLIED_PROFILE,
-        "{verb} {domain} on profile '{profile}'. Affects {n} devices currently. To undo: warden rule undo"
-    );
-}
-
-#[test]
-fn rule_applied_default_byte_for_byte() {
-    assert_eq!(
-        RULE_APPLIED_DEFAULT,
-        "{verb} {domain} for unknown devices. Existing devices on a profile are unaffected. To undo: warden rule undo"
-    );
-}
-
-#[test]
-fn rule_undo_ok_byte_for_byte() {
-    assert_eq!(RULE_UNDO_OK, "Removed last rule '{id}' ({rule_string}).");
 }

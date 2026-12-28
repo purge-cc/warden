@@ -5,7 +5,7 @@
 //! All operations are zero-lock; the filter engine and profile resolver use ArcSwap for reads.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -43,11 +43,7 @@ use crate::tracking::{LocalRecordsHits, LocalRecordsScopeKey, StatsEngine};
 use crate::upstream::Upstream;
 
 #[cfg(test)]
-use crate::filter::engine::{domain_matches_set, FilterResult};
-#[cfg(test)]
 use crate::profiles::profile::ResolvedProfile;
-#[cfg(test)]
-use crate::profiles::{apply_overlay, DeviceOverlay, LayerHits, OverlayDecision};
 
 #[cfg(feature = "dnssec")]
 use super::dnssec_validator::{DnssecDecision, DnssecValidator};
@@ -287,32 +283,73 @@ fn tunneling_rate_gate_applies(record_type: RecordType, domain: &str) -> bool {
     record_type != RecordType::PTR || !is_reverse_zone(domain)
 }
 
-/// Fallback TTL stamped on a dynamic device `network_name` answer when the
-/// boot path never handed the handler the operator's value.
-///
-/// Must stay equal to `LocalDnsConfig::default().dynamic_ttl_secs` — a
-/// handler that silently answered with a different TTL than the config
-/// documents would be indistinguishable from a broken reload. Pinned by
-/// `default_dynamic_ttl_matches_config_default` so drift fails the build
-/// rather than the operator's cache.
-const DEFAULT_DYNAMIC_TTL_SECS: u32 = 30;
+// A single failed fetch can wake many waiters. Limit only the repeated
+// outage diagnostics, never the replies or the per-query counters.
+struct OutageLog {
+    origin: Instant,
+    next_secs: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+impl OutageLog {
+    const WINDOW_SECS: u64 = 10;
+
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            next_secs: AtomicU64::new(0),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+
+    fn report(&self, error: &DnsError) -> Option<u64> {
+        if !matches!(
+            error,
+            DnsError::AllUpstreamsFailed | DnsError::CircuitBreakerOpen
+        ) {
+            return Some(0);
+        }
+        let now = self.origin.elapsed().as_secs();
+        let next = self.next_secs.load(Ordering::Relaxed);
+        if now >= next
+            && self
+                .next_secs
+                .compare_exchange(
+                    next,
+                    now + Self::WINDOW_SECS,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            Some(self.suppressed.swap(0, Ordering::Relaxed))
+        } else {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
 
 /// Forwards non-blocked queries to upstream, returns canned responses for blocked ones.
 /// Cache sits between filter and upstream on the hot path.
 pub struct ForwardHandler {
     upstream: Arc<dyn Upstream>,
+    // A successful stale fallback must not silence the first SERVFAIL.
+    upstream_failure_log: OutageLog,
+    stale_fallback_log: OutageLog,
     filter: Arc<FilterEngine>,
     cache: DnsCache,
     profiles: Option<Arc<ProfileResolver>>,
     stats: Option<Arc<StatsEngine>>,
     security: Option<Arc<SecurityLayer>>,
+    /// Read only without `profiles`: a resolver brings its own global table.
     local_records: Option<Arc<LocalRecords>>,
     ip_filter: Option<Arc<IpFilter>>,
     /// Source-IP allow list. Inner `None` or empty means accept all
     /// sources. Pre-parsed so the hot path only does bitwise CIDR compares.
     ///
     /// Wrapped in `Arc<ArcSwapOption<_>>` so a config reload can re-derive the
-    /// ACL live (`cli::commands::start::handle_reload`) without a daemon
+    /// ACL live (`cli::commands::start::reload::handle_reload`) without a daemon
     /// restart: the reload path holds a clone of this same `Arc` (handed out
     /// by [`Self::allow_from_handle`]) and calls `.store(..)`. Per-query reads
     /// stay lock-free — a single `ArcSwapOption::load`.
@@ -330,34 +367,6 @@ pub struct ForwardHandler {
     /// profile-scope or global probe hit. `None` skips the increment —
     /// used by tests / fixtures that don't need the counter wired.
     local_records_hits: Option<Arc<LocalRecordsHits>>,
-    /// `local_dns.dynamic_ttl_secs` — the TTL stamped on a dynamic device
-    /// `network_name` answer. Short by design: the address it carries is
-    /// whatever ARP saw a moment ago, so a long TTL would outlive the DHCP
-    /// lease it was derived from.
-    ///
-    /// `Arc<AtomicU32>` for the same reason `allow_from` is an
-    /// `Arc<ArcSwapOption<_>>` and not a plain field: the handler is moved
-    /// into `DnsServer::new` by value, so the reload path cannot
-    /// reach it through a reference. It holds a clone of this `Arc`
-    /// (handed out by [`Self::dynamic_ttl_handle`]) and stores the new
-    /// value directly. A plain `u32` here would make the setting
-    /// boot-only, which is the one behaviour an operator editing a TTL
-    /// would never expect — `local_dns.ttl_secs` hot-reloads via
-    /// `LocalRecords::swap` in the same reload.
-    ///
-    /// Read once per *matched* network-name query (a single relaxed load),
-    /// never on the general hot path.
-    dynamic_ttl_secs: Arc<AtomicU32>,
-    /// `local_dns.nodata_for_missing_types` — whether a configured device
-    /// `network_name` answers NODATA (instead of falling through to
-    /// upstream) for a qtype other than A. Same anti-leak rationale as the
-    /// static `local_dns` `NodataSynthesis` path.
-    /// Default `true`, matching the config default. `Arc<AtomicBool>` for
-    /// the same reason as `dynamic_ttl_secs`: the reload path stores the new
-    /// value through [`Self::nodata_for_missing_types_network_name_handle`]
-    /// in the same step that swaps the static table, so the whole
-    /// `[local_dns]` section applies on reload.
-    nodata_for_missing_types_network_name: Arc<AtomicBool>,
     /// Latching readiness gate: `false` until a filter generation has
     /// been installed. Defaults to **open** so every construction that
     /// does not opt in is unaffected; `start.rs` seeds it closed on the
@@ -397,6 +406,8 @@ pub struct ForwardHandler {
 impl ForwardHandler {
     /// Create a new handler with shared upstream resolver, filter engine, and cache.
     /// If `profiles` is None, falls back to `is_blocked()` (legacy flat filter).
+    /// `local_records` is used only if `profiles` is None: the resolver carries
+    /// the global records of its own config.
     /// If `stats` is Some, records per-query statistics (atomics only).
     /// If `security` is Some, applies rate limiting, RRL, tunneling detection, anti-bypass.
     /// If `allow_from` is Some and non-empty, queries from sources outside the
@@ -419,6 +430,8 @@ impl ForwardHandler {
     ) -> Self {
         Self {
             upstream,
+            upstream_failure_log: OutageLog::new(),
+            stale_fallback_log: OutageLog::new(),
             filter,
             cache,
             profiles,
@@ -433,8 +446,6 @@ impl ForwardHandler {
             cname_max_depth,
             local_records_hits: None,
             load: Arc::new(QueryLoad::default()),
-            dynamic_ttl_secs: Arc::new(AtomicU32::new(DEFAULT_DYNAMIC_TTL_SECS)),
-            nodata_for_missing_types_network_name: Arc::new(AtomicBool::new(true)),
             filter_ready: ReadinessGate::new(true),
             gate_refusal_logged: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "dnssec")]
@@ -472,48 +483,6 @@ impl ForwardHandler {
     pub fn with_filter_ready(mut self, gate: ReadinessGate) -> Self {
         self.filter_ready = gate;
         self
-    }
-
-    /// Set `local_dns.dynamic_ttl_secs` — the TTL on dynamic device
-    /// `network_name` answers. Same post-construction setter pattern as
-    /// [`Self::with_local_records_hits`]: widening [`Self::new`] would break
-    /// every existing caller and integration-test fixture for a value only
-    /// the daemon boot path knows.
-    ///
-    /// Unset, the handler answers with `DEFAULT_DYNAMIC_TTL_SECS`, which is
-    /// the config default — so a caller that forgets this is wrong only for
-    /// operators who tuned the value, never for the default install.
-    pub fn with_dynamic_ttl_secs(self, secs: u32) -> Self {
-        self.dynamic_ttl_secs
-            .store(secs, std::sync::atomic::Ordering::Relaxed);
-        self
-    }
-
-    /// Hand out a clone of the shared dynamic-TTL cell so a config reload can
-    /// apply a new `local_dns.dynamic_ttl_secs` without a daemon restart.
-    /// Mirrors [`Self::allow_from_handle`] exactly, and for the same reason:
-    /// the handler is moved into the DNS server by value, so grab the handle
-    /// right before that move.
-    pub fn dynamic_ttl_handle(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.dynamic_ttl_secs)
-    }
-
-    /// Set `local_dns.nodata_for_missing_types` for dynamic device
-    /// `network_name` answers. Same post-construction setter pattern as
-    /// [`Self::with_dynamic_ttl_secs`]. Unset, the handler defaults to
-    /// `true` — the config default — so a caller that forgets this only
-    /// gets it wrong for operators who deliberately opted out.
-    pub fn with_nodata_for_missing_types_network_name(self, enabled: bool) -> Self {
-        self.nodata_for_missing_types_network_name
-            .store(enabled, std::sync::atomic::Ordering::Relaxed);
-        self
-    }
-
-    /// Hand out a clone of the shared `nodata_for_missing_types` cell for
-    /// device `network_name` answers, so a config reload can apply it
-    /// without a daemon restart. Same pattern as [`Self::dynamic_ttl_handle`].
-    pub fn nodata_for_missing_types_network_name_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.nodata_for_missing_types_network_name)
     }
 
     /// Hand out a clone of the shared source-ACL cell. The handler is
@@ -620,7 +589,9 @@ impl RequestHandler for ForwardHandler {
         match self.handle_inner(request, &mut response_handle).await {
             Ok(info) => info,
             Err(e) => {
-                tracing::error!("request failed: {e}");
+                if let Some(suppressed) = self.upstream_failure_log.report(&e) {
+                    tracing::error!(suppressed, "request failed: {e}");
+                }
                 send_servfail(request, &mut response_handle).await
             }
         }
@@ -1222,66 +1193,71 @@ impl ForwardHandler {
         // Local DNS records — bypass filter, cache, and upstream entirely.
         // (Global table. Owns PTR / reverse-DNS synthesis, which
         // profile-scope deliberately skips.)
-        if let Some(local) = local_records {
-            match local.lookup(domain, record_type) {
-                LocalLookup::Hit { records, apex } => {
-                    tracing::debug!(domain, ?record_type, "LOCAL DNS");
-                    // Bump the global-scope hit counter, keyed by the
-                    // matched record's apex (not the raw QNAME) so a wildcard
-                    // subdomain flood rolls up under one key.
-                    if let Some(hits) = local_records_hits {
-                        hits.record_hit(LocalRecordsScopeKey::Global, &apex);
-                    }
-                    self.record_outcome(&QueryDecision {
-                        client_ip,
-                        domain,
-                        client_name: early_device_name,
-                        client_profile: None,
-                        record_type,
-                        record_type_str: record_type_str(record_type),
-                        outcome: "LOCAL",
-                        elapsed_micros: start.elapsed().as_micros() as u64,
-                        blocked: false,
-                        cached: false,
-                        cache_negative_hit: false,
-                        cname_chain_via: None,
-                        rewrote_from: rewrote_from.as_deref(),
-                        block_list_bit: None,
-                    });
-                    return Ok(send_local(request, &records, response_handle).await);
+        // The table comes from the resolution, so a reload cannot put a new
+        // global table next to the profile of the old config, or the reverse.
+        let global = match (&resolution_opt, local_records) {
+            (Some(resolution), _) => resolution.global_records().lookup(domain, record_type),
+            (None, Some(own)) => own.lookup(domain, record_type),
+            (None, None) => LocalLookup::Miss,
+        };
+        match global {
+            LocalLookup::Hit { records, apex } => {
+                tracing::debug!(domain, ?record_type, "LOCAL DNS");
+                // Bump the global-scope hit counter, keyed by the
+                // matched record's apex (not the raw QNAME) so a wildcard
+                // subdomain flood rolls up under one key.
+                if let Some(hits) = local_records_hits {
+                    hits.record_hit(LocalRecordsScopeKey::Global, &apex);
                 }
-                // The name is locally authoritative but holds no records
-                // of this qtype — answer NODATA instead of leaking the
-                // internal hostname upstream (where a private-TLD
-                // NXDOMAIN would negative-cache the whole *name*, RFC 2308,
-                // breaking the types we DO hold). No hit-counter bump: the
-                // TUI counter tracks record fires, and no record fired.
-                LocalLookup::NodataSynthesis { ttl } => {
-                    tracing::debug!(
-                        domain,
-                        ?record_type,
-                        "LOCAL DNS (name defined, qtype NODATA)"
-                    );
-                    self.record_outcome(&QueryDecision {
-                        client_ip,
-                        domain,
-                        client_name: early_device_name,
-                        client_profile: None,
-                        record_type,
-                        record_type_str: record_type_str(record_type),
-                        outcome: "LOCAL",
-                        elapsed_micros: start.elapsed().as_micros() as u64,
-                        blocked: false,
-                        cached: false,
-                        cache_negative_hit: false,
-                        cname_chain_via: None,
-                        rewrote_from: rewrote_from.as_deref(),
-                        block_list_bit: None,
-                    });
-                    return Ok(send_soa_nodata(request, ttl, response_handle).await);
-                }
-                LocalLookup::Miss => {}
+                self.record_outcome(&QueryDecision {
+                    client_ip,
+                    domain,
+                    client_name: early_device_name,
+                    client_profile: None,
+                    record_type,
+                    record_type_str: record_type_str(record_type),
+                    outcome: "LOCAL",
+                    elapsed_micros: start.elapsed().as_micros() as u64,
+                    blocked: false,
+                    cached: false,
+                    cache_negative_hit: false,
+                    cname_chain_via: None,
+                    rewrote_from: rewrote_from.as_deref(),
+                    block_list_bit: None,
+                });
+                return Ok(send_local(request, &records, response_handle).await);
             }
+            // The name is locally authoritative but holds no records
+            // of this qtype — answer NODATA instead of leaking the
+            // internal hostname upstream (where a private-TLD
+            // NXDOMAIN would negative-cache the whole *name*, RFC 2308,
+            // breaking the types we DO hold). No hit-counter bump: the
+            // TUI counter tracks record fires, and no record fired.
+            LocalLookup::NodataSynthesis { ttl } => {
+                tracing::debug!(
+                    domain,
+                    ?record_type,
+                    "LOCAL DNS (name defined, qtype NODATA)"
+                );
+                self.record_outcome(&QueryDecision {
+                    client_ip,
+                    domain,
+                    client_name: early_device_name,
+                    client_profile: None,
+                    record_type,
+                    record_type_str: record_type_str(record_type),
+                    outcome: "LOCAL",
+                    elapsed_micros: start.elapsed().as_micros() as u64,
+                    blocked: false,
+                    cached: false,
+                    cache_negative_hit: false,
+                    cname_chain_via: None,
+                    rewrote_from: rewrote_from.as_deref(),
+                    block_list_bit: None,
+                });
+                return Ok(send_soa_nodata(request, ttl, response_handle).await);
+            }
+            LocalLookup::Miss => {}
         }
 
         // Dynamic device network names. Probed AFTER the static
@@ -1308,10 +1284,14 @@ impl ForwardHandler {
         // returning `None` conflates two answers that must diverge here:
         // "not one of our names" (fall through, silently) and "ours, but the
         // device is offline" (NXDOMAIN).
-        if let Some(resolver) = profiles {
-            if resolver.network_name_is_configured(domain) {
+        //
+        // Both probes and the two `[local_dns]` values below come from the map
+        // of the resolution, like the global table above: a reload that moves
+        // a name from a device to that table cannot hide it from this query.
+        if let (Some(resolver), Some(resolution)) = (profiles, &resolution_opt) {
+            if resolution.network_name_is_configured(domain) {
                 if record_type == RecordType::A {
-                    match resolver.resolve_network_name(domain) {
+                    match resolver.resolve_network_name(resolution, domain) {
                         Some(IpAddr::V4(ip)) => {
                             // Owner = the QNAME itself, taken from the already
                             // parsed query rather than rebuilt from `domain`:
@@ -1323,9 +1303,7 @@ impl ForwardHandler {
                             // Safe because no rewrite has fired yet at this
                             // point — `domain` is still `name` minus its root
                             // dot.
-                            let ttl = self
-                                .dynamic_ttl_secs
-                                .load(std::sync::atomic::Ordering::Relaxed);
+                            let ttl = resolution.local_dns().dynamic_ttl_secs;
                             let record =
                                 Record::from_rdata(Name::from(name.clone()), ttl, RData::A(A(ip)));
                             tracing::debug!(domain, %ip, "LOCAL DNS (device network name)");
@@ -1391,17 +1369,12 @@ impl ForwardHandler {
                             return Ok(send_nxdomain(request, response_handle).await);
                         }
                     }
-                } else if self
-                    .nodata_for_missing_types_network_name
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
+                } else if resolution.local_dns().nodata_for_missing_types {
                     // qtype ≠ A on a configured network_name (AAAA is the
                     // common case — see the comment above this block for
                     // the local-01-shaped race this closes). NODATA rather
                     // than a silent fall-through to upstream.
-                    let ttl = self
-                        .dynamic_ttl_secs
-                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let ttl = resolution.local_dns().dynamic_ttl_secs;
                     tracing::debug!(
                         domain,
                         ?record_type,
@@ -1511,6 +1484,8 @@ impl ForwardHandler {
                 // time, so the hot path just reads them.
                 let br = profile.block_response;
                 let ttl = profile.blocked_ttl_secs;
+                // `resolution` ends here, and with it the hold on the resolver
+                // map: a slow upstream must not keep old maps alive.
                 (is_blocked, block_source, device_name, br, ttl, grant)
             }
             (None, _) | (Some(_), None) => {
@@ -1725,8 +1700,8 @@ impl ForwardHandler {
             // most one CNAME walk + one IP HashSet probe per cache hit
             // (typically 1-3 records × O(1) lookups, sub-µs).
             //
-            // `walk_response` returns a typed `Verdict` so the block
-            // dispatch gets the offending hop for the Query Log and the
+            // `walk_response_with_rewrite` returns a typed `Verdict` so the
+            // block dispatch gets the offending hop for the Query Log and the
             // `BlockSource` (list / rule / admin_block / cname_loop /
             // cname_depth_exceeded) for the per-list counter and the debug
             // trace, without a second filter probe. By construction (the
@@ -2285,10 +2260,8 @@ impl ForwardHandler {
                 }
                 _ => {
                     // Network-layer failure — serve stale fallback if any.
-                    // Otherwise surface the inner error message; we cannot
-                    // Clone the typed variant out of the Arc, so we wrap
-                    // into UpstreamRequestFailed for downstream
-                    // classification.
+                    // Keep the outage variants typed across singleflight so
+                    // unrelated errors never share their reporting window.
                     let capped = matches!(error.as_ref(), DnsError::UpstreamCapped);
                     if let Some(entry) = stale {
                         // Re-run the same CNAME-chain + IP-blocklist
@@ -2377,8 +2350,9 @@ impl ForwardHandler {
                             self.load
                                 .upstream_capped_stale
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        } else {
+                        } else if let Some(suppressed) = self.stale_fallback_log.report(&error) {
                             tracing::warn!(
+                                suppressed,
                                 domain,
                                 ?record_type,
                                 error = %error,
@@ -2416,7 +2390,11 @@ impl ForwardHandler {
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return Ok(send_servfail(request, response_handle).await);
                     }
-                    Err(DnsError::UpstreamRequestFailed(error.to_string()))
+                    Err(match error.as_ref() {
+                        DnsError::AllUpstreamsFailed => DnsError::AllUpstreamsFailed,
+                        DnsError::CircuitBreakerOpen => DnsError::CircuitBreakerOpen,
+                        other => DnsError::UpstreamRequestFailed(other.to_string()),
+                    })
                 }
             },
         }
@@ -2923,34 +2901,6 @@ pub(crate) fn source_allowed(client_ip: IpAddr, allow_from: Option<&[Cidr]>) -> 
     }
 }
 
-/// Historical overlay evaluator retained for its isolated regression tests.
-/// The production handler uses the compiled policy evaluator on `FilterEngine`.
-#[cfg(test)]
-fn evaluate_with_overlay(
-    domain: &str,
-    profile: &Arc<ResolvedProfile>,
-    overlay: Option<&Arc<DeviceOverlay>>,
-    filter: &FilterEngine,
-) -> (bool, Option<BlockSource>) {
-    if let Some(ov) = overlay {
-        let hits = LayerHits {
-            profile_deny_hit: domain_matches_set(domain, &profile.deny_domains),
-            device_allow_hit: domain_matches_set(domain, &ov.allow),
-            device_deny_hit: domain_matches_set(domain, &ov.deny),
-        };
-        match apply_overlay(hits, ov.override_profile_deny) {
-            OverlayDecision::Allow { .. } => return (false, None),
-            OverlayDecision::Block { .. } => return (true, Some(BlockSource::AdminBlock)),
-            OverlayDecision::FallThrough => {}
-        }
-    }
-    let (verdict, source) = filter.evaluate_attributed(domain, profile);
-    match verdict {
-        FilterResult::Block => (true, source),
-        FilterResult::Forward => (false, None),
-    }
-}
-
 /// A wire name as the escaped ASCII text that filtering, the Query Log and
 /// logging use, without the trailing root dot. `xn--` labels stay `xn--`:
 /// hickory's `Display` decodes them to Unicode with no deny list, so a crafted
@@ -2982,10 +2932,10 @@ pub(crate) fn cname_chain_blocked(
     cname_max_depth: usize,
     mut is_blocked: impl FnMut(&str) -> bool,
 ) -> Option<CompactString> {
-    // The same clamp `walk_response` applies. Both bound and direction have
-    // to match: the serve path refuses past `MAX_HOPS` whatever the operator
-    // configured, so a prefetch path that tolerates deeper chains caches
-    // entries the serve-time re-check can never hand out.
+    // The same clamp `walk_response_with_rewrite` applies. Both bound and
+    // direction have to match: the serve path refuses past `MAX_HOPS` whatever
+    // the operator configured, so a prefetch path that tolerates deeper chains
+    // caches entries the serve-time re-check can never hand out.
     let cap = cname_max_depth.min(crate::filter::cname::MAX_HOPS);
     let mut checked = 0usize;
     for record in records {
@@ -2999,7 +2949,7 @@ pub(crate) fn cname_chain_blocked(
         target.make_ascii_lowercase();
         if checked >= cap {
             // Fail CLOSED: a chain past the cap counts as blocked, the same
-            // verdict `walk_response` reaches via
+            // verdict `walk_response_with_rewrite` reaches via
             // `BlockSource::CnameDepthExceeded`. Failing open here would
             // cache entries the serve-time re-check then refuses.
             tracing::warn!("CNAME chain depth exceeded {cap}, treating as blocked");

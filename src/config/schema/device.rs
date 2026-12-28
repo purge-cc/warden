@@ -67,27 +67,23 @@ pub struct Device {
     pub department: Option<String>,
     #[serde(default)]
     pub notes: Option<String>,
-    /// Per-device allow overlay — references to `[[admin_rules]]` ids
-    /// whose parsed `||domain^` form the device's allow set. Wired into
-    /// the resolver chain as a
-    /// [`DeviceOverlay`](crate::profiles::DeviceOverlay) — the hot path
-    /// checks the overlay BEFORE the profile's allow/deny tables (two
-    /// `HashSet::contains` probes per query).
+    /// Per-device allow rules of a schema-4 file — references to
+    /// `[[admin_rules]]` ids. Schema 5 replaced them with Custom Lists;
+    /// DNS queries do not read this field.
     ///
     /// Combined cap (allow_rules + deny_rules) is 64 (soft, emits
     /// `LIST_PRUNE_WARN` at validator pass) / 128 (hard, refused).
     #[serde(default)]
     pub allow_rules: Vec<Id>,
-    /// Per-device deny overlay. Same shape as [`Self::allow_rules`] —
-    /// additive deny over a profile-level allow.
+    /// Per-device deny rules of a schema-4 file, with the same shape and
+    /// the same combined cap as [`Self::allow_rules`]. DNS queries do not
+    /// read this field.
     #[serde(default)]
     pub deny_rules: Vec<Id>,
-    /// When `true`, an entry on [`Self::allow_rules`] is allowed to
-    /// override a profile-level `||domain^` deny on the same domain.
-    /// When `false` (default), the CLI / TUI refuses to add an
-    /// `allow_rules` entry that would conflict with an existing
-    /// profile-level deny — emitting `RULE_REFUSED_OVERRIDE`. Audited;
-    /// surfaced in red on the TUI Resolver tab.
+    /// Flag of a schema-4 file: when `true`, an entry on
+    /// [`Self::allow_rules`] beats a deny of the profile for the same
+    /// domain. The migration reads it to report the answers that change in
+    /// schema 5; DNS queries do not read this field.
     #[serde(default)]
     pub override_profile_deny: bool,
     /// Explicit opt-out from filtering. When `true`, the filter step is

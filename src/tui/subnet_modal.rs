@@ -287,7 +287,7 @@ impl AddForm {
             .get(self.profile_idx)
             .cloned()
             .ok_or_else(|| "profile selection is out of range".to_string())?;
-        let priority = parse_priority(&self.priority_input)?;
+        let priority = modal_form::parse_priority(&self.priority_input)?;
         Ok(ResolvedForm {
             id: id_trim.to_string(),
             display_name: if display_trim.is_empty() {
@@ -313,17 +313,6 @@ pub struct ResolvedForm {
     pub cidrs: Vec<String>,
     pub profile: String,
     pub priority: i32,
-}
-
-/// Parse the operator's priority input. Empty → 0 (default).
-/// Otherwise parse i32 and surface a friendly error.
-fn parse_priority(input: &str) -> Result<i32, String> {
-    let t = input.trim();
-    if t.is_empty() {
-        return Ok(0);
-    }
-    t.parse::<i32>()
-        .map_err(|_| format!("priority must be an integer, got '{t}'"))
 }
 
 /// Synthesise a display name from a candidate bucket CIDR. `10.14.0.0/24`
@@ -437,12 +426,10 @@ impl SubnetModal {
 // ── Render (Archetype F / C via `modal_form`) ──────────────────────────
 //
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
 use ratatui::Frame;
 
 use crate::tui::modal_form::{self, Action, ActionKind, NoticeSpec, ProseRow, ValueKind};
-use crate::tui::theme::{CardRole, T};
+use crate::tui::theme::CardRole;
 
 const MODAL_W: u16 = 68;
 
@@ -507,17 +494,6 @@ fn band_text(form: &AddForm) -> (String, &'static str) {
     }
 }
 
-fn form_section(label: &str, width: u16, role: CardRole) -> Line<'static> {
-    let label = modal_form::fit(&label.to_uppercase(), width as usize);
-    Line::styled(
-        crate::tui::text::pad(&label, width as usize),
-        Style::default()
-            .fg(T.text_inverse)
-            .bg(T.card_title_bg(role))
-            .add_modifier(Modifier::BOLD),
-    )
-}
-
 /// Build the add/edit form as an Archetype-F [`modal_form::ScrollBody`] —
 /// pinned head, scrolling field region, pinned tail — plus the
 /// real-cursor target (index **within the field region** + caret offset)
@@ -535,7 +511,11 @@ fn form_body(form: &AddForm, width: u16) -> (modal_form::ScrollBody, Option<(usi
     let (title, desc) = band_text(form);
     let mut rows = modal_form::FormRows::new(&title, desc, width);
 
-    rows.line(form_section("Identity", width, CardRole::Summary));
+    rows.line(modal_form::filled_section_band(
+        "IDENTITY",
+        width,
+        CardRole::Summary,
+    ));
     if form.mode == FormMode::Add {
         let f = focus == FormField::Id;
         rows.text_field(
@@ -582,7 +562,11 @@ fn form_body(form: &AddForm, width: u16) -> (modal_form::ScrollBody, Option<(usi
     );
     rows.spacer();
 
-    rows.line(form_section("Address Ranges", width, CardRole::Analytics));
+    rows.line(modal_form::filled_section_band(
+        "ADDRESS RANGES",
+        width,
+        CardRole::Analytics,
+    ));
     let cidrs = focus == FormField::Cidrs;
     rows.text_field(
         modal_form::value_row(
@@ -600,7 +584,11 @@ fn form_body(form: &AddForm, width: u16) -> (modal_form::ScrollBody, Option<(usi
     rows.spacer();
     rows.spacer();
 
-    rows.line(form_section("Policy", width, CardRole::History));
+    rows.line(modal_form::filled_section_band(
+        "POLICY",
+        width,
+        CardRole::History,
+    ));
     let profile = focus == FormField::Profile;
     rows.field(
         modal_form::selector_row("Profile", form.profile_option_label(), profile, width),

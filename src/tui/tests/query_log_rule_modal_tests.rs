@@ -780,15 +780,18 @@ fn focused_list_description_occupies_the_compact_footer() {
 
 #[test]
 fn this_surface_writes_no_admin_rule() {
-    // The Query Log's route to `[[admin_rules]]` is gone: the rule lands
-    // in a pack file the operator owns. A `use` of the rules writer
-    // creeping back in is the regression this pins — `add_inner` itself
-    // is alive and still reached from the Rules tab.
+    // Query Log edits belong in a pack and must never write admin rules.
     // Comment lines are skipped: this module's own doc names
     // `[[admin_rules]]` to say the picker does NOT write one, and a scan
     // that read its own prose would be red on the sentence that states
     // the invariant.
-    let src: String = include_str!("../query_log_rule_modal.rs")
+    let src = include_str!("../query_log_rule_modal.rs");
+    crate::tui::cfg_scan::assert_owns(
+        "query_log_rule_modal.rs",
+        src,
+        &["impl QueryLogRuleModal {", "pub fn render_overlay("],
+    );
+    let src: String = src
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()

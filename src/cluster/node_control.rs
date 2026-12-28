@@ -1505,12 +1505,6 @@ impl NodeController {
     /// Advance a bounded batch of already-applied durable work.
     pub async fn runtime_tick(self: &Arc<Self>) -> anyhow::Result<usize> {
         self.refused_credentials.cleanup();
-        let local_node_id = {
-            let master = self.master.clone();
-            blocking(move || super::lifecycle::status(&master))
-                .await?
-                .node_id
-        };
         let master = self.master.clone();
         let (
             expired_listeners,
@@ -1522,13 +1516,13 @@ impl NodeController {
             operations,
         ) = blocking(move || {
             let guard = acquire_for_migration(&master)?;
-            let mut state = load_state(&guard)?;
+            let mut state = existing_state(&guard)?.unwrap_or_default();
             let now = super::membership::now()?;
             let before: BTreeSet<_> = listener_specs(&state)
                 .into_iter()
                 .map(|listener| listener.endpoint)
                 .collect();
-            expire_state(&mut state, now);
+            let mut changed = expire_state(&mut state, now);
             let after: BTreeSet<_> = listener_specs(&state)
                 .into_iter()
                 .map(|listener| listener.endpoint)
@@ -1565,6 +1559,25 @@ impl NodeController {
                 .take(8)
                 .map(|operation| operation.preview.id.clone())
                 .collect::<Vec<_>>();
+            let needs_cleanup = |operation: &OperationRecord| {
+                operation.phase == NodeOperationPhase::Cancelled
+                    && operation.peer_preview_id.is_some()
+            };
+            let needs_unpin = |operation: &OperationRecord| {
+                operation.preview.kind == NodeOperationKind::Add
+                    && operation.phase == NodeOperationPhase::Complete
+                    && !state.released_corpus_pins.contains(&operation.preview.id)
+            };
+            // Only these queues distinguish the source from the destination.
+            let local_node_id = if state.operations.values().any(|operation| {
+                needs_cleanup(operation)
+                    || needs_unpin(operation)
+                    || pending_detach_receipt(&state, operation)
+            }) {
+                load_config(&guard)?.config.node.id
+            } else {
+                None
+            };
             let cancelled_joins = local_node_id
                 .as_deref()
                 .map(|local_id| {
@@ -1572,9 +1585,7 @@ impl NodeController {
                         .operations
                         .values()
                         .filter(|operation| {
-                            operation.phase == NodeOperationPhase::Cancelled
-                                && operation.preview.target_node_id == local_id
-                                && operation.peer_preview_id.is_some()
+                            needs_cleanup(operation) && operation.preview.target_node_id == local_id
                         })
                         .take(8)
                         .map(|operation| {
@@ -1594,11 +1605,9 @@ impl NodeController {
                             .operations
                             .values()
                             .filter(|operation| {
-                                operation.preview.kind == NodeOperationKind::Add
-                                    && operation.phase == NodeOperationPhase::Complete
+                                needs_unpin(operation)
                                     && (operation.preview.target_node_id == local_id
                                         || operation.preview.source_node_id == local_id)
-                                    && !state.released_corpus_pins.contains(&operation.preview.id)
                             })
                             .map(|operation| operation.preview.id.clone())
                             .collect(),
@@ -1606,6 +1615,21 @@ impl NodeController {
                     )
                 })
                 .unwrap_or_default();
+            // On the source of a cancelled remote edit or removal the
+            // preview belongs to the peer. Keeping it on the local cleanup
+            // queue would reload the configuration until history expires.
+            if let Some(local_id) = local_node_id.as_deref() {
+                for operation in state.operations.values_mut() {
+                    if needs_cleanup(operation)
+                        && operation.preview.kind != NodeOperationKind::Add
+                        && operation.preview.source_node_id == local_id
+                        && operation.preview.target_node_id != local_id
+                    {
+                        operation.peer_preview_id = None;
+                        changed = true;
+                    }
+                }
+            }
             let pending_primary = state
                 .pending_primary_transition
                 .as_ref()
@@ -1614,7 +1638,9 @@ impl NodeController {
                 .as_deref()
                 .map(|local_id| detach_outbox_ids(&state, local_id, now))
                 .unwrap_or_default();
-            save_state(&guard, &state)?;
+            if changed {
+                save_state(&guard, &state)?;
+            }
             Ok((
                 expired,
                 staged_listeners,
@@ -4647,7 +4673,7 @@ impl NodeController {
                 .id
                 .as_deref()
                 .context("destination node identity absent")?;
-            let role = config_role(local);
+            let role = NodeRole::of_config(local);
             let revision = capture_revision(&guard, &loaded)?;
             ensure!(
                 authorization.target_node_id == local_id,
@@ -5290,7 +5316,7 @@ impl NodeController {
         blocking(move || {
             let guard = acquire_for_migration(&master)?;
             let mut state = load_state(&guard)?;
-            expire_state(&mut state, super::membership::now()?);
+            let changed = expire_state(&mut state, super::membership::now()?);
             let mut principal = None;
             for peer in state.peers.values() {
                 if verify_token(&secret, &peer.incoming_credential_hash) {
@@ -5298,7 +5324,9 @@ impl NodeController {
                 }
             }
             let principal = principal.ok_or(CredentialRefused)?;
-            save_state(&guard, &state)?;
+            if changed {
+                save_state(&guard, &state)?;
+            }
             Ok(principal)
         })
         .await
@@ -5331,7 +5359,11 @@ impl NodeController {
                 .peers
                 .get_mut(&peer_node_id)
                 .context("managed peer disappeared")?;
-            peer.view.last_seen_at = Some(super::membership::now()?);
+            let now = super::membership::now()?;
+            if peer.view.last_seen_at == Some(now) && peer.view.last_error.is_none() {
+                return Ok(());
+            }
+            peer.view.last_seen_at = Some(now);
             peer.view.last_error = None;
             save_state(&guard, &state)
         })
@@ -6403,16 +6435,6 @@ fn capture_revision(
     Ok(snapshot.revision().to_string())
 }
 
-fn config_role(config: &crate::config::schema::ConfigV5) -> NodeRole {
-    if !config.cluster.enabled {
-        NodeRole::Standalone
-    } else if config.cluster.role == crate::config::schema::ClusterRole::Primary {
-        NodeRole::Primary
-    } else {
-        NodeRole::Secondary
-    }
-}
-
 fn preferred_endpoint(master: &Path, requested: Option<SocketAddr>) -> anyhow::Result<SocketAddr> {
     let guard = acquire_for_migration(master)?;
     let loaded = load_config(&guard)?;
@@ -7055,7 +7077,9 @@ fn retire_claimed_bootstrap_after_completed_detach(
     Ok(())
 }
 
-fn expire_state(state: &mut ControlState, now: u64) {
+/// Return whether expiry changed durable state, including credential retirement.
+fn expire_state(state: &mut ControlState, now: u64) -> bool {
+    let mut changed = false;
     let expired_bootstrap_peer = state.bootstrap.as_ref().and_then(|authorization| {
         let expired = authorization.expires_at <= now;
         let retained_operation = authorization
@@ -7078,6 +7102,7 @@ fn expire_state(state: &mut ControlState, now: u64) {
             && (authorization.claimed_by.is_none() || expired_bootstrap_peer.is_some())
     }) {
         state.bootstrap = None;
+        changed = true;
     }
     if let Some(peer_id) = expired_bootstrap_peer {
         if let Some(peer) = state.peers.get_mut(&peer_id) {
@@ -7090,6 +7115,7 @@ fn expire_state(state: &mut ControlState, now: u64) {
         }
     }
     for operation in state.operations.values_mut() {
+        let previous_phase = operation.phase;
         if operation.phase == NodeOperationPhase::Prepared
             && operation.preview.expires_at <= now
             && !add_recovery_was_armed(operation)
@@ -7118,6 +7144,7 @@ fn expire_state(state: &mut ControlState, now: u64) {
             operation.phase = NodeOperationPhase::Paused;
             operation.message = "Recovery paused; an operator may renew it with Resume.".into();
         }
+        changed |= operation.phase != previous_phase;
     }
     let expired_receipts: Vec<_> = state
         .detach_receipts
@@ -7144,6 +7171,10 @@ fn expire_state(state: &mut ControlState, now: u64) {
                         peer.view.state,
                         NodePeerState::PendingDetach | NodePeerState::Detached
                     ) {
+                        changed |= peer.view.state != NodePeerState::Detached
+                            || !peer.outgoing_credential.0.is_empty()
+                            || !peer.incoming_credential_hash.is_empty()
+                            || peer.issued_incoming_credential.is_some();
                         peer.view.state = NodePeerState::Detached;
                         peer.outgoing_credential.0.clear();
                         peer.incoming_credential_hash.clear();
@@ -7153,11 +7184,13 @@ fn expire_state(state: &mut ControlState, now: u64) {
             }
         }
     }
+    let operation_count = state.operations.len();
     let protected_transition = state
         .pending_primary_transition
         .as_ref()
         .map(|pending| pending.operation_id.clone());
-    let detach_receipts = state.detach_receipts.clone();
+    let detach_receipts = &state.detach_receipts;
+    let receipt_count = detach_receipts.len();
     state.operations.retain(|operation_id, operation| {
         let pending_detach_receipt = operation.preview.kind == NodeOperationKind::Remove
             && operation.phase == NodeOperationPhase::Complete
@@ -7178,16 +7211,21 @@ fn expire_state(state: &mut ControlState, now: u64) {
             || !operation.phase.terminal()
             || retained_at.saturating_add(OPERATION_RETENTION) > now
     });
-    let retained_operations: BTreeSet<_> = state.operations.keys().cloned().collect();
+    let retained_operations = &state.operations;
     state
         .detach_receipts
         .retain(|operation_id, acknowledged_at| {
-            retained_operations.contains(operation_id)
+            retained_operations.contains_key(operation_id)
                 && acknowledged_at.saturating_add(OPERATION_RETENTION) > now
         });
+    let pin_count = state.released_corpus_pins.len();
     state
         .released_corpus_pins
-        .retain(|operation_id| retained_operations.contains(operation_id));
+        .retain(|operation_id| retained_operations.contains_key(operation_id));
+    changed
+        || operation_count != state.operations.len()
+        || receipt_count != state.detach_receipts.len()
+        || pin_count != state.released_corpus_pins.len()
 }
 
 fn rotating_batch(mut operation_ids: Vec<String>, now: u64) -> Vec<String> {
@@ -7200,16 +7238,20 @@ fn rotating_batch(mut operation_ids: Vec<String>, now: u64) -> Vec<String> {
     operation_ids
 }
 
+fn pending_detach_receipt(state: &ControlState, operation: &OperationRecord) -> bool {
+    operation.preview.kind == NodeOperationKind::Remove
+        && operation.phase == NodeOperationPhase::Complete
+        && !state.detach_receipts.contains_key(&operation.preview.id)
+}
+
 fn detach_outbox_ids(state: &ControlState, local_node_id: &str, now: u64) -> Vec<String> {
     rotating_batch(
         state
             .operations
             .values()
             .filter(|operation| {
-                operation.preview.kind == NodeOperationKind::Remove
-                    && operation.phase == NodeOperationPhase::Complete
+                pending_detach_receipt(state, operation)
                     && operation.preview.target_node_id == local_node_id
-                    && !state.detach_receipts.contains_key(&operation.preview.id)
             })
             .map(|operation| operation.preview.id.clone())
             .collect(),

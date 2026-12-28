@@ -2695,37 +2695,6 @@ mod tests {
         );
     }
 
-    /// The end-to-end claim this test exists to make: the documented path
-    /// to a second node produces a master that `join` ACCEPTS and that
-    /// LOADS once joined. Previously the scaffold had to be hand-edited,
-    /// and the hand-edit was itself refused.
-    #[cfg(feature = "cluster")]
-    #[test]
-    fn the_cluster_secondary_scaffold_is_joinable_and_loads_after() {
-        let dir = tempfile::tempdir().unwrap();
-        let master = dir.path().join("config.toml");
-        std::fs::write(&master, secondary_scaffold(dir.path())).unwrap();
-
-        let tok = dir.path().join("tok");
-        std::fs::write(&tok, "ps_scaffoldsecret\n").unwrap();
-        crate::cli::commands::cluster::run_join(
-            &master,
-            "https://10.10.1.94:8053",
-            None,
-            Some(&tok),
-        )
-        .expect("the scaffold is exactly what join is for");
-
-        let loaded =
-            crate::config::loader::load_current_config(&master, time::OffsetDateTime::now_utc())
-                .expect("a joined, policy-free secondary master loads");
-        assert!(loaded.config.cluster.enabled);
-        assert!(
-            loaded.config.upstream.servers.is_empty(),
-            "still no policy of its own -- the bundle brings it"
-        );
-    }
-
     // ── init left the operator without a token ─────────
 
     /// `init` creates no IPC token, and every Mutating/Admin command

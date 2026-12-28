@@ -70,6 +70,18 @@ pub enum NodeRole {
     Secondary,
 }
 
+impl NodeRole {
+    pub(crate) fn of_config(config: &crate::config::schema::ConfigV5) -> Self {
+        if !config.cluster.enabled {
+            Self::Standalone
+        } else if config.cluster.role == crate::config::schema::ClusterRole::Primary {
+            Self::Primary
+        } else {
+            Self::Secondary
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LifecycleStatus {
@@ -164,6 +176,36 @@ use crate::config::write_lock::{acquire_for_migration, MigrationWriteLock};
 const PLANS: &str = ".warden-node-lifecycle";
 const MAX_PLAN: u64 = 128 * 1024 * 1024;
 
+impl super::pairing::CachedRoster {
+    pub(super) fn views(
+        mut self,
+        cluster: &crate::config::schema::ClusterConfig,
+        now: u64,
+    ) -> Vec<MemberView> {
+        let elapsed = now.saturating_sub(self.observed_at);
+        for peer in &mut self.peers {
+            peer.last_confirmation_secs = peer
+                .last_confirmation_secs
+                .map(|secs| secs.saturating_add(elapsed));
+            if elapsed > 45 && peer.state != MemberState::Revoked {
+                peer.sync = Some("stale".into());
+            }
+        }
+        self.peers.push(MemberView {
+            node_id: self.primary_node_id,
+            name: self.primary_name,
+            state: MemberState::Active,
+            admitted_at: 0,
+            expires_at: None,
+            endpoint: cluster.peer.clone(),
+            sync: Some(if elapsed > 45 { "stale" } else { "current" }.into()),
+            last_confirmation_secs: Some(elapsed),
+            fingerprint: cluster.primary_cert_fingerprint.clone(),
+        });
+        self.peers
+    }
+}
+
 pub fn status(master: &Path) -> anyhow::Result<LifecycleStatus> {
     let guard = acquire_for_migration(master)?;
     let loaded = load(&guard)?;
@@ -175,41 +217,19 @@ pub(crate) fn status_locked(
     loaded: &LoadedConfigV5,
 ) -> anyhow::Result<LifecycleStatus> {
     let c = &loaded.config;
-    let role = role_of(c);
+    let role = NodeRole::of_config(c);
     let mut primary_name = None;
     let roster = if role == NodeRole::Primary && c.cluster.membership_version == Some(1) {
         super::membership::MembershipStore::open(guard)?.views(super::membership::now()?)
     } else if role == NodeRole::Secondary && c.cluster.membership_version == Some(1) {
-        let files = PrivateStore::open(guard, super::membership::STORE)?;
-        if let Some(bytes) = files.read("roster-cache.json", 128 * 1024)? {
-            let mut cached: super::pairing::CachedRoster = serde_json::from_slice(&bytes)?;
+        if let Some(cached) = super::pairing::ROSTER_CACHE.read(guard)? {
             ensure!(
                 c.cluster.cluster_id.as_deref() == Some(&cached.cluster_id)
                     && c.cluster.primary_node_id.as_deref() == Some(&cached.primary_node_id),
                 "cached roster belongs to another membership"
             );
             primary_name = Some(cached.primary_name.clone());
-            let elapsed = super::membership::now()?.saturating_sub(cached.observed_at);
-            for peer in &mut cached.peers {
-                peer.last_confirmation_secs = peer
-                    .last_confirmation_secs
-                    .map(|secs| secs.saturating_add(elapsed));
-                if elapsed > 45 && peer.state != MemberState::Revoked {
-                    peer.sync = Some("stale".into());
-                }
-            }
-            cached.peers.push(MemberView {
-                node_id: cached.primary_node_id,
-                name: cached.primary_name,
-                state: MemberState::Active,
-                admitted_at: 0,
-                expires_at: None,
-                endpoint: c.cluster.peer.clone(),
-                sync: Some(if elapsed > 45 { "stale" } else { "current" }.into()),
-                last_confirmation_secs: Some(elapsed),
-                fingerprint: c.cluster.primary_cert_fingerprint.clone(),
-            });
-            cached.peers
+            cached.views(&c.cluster, super::membership::now()?)
         } else {
             Vec::new()
         }
@@ -273,16 +293,6 @@ pub(crate) fn status_locked(
         roster,
         ..Default::default()
     })
-}
-
-fn role_of(config: &crate::config::schema::ConfigV5) -> NodeRole {
-    if !config.cluster.enabled {
-        NodeRole::Standalone
-    } else if config.cluster.role == crate::config::schema::ClusterRole::Primary {
-        NodeRole::Primary
-    } else {
-        NodeRole::Secondary
-    }
 }
 
 pub async fn preview(master: &Path, request: LifecycleRequest) -> anyhow::Result<LifecyclePreview> {
@@ -508,7 +518,7 @@ fn prepare_local_with_active_pair_and_id(
         backup_id: None,
         invitation: None,
     };
-    let current_role = role_of(&config);
+    let current_role = NodeRole::of_config(&config);
     match request {
         LifecycleRequest::Join {
             primary,
@@ -908,7 +918,7 @@ fn prepare_primary_activation_recovery_local(
         let loaded = load(&guard)?;
         let config = &loaded.config;
         ensure!(
-            role_of(config) == NodeRole::Primary
+            NodeRole::of_config(config) == NodeRole::Primary
                 && config.cluster.membership_version == Some(1)
                 && config.api.enabled,
             "primary activation recovery requires a saved modern primary with API enabled"
@@ -1503,7 +1513,7 @@ fn validate_primary_activation_recovery_apply(
     let loaded = load(guard)?;
     let config = &loaded.config;
     ensure!(
-        role_of(config) == NodeRole::Primary
+        NodeRole::of_config(config) == NodeRole::Primary
             && config.cluster.membership_version == Some(1)
             && config.node.id.as_deref() == Some(&plan.preview.local_node_id)
             && config.cluster.primary_node_id.as_deref() == Some(&plan.preview.local_node_id)
@@ -1614,7 +1624,7 @@ fn apply_local_with_active_pair(
     {
         ensure!(
             loaded.config.cluster.membership_version == Some(1)
-                && role_of(&loaded.config) == NodeRole::Primary,
+                && NodeRole::of_config(&loaded.config) == NodeRole::Primary,
             "modern primary required"
         );
         let mut members = super::membership::MembershipStore::open(&guard)?;
@@ -1633,7 +1643,7 @@ fn apply_local_with_active_pair(
         save_plan(&guard, &plan)?;
     } else if !plan.committed {
         if plan.preview.operation == LifecycleOperation::Leave
-            && role_of(&loaded.config) == NodeRole::Primary
+            && NodeRole::of_config(&loaded.config) == NodeRole::Primary
         {
             ensure!(
                 !super::membership::MembershipStore::open(&guard)?
@@ -2346,6 +2356,7 @@ fn validate_plan(
             guard.canonical_master(),
             &loaded.config.validation_projection()?,
             &corpus,
+            false,
         )?;
         let semantic = loaded
             .pack_bodies
@@ -2744,6 +2755,16 @@ fn check_leave_active_pair(
 mod tests {
     use super::*;
     use rustls::pki_types::pem::PemObject;
+    #[test]
+    fn node_role_follows_the_cluster_section() {
+        use crate::config::schema::{ClusterRole, ConfigV5};
+        let mut config = ConfigV5::default();
+        assert_eq!(NodeRole::of_config(&config), NodeRole::Standalone);
+        config.cluster.enabled = true;
+        assert_eq!(NodeRole::of_config(&config), NodeRole::Primary);
+        config.cluster.role = ClusterRole::Secondary;
+        assert_eq!(NodeRole::of_config(&config), NodeRole::Secondary);
+    }
     fn master(dir: &tempfile::TempDir) -> PathBuf {
         let path = dir.path().join("config.toml");
         std::fs::write(&path,"schema_version = 5\n[server]\ndefault_profile = \"default\"\n[profiles.default]\ndisplay_name = \"Default\"\n[upstream]\nservers = [\"192.0.2.1:53\"]\n").unwrap();
@@ -3094,6 +3115,204 @@ mod tests {
         }
         assert!(apply(&path, &leave.id).await.is_err());
         assert_eq!(status(&path).unwrap().saved_role, NodeRole::Primary);
+    }
+    #[tokio::test]
+    async fn create_through_an_alias_keeps_its_key_private_beside_the_canonical_master() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = master(&dir);
+        let listen = "192.0.2.11:9053";
+        let configured = format!(
+            "{}[api]\nlisten = \"{listen}\"\n",
+            std::fs::read_to_string(&path).unwrap()
+        );
+        std::fs::write(&path, configured).unwrap();
+        let alias_dir = tempfile::tempdir().unwrap();
+        let alias = alias_dir.path().join("alias.toml");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+
+        let create = preview(
+            &alias,
+            LifecycleRequest::Create {
+                san: vec!["192.0.2.11".into()],
+                api_listen: None,
+                migrate_legacy: false,
+            },
+        )
+        .await
+        .unwrap();
+        apply(&alias, &create.id).await.unwrap();
+
+        assert_eq!(
+            std::fs::read_dir(alias_dir.path()).unwrap().count(),
+            1,
+            "nothing is written beside an external alias"
+        );
+        let config = load(&acquire_for_migration(&path).unwrap()).unwrap().config;
+        assert_eq!(config.api.listen, listen.parse().unwrap());
+        let root = dir.path().canonicalize().unwrap();
+        let certificate = root.join(format!("nodes-{}.crt", create.id));
+        let key = root.join(format!("nodes-{}.key", create.id));
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&key), 0o600);
+        assert_eq!(mode(&certificate) & 0o022, 0);
+        assert_eq!(config.api.tls_cert, Some(certificate));
+        assert_eq!(config.api.tls_key, Some(key));
+    }
+    #[tokio::test]
+    async fn create_refuses_a_foreign_file_at_its_key_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = master(&dir);
+        let before = std::fs::read(&path).unwrap();
+        let create = preview(
+            &path,
+            LifecycleRequest::Create {
+                san: vec!["192.0.2.10".into()],
+                api_listen: Some("192.0.2.10:8053".parse().unwrap()),
+                migrate_legacy: false,
+            },
+        )
+        .await
+        .unwrap();
+        let key = dir.path().join(format!("nodes-{}.key", create.id));
+        std::fs::write(&key, "foreign\n").unwrap();
+
+        let error = apply(&path, &create.id).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("certificate target conflicts"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "foreign\n");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        std::fs::remove_file(&key).unwrap();
+        let result = apply(&path, &create.id).await.unwrap();
+        assert_eq!(result.status.saved_role, NodeRole::Primary);
+    }
+    /// The `[cluster]` table of a secondary from the shared-token setup.
+    fn legacy_secondary() -> String {
+        format!(
+            "[cluster]\nenabled = true\nrole = \"secondary\"\n\
+             peer = \"https://192.0.2.1:8053\"\ntoken_hash = \"{}\"\n",
+            "a".repeat(64)
+        )
+    }
+    #[tokio::test]
+    async fn leave_without_a_resolver_or_a_config_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(preview(&path, LifecycleRequest::Leave).await.is_err());
+        assert!(!path.exists(), "a missing config is not created");
+
+        // A legacy secondary before its first sync has no policy to keep.
+        let unsynced = format!("schema_version = 5\n{}", legacy_secondary());
+        std::fs::write(&path, &unsynced).unwrap();
+        assert_eq!(status(&path).unwrap().saved_role, NodeRole::Secondary);
+        let error = preview(&path, LifecycleRequest::Leave).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("candidate validation failed"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), unsynced);
+    }
+    #[tokio::test]
+    async fn legacy_secondary_leaves_with_the_policy_of_its_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "schema_version = 5\nincludes = [\"cluster.d/*.toml\", \"node.d/*.toml\"]\n",
+        )
+        .unwrap();
+        for (name, body) in [
+            (
+                "cluster.d",
+                "[upstream]\nservers = [\"192.0.2.1:53\"]\n\
+                 [profiles.synced]\ndisplay_name = \"Synced\"\n",
+            ),
+            ("node.d", legacy_secondary().as_str()),
+        ] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            std::fs::write(dir.path().join(name).join("one.toml"), body).unwrap();
+        }
+        super::super::secret::save_cluster_token(&path, "ps_legacy").unwrap();
+        assert_eq!(status(&path).unwrap().saved_role, NodeRole::Secondary);
+
+        let leave = preview(&path, LifecycleRequest::Leave).await.unwrap();
+        let left = apply(&path, &leave.id).await.unwrap();
+        assert_eq!(left.status.saved_role, NodeRole::Standalone);
+        let config = load(&acquire_for_migration(&path).unwrap()).unwrap().config;
+        assert_eq!(config.cluster, Default::default());
+        assert_eq!(config.upstream.servers, vec!["192.0.2.1:53"]);
+        assert!(config.profiles.contains_key("synced"));
+        assert_eq!(
+            super::super::secret::load_cluster_token(&path).unwrap(),
+            None,
+            "the shared token does not outlive the membership"
+        );
+    }
+    /// The preview must use the config that the lock holder leaves behind.
+    #[test]
+    fn a_preview_that_waits_for_the_lock_reads_the_config_after_it() {
+        use crate::config::write_lock::{acquire_for_write, with_test_hook, TestEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let path = master(&dir);
+        let before = std::fs::read_to_string(&path).unwrap();
+        let held = acquire_for_write(&path).unwrap();
+        let (contended, waits) = std::sync::mpsc::channel();
+        let plan = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                with_test_hook(
+                    move |event| {
+                        if event == TestEvent::Contended {
+                            let _ = contended.send(());
+                        }
+                    },
+                    || {
+                        prepare_local(
+                            &path,
+                            LifecycleRequest::Create {
+                                san: vec!["192.0.2.77".into()],
+                                api_listen: None,
+                                migrate_legacy: false,
+                            },
+                        )
+                    },
+                )
+            });
+            waits
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the preview waits for the lock");
+            let edited = format!("{before}[api]\nlisten = \"192.0.2.77:8053\"\n");
+            std::fs::write(&path, edited).unwrap();
+            drop(held);
+            worker.join().unwrap().unwrap()
+        });
+        let candidate = std::str::from_utf8(&plan.candidate[0].bytes).unwrap();
+        let candidate: crate::config::schema::ConfigV5 = toml::from_str(candidate).unwrap();
+        assert_eq!(candidate.api.listen, "192.0.2.77:8053".parse().unwrap());
+    }
+    #[tokio::test]
+    async fn an_unfinished_migration_refuses_preview_and_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = master(&dir);
+        let before = std::fs::read(&path).unwrap();
+        let rename = || LifecycleRequest::Rename {
+            name: "desk".into(),
+        };
+        let reviewed = preview(&path, rename()).await.unwrap();
+        crate::config::migration_journal::create_fence(&acquire_for_migration(&path).unwrap())
+            .unwrap();
+        for error in [
+            preview(&path, rename()).await.unwrap_err(),
+            apply(&path, &reviewed.id).await.unwrap_err(),
+        ] {
+            assert!(
+                format!("{error:#}").contains("migration recovery required"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
     #[test]
     fn completed_operations_compact_replay_and_progress_past_old_capacity() {
@@ -3722,6 +3941,39 @@ mod join_tests {
         assert!(read_plan(&guard, &expired.preview.id).is_err());
         assert!(read_plan(&guard, &next.preview.id).is_ok());
         assert!(!policy_edit_allowed_under_migration_guard(&guard).unwrap());
+    }
+    #[test]
+    fn join_keeps_its_credential_out_of_the_config_and_refuses_a_second_join() {
+        let (_dir, master, plan) = fixture();
+        apply_local(&master, &plan.preview.id).unwrap();
+        let credential = plan.credential.unwrap();
+        let saved = super::super::pairing::load_secondary_credential(&master).unwrap();
+        assert_eq!(saved.credential, credential.credential);
+        let joined = std::fs::read_to_string(&master).unwrap();
+        assert!(!joined.contains(&credential.credential.0), "{joined}");
+
+        let active = load(&acquire_for_migration(&master).unwrap())
+            .unwrap()
+            .config
+            .validation_projection()
+            .unwrap();
+        assert_eq!(active.cluster.token_hash, None);
+        acknowledge_runtime_start(&master, &active).unwrap();
+        let error = prepare_local(
+            &master,
+            LifecycleRequest::Join {
+                primary: "https://127.0.0.1:1".into(),
+                invitation: SecretString("unused".into()),
+                node_name: None,
+            },
+        )
+        .err()
+        .expect("a member must leave before it joins again");
+        assert!(
+            format!("{error:#}").contains("leave existing membership"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&master).unwrap(), joined);
     }
     #[test]
     fn join_refuses_changed_reviewed_pack_before_credential_or_policy_promotion() {

@@ -1857,7 +1857,7 @@ async fn status_reports_cache_occupancy_without_a_manual_flush() {
 }
 
 /// mem2608-s3 / F-P — the discriminating denominator test. 4 blocked
-/// queries (never reach the cache, per `evaluate_with_overlay` running
+/// queries (never reach the cache, because the policy check runs
 /// before `cache.lookup_keyed`), 3 non-blocked cache hits, 3 non-blocked
 /// misses: 10 total, 6 cacheable. Under the pre-fix `hits / total`
 /// formula this reads 30%; under `hits / (total - blocked)` it reads
@@ -4896,6 +4896,84 @@ async fn domain_count_uses_and_preserves_the_completed_registry_snapshot() {
     reg.record_cycle(crate::lists::status::CycleOutcome::SkippedUnchanged);
     let response = dispatch_command(IpcCommand::DomainCount, None, &state).await;
     assert!(matches!(response, IpcResponse::DomainCount { count: 321 }));
+}
+
+#[tokio::test]
+async fn status_counts_only_current_retry_owners_and_keeps_removed_history() {
+    use crate::config::list_state::ListState;
+    use crate::config::schema::{Blocklist, Id};
+    use crate::lists::catalog::Catalog;
+    use crate::lists::source_key::ResolvedSourcePlan;
+    use crate::lists::status::{CycleOutcome, ListStatus, ListStatusRegistry};
+    use time::OffsetDateTime;
+
+    let row = |id: &str, body: &str| -> Blocklist {
+        toml::from_str(&format!(
+            "id = '{id}'\ndisplay_name = '{id}'\nurl = 'https://example.test/{body}.txt'"
+        ))
+        .unwrap()
+    };
+    let rows = [
+        row("current", "ads"),
+        row("alias", "ads"),
+        row("new", "new"),
+        row("retained", "retained"),
+        row("removed", "removed"),
+    ];
+    let plan = |rows: &[Blocklist]| {
+        ResolvedSourcePlan::build(&Catalog::fallback(), &[], rows, &Default::default()).unwrap()
+    };
+    let registry = Arc::new(ListStatusRegistry::from_plan(&plan(&rows)));
+    let now = OffsetDateTime::now_utc();
+    let mut history = ListState::default();
+    for id in ["current", "alias", "removed", "retained"] {
+        let entry = history.lists.entry(Id::new(id).unwrap()).or_default();
+        entry.record_success(now - time::Duration::days(8), "body.cache".into());
+    }
+    let pending = history.lists.entry(Id::new("new").unwrap()).or_default();
+    assert!(!pending.record_failure(now, 2));
+    let failed = history
+        .lists
+        .get_mut(&Id::new("retained").unwrap())
+        .unwrap();
+    assert!(failed.record_failure(now, 1));
+    assert!(failed.cache_path.is_some());
+
+    let mut state = test_state_with_list_statuses();
+    state.list_statuses = Some(registry.clone());
+    state.list_state = Some(Arc::new(std::sync::Mutex::new(history.clone())));
+    let state = Arc::new(state);
+    registry.update_for_url(
+        "current",
+        ListStatus {
+            cache_loaded: true,
+            ..ListStatus::default()
+        },
+    );
+    for (configured, expected_active) in [(&rows[..], 2), (&rows[..4], 1)] {
+        registry.sync_plan(&plan(configured));
+        registry.record_cycle_with_qualifiers(CycleOutcome::Installed, false, false, 1);
+        let IpcResponse::Status {
+            lists_active,
+            lists_loaded,
+            lists_total,
+            lc2_list_diagnostics,
+            ..
+        } = dispatch_command(IpcCommand::Status, None, &state).await
+        else {
+            panic!("expected status");
+        };
+        assert_eq!((lists_active, lists_loaded), (0, 1));
+        assert_eq!(lists_total, expected_active + 2);
+        assert_eq!(lc2_list_diagnostics.active, expected_active);
+        assert_eq!(lc2_list_diagnostics.stale_over_7d, expected_active);
+        assert_eq!(lc2_list_diagnostics.pending, 1);
+        assert_eq!(lc2_list_diagnostics.failed, 1);
+    }
+    registry.sync_plan(&plan(&[]));
+    assert_eq!(list_retry_diagnostics(&state), Default::default());
+    let saved = state.list_state.as_ref().unwrap().lock().unwrap();
+    assert_eq!(*saved, history);
 }
 
 #[tokio::test]

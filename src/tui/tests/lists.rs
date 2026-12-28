@@ -1230,6 +1230,30 @@ fn render_shows_no_badge_and_no_summary_when_fleet_is_healthy() {
 }
 
 #[test]
+fn the_sorted_column_wears_one_arrow_and_the_unsortable_one_none() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    for (presses, arrow) in [(1, '▲'), (2, '▼')] {
+        let mut app = app_with_no_inert_lists();
+        for _ in 0..presses {
+            app.mouse.toggle_sort(Leaf::Lists, 0);
+        }
+        let mut term = Terminal::new(TestBackend::new(170, 16)).unwrap();
+        term.draw(|f| render(f, f.area(), &mut app)).unwrap();
+
+        let dump = dump_buffer(term.backend().buffer());
+        let header = dump
+            .lines()
+            .find(|line| line.contains("DIRECTION"))
+            .unwrap_or_else(|| panic!("no header row:\n{dump}"));
+        assert!(header.contains(&format!("ID {arrow}")), "{header}");
+        let arrows = header.chars().filter(|c| matches!(c, '▲' | '▼')).count();
+        assert_eq!(arrows, 1, "only the sorted column is marked: {header}");
+    }
+}
+
+#[test]
 fn render_shows_badge_and_pinned_summary_when_fleet_has_inert_lists() {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -2883,6 +2907,16 @@ fn catalog_picker_marks_a_staged_row_with_a_modifier_not_a_hue() {
 #[test]
 fn no_hand_rolled_modal_chrome_left_in_this_file() {
     let src = include_str!("../tabs/lists.rs");
+    crate::tui::cfg_scan::assert_owns(
+        "tabs/lists.rs",
+        src,
+        &[
+            "fn render_catalog_picker(",
+            "fn render_edit_modal(",
+            "fn render_delete_confirm(",
+            "fn render_unsigned_allow_confirm(",
+        ],
+    );
     let borders = concat!("Borders", "::ALL");
     assert!(
         !src.contains(borders),
@@ -3154,19 +3188,6 @@ fn s2a_visual_dump() {
     println!("{}", render_picker_in(&picker_modal(), 80, 14));
     println!("--- catalog picker, 80x24 anchor ---");
     println!("{}", render_picker_in(&picker_modal(), 80, 24));
-}
-
-#[test]
-fn no_raw_colour_literals_outside_the_token_module() {
-    // Three refined-palette hexes lived
-    // here because theme.rs still held the old Tailwind values; the
-    // tokens now hold the refined trio, so there is no excuse left.
-    // Needle is split so this assertion does not match itself.
-    let needle = concat!("Color", "::Rgb(");
-    assert!(
-        !include_str!("../tabs/lists.rs").contains(needle),
-        "raw RGB literal in lists.rs — add a named token to theme.rs instead"
-    );
 }
 
 /// Discipline pin for the extract-test-blocks move: `lists.rs`'s

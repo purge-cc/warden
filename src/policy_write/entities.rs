@@ -1280,7 +1280,7 @@ mod tests {
     use crate::ipc::protocol::TagsPatch;
     use crate::policy_write::PolicyOp;
 
-    /// The master of `tests/ipc_profile_mutate_roundtrip.rs` before each
+    /// The master of `tests/ipc_policy/ipc_profile_mutate_roundtrip.rs` before each
     /// pinned IPC write (`IPC_WRITES`), and after the last one.
     const SEED: &str = r#"schema_version = 5
 
@@ -1842,7 +1842,7 @@ mod tracking_tests {
     use crate::config::settings::LogMode;
     use crate::ipc::protocol::TrackingPatch;
 
-    /// The master of `tests/ipc_profile_mutate_roundtrip.rs` before its
+    /// The master of `tests/ipc_policy/ipc_profile_mutate_roundtrip.rs` before its
     /// pinned tracking write.
     const BEFORE: &str = r#"schema_version = 5
 

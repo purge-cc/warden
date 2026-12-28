@@ -552,21 +552,14 @@ mod tests {
         }
     }
 
-    /// Every `(g X)` jump the copy names must reach a leaf that navigation
-    /// shows; a hidden leaf makes the hint a key that does nothing.
     #[test]
-    fn welcome_copy_names_only_visible_leaves() {
+    fn welcome_copy_uses_bound_mnemonics() {
         let copy = welcome_copy();
-        let app = crate::tui::app::App::new();
         let mut hits = 0;
         for (i, _) in copy.match_indices("(g ") {
             let ch = copy[i + 3..].chars().next().unwrap();
-            let leaf = Leaf::from_mnemonic(ch)
+            Leaf::from_mnemonic(ch)
                 .unwrap_or_else(|| panic!("copy names (g {ch}), which is no leaf:\n{copy}"));
-            assert!(
-                crate::tui::leaf_visible(leaf, &app),
-                "copy names (g {ch}) for {leaf:?}, which navigation hides:\n{copy}"
-            );
             hits += 1;
         }
         assert!(

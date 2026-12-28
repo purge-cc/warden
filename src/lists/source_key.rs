@@ -2658,16 +2658,30 @@ mod tests {
     #[test]
     fn cli_source_classification_has_no_hand_rolled_copy() {
         let needle = format!("starts_with({:?})", "http://");
-        for (path, src) in [
+        for (path, src, owners) in [
             (
                 "src/cli/commands/lists.rs",
                 include_str!("../cli/commands/lists.rs"),
+                ["pub async fn run_add("].as_slice(),
             ),
             (
                 "src/cli/commands/blocklists.rs",
                 include_str!("../cli/commands/blocklists.rs"),
+                [
+                    "fn run_add_silent_with_direction_locked(",
+                    "fn new_subscription(",
+                    "fn derive_subscription(",
+                    "fn apply_blocklist_field_inner<",
+                ]
+                .as_slice(),
             ),
         ] {
+            for owner in owners {
+                assert!(
+                    src.contains(owner),
+                    "`{owner}` is no longer in {path}; scan the file that has it now"
+                );
+            }
             assert!(
                 !src.contains(&needle),
                 "{path} re-derives the URL-scheme test inline; call \

@@ -507,8 +507,7 @@ impl RemoveConfirm {
 
 // ── Render helpers (called from tabs/local_dns.rs) ────────────────────
 
-use ratatui::layout::{Position, Rect};
-use ratatui::text::Line;
+use ratatui::layout::Rect;
 use ratatui::Frame;
 
 use crate::tui::modal_form::{self, Action, ActionKind, ProseRow, ValueKind};
@@ -578,34 +577,9 @@ pub fn render_inline_editor(f: &mut Frame, area: Rect, modal: &LocalDnsModal) ->
         FormMode::Edit => ("Edit local DNS", "Scope, Record Type & Resolution"),
     };
     let body_area = theme::filled_card(f.buffer_mut(), area, title, desc, CardRole::History);
-    let (mut body, mut cursor) = form_body(form, body_area.width);
-    body.head = vec![Line::default()];
-    if body.scrollable
-        && modal_form::will_scroll(
-            body_area.height as usize,
-            body.head.len(),
-            body.fields.len(),
-            body.tail.len(),
-        )
-    {
-        (body, cursor) = form_body(form, body_area.width.saturating_sub(1));
-        body.head = vec![Line::default()];
-    }
-    let view = modal_form::render_scroll_body(f, body_area, &body);
-    if let Some((row, caret)) = cursor {
-        if row >= view.offset && row < view.offset + view.view_h {
-            let position = Position {
-                x: body_area
-                    .x
-                    .saturating_add(modal_form::VALUE_COL as u16 + caret),
-                y: body_area
-                    .y
-                    .saturating_add((view.head_h + row - view.offset) as u16),
-            };
-            if position.x < body_area.right() && position.y < body_area.bottom() {
-                f.set_cursor_position(position);
-            }
-        }
+    let render = modal_form::render_inline_form(f, body_area, |w| form_body(form, w));
+    if let Some((row, caret)) = render.cursor {
+        render.place_cursor(f, row, modal_form::VALUE_COL as u16 + caret);
     }
     true
 }
@@ -638,12 +612,7 @@ fn form_body(form: &AddForm, width: u16) -> (modal_form::ScrollBody, Option<(usi
     );
     let type_focus = focus == FormField::RecordType;
     rows.field(
-        modal_form::selector_row(
-            "Type",
-            record_type_display(form.record_type),
-            type_focus,
-            width,
-        ),
+        modal_form::selector_row("Type", form.record_type.as_str(), type_focus, width),
         type_focus,
         field_hint(FormField::RecordType),
     );
@@ -864,7 +833,7 @@ fn remove_notice(rc: &RemoveConfirm, width: u16) -> modal_form::NoticeSpec {
         ProseRow::verbatim(rc.spec.domain.clone(), ValueKind::Identity),
         ProseRow::plain(format!(
             "{} \u{2192} {}",
-            record_type_display(rc.spec.record_type),
+            rc.spec.record_type.as_str(),
             rc.spec.value
         )),
     ];
@@ -971,14 +940,6 @@ fn submitted_notice(outcome: &SubmitOutcome) -> modal_form::NoticeSpec {
         keys: "[any key] close".into(),
         actions: vec![Action::new("  Close  ", true, ActionKind::Primary, "")
             .on_key(crossterm::event::KeyCode::Esc)],
-    }
-}
-
-fn record_type_display(rt: LocalDnsRecordType) -> &'static str {
-    match rt {
-        LocalDnsRecordType::A => "A",
-        LocalDnsRecordType::AAAA => "AAAA",
-        LocalDnsRecordType::CNAME => "CNAME",
     }
 }
 

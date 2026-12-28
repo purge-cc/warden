@@ -479,8 +479,7 @@ lists = { gambling = "allow", ads = "ignore" }
 /// two renames. No in-process assertion can observe it without fault
 /// injection, because `write_values_validated` validates the combined state
 /// before promoting anything, so every intermediate is invisible to a caller
-/// that runs to completion. The ordering is therefore still prose here, as it
-/// is at the `remove_admin_rule_by_id` model this follows.
+/// that runs to completion.
 #[tokio::test]
 async fn removing_a_list_cascades_into_a_profile_living_in_another_file() {
     let dir = tempfile::tempdir().unwrap();

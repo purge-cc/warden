@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::schema::Id;
+use crate::tui::theme::T;
 
 fn mk_subnet(id: &str) -> Subnet {
     Subnet {

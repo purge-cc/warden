@@ -46,7 +46,7 @@ struct Knob {
     /// built (`dns::handler::SecurityLayer::from_config`), so no reload
     /// can flip a checker on or off — `handle_reload` only ever swaps
     /// *parameters* inside an already-built checker (see
-    /// `cli::commands::start::handle_reload`). `set` still writes the
+    /// `cli::commands::start::reload::handle_reload`). `set` still writes the
     /// value — an operator staging a change ahead of a planned restart
     /// needs that — but must not claim the running daemon changed.
     restart_required: bool,
@@ -709,7 +709,7 @@ servers = ["192.0.2.1:53"]
         }
     }
 
-    /// `handle_reload` (`cli::commands::start`) only ever swaps
+    /// `handle_reload` (`cli::commands::start::reload`) only ever swaps
     /// *parameters* inside an already-built checker — it cannot flip a
     /// checker between `Some`/`None`. That is true of exactly these two
     /// knobs; every other knob's field is read fresh by `set_params` on

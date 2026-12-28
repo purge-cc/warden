@@ -16,8 +16,6 @@ pub(crate) enum Surface {
     LocalDns,
     Catalog,
     ListEdit,
-    RuleEdit,
-    RuleAdd,
     Tracking,
     Restore,
     Backup,
@@ -187,9 +185,6 @@ fn reset_submitting(app: &mut App) {
     if let Some(form) = app.lists.catalog_picker.as_mut() {
         form.submitting = false;
     }
-    if let Some(form) = app.rules.edit_modal.as_mut() {
-        form.submitting = false;
-    }
 }
 
 /// Close only the accepted action's presentation. Its slot and owned work
@@ -209,8 +204,6 @@ pub(super) fn detach_presentation(app: &mut App) {
         Surface::LocalDns => app.local_dns.modal = None,
         Surface::Catalog => app.lists.catalog_picker = None,
         Surface::ListEdit => app.lists.edit_modal = None,
-        Surface::RuleEdit => app.rules.edit_modal = None,
-        Surface::RuleAdd => app.rules.add_modal = None,
         Surface::Tracking => app.settings.tracking_panel = None,
         Surface::Restore => app.settings.restore_modal = None,
         Surface::Backup => app.settings.backup_modal = None,
@@ -227,10 +220,10 @@ pub(super) fn detach_presentation(app: &mut App) {
 /// Navigate between visible screens without dispatching a key to an open form.
 pub(super) fn navigate_screen(app: &mut App, key: KeyCode) -> bool {
     let leaf = match key {
-        KeyCode::Tab => super::next_visible_leaf(app),
-        KeyCode::BackTab => super::prev_visible_leaf(app),
-        KeyCode::Char('[') => super::visible_leaf_in_section(app, false),
-        KeyCode::Char(']') => super::visible_leaf_in_section(app, true),
+        KeyCode::Tab => app.active_leaf.next(),
+        KeyCode::BackTab => app.active_leaf.prev(),
+        KeyCode::Char('[') => app.active_leaf.prev_in_section(),
+        KeyCode::Char(']') => app.active_leaf.next_in_section(),
         KeyCode::Char(digit @ '1'..='5') => {
             app::Section::ALL[(digit as u8 - b'1') as usize].default_leaf()
         }

@@ -1,0 +1,10 @@
+purge-warden is not running (no PID file)
+
+config:     {config}
+listen:     127.0.0.1:15353
+log_level:  info
+upstream:   192.0.2.1:53 (plain)
+lists:      (none)
+update:     43200s
+cache max:  10000 entries
+agent:      off

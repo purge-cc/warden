@@ -715,12 +715,39 @@ fn override_allow_needs_consent_names_the_verb_that_sets_the_ack() {
 
 const SOCKET_SERVER_SRC: &str = include_str!("../src/ipc/socket_server.rs");
 
+/// The text of every file under `src/ipc`, so that a handler stays in view
+/// when it moves to another file there. Test files are left out, and so is
+/// `errors.rs`, the one place that builds the error response.
+fn ipc_sources() -> String {
+    fn collect(dir: &std::path::Path, text: &mut String) {
+        for entry in std::fs::read_dir(dir).expect("src/ipc must be readable") {
+            let path = entry.expect("src/ipc entry must be readable").path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                collect(&path, text);
+            } else if name.ends_with(".rs") && name != "errors.rs" && !name.ends_with("tests.rs") {
+                text.push_str(&std::fs::read_to_string(&path).expect("ipc source readable"));
+            }
+        }
+    }
+    let mut text = String::new();
+    collect(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ipc"),
+        &mut text,
+    );
+    assert!(
+        text.contains("async fn dispatch_authorized("),
+        "the IPC dispatch is no longer under src/ipc; scan the directory that has it now"
+    );
+    text
+}
+
 #[test]
 fn socket_server_has_no_inline_format_in_ipc_response_error() {
     assert!(
-        !SOCKET_SERVER_SRC.contains("IpcResponse::Error { message: format!"),
+        !ipc_sources().contains("IpcResponse::Error { message: format!"),
         "§4.33: re-introduced inline `IpcResponse::Error {{ message: format!(...) }}` site \
-         in src/ipc/socket_server.rs — route every operator-facing IPC error through \
+         in src/ipc — route every operator-facing IPC error through \
          `ipc_error(IpcError::Variant)` instead. The `format!()` detail (path, validator \
          dump, internal type name) belongs on the daemon log via \
          `tracing::warn!(target: \"ipc.error\", ...)`."
@@ -738,11 +765,11 @@ fn socket_server_routes_every_error_through_helper() {
     // `IpcResponse::Error { message }` (no opening `{` on next line)
     // are allowed; the catch is the multi-line struct-init form
     // typified by a trailing `{` on its own line.
-    let constructor_sites = SOCKET_SERVER_SRC.matches("IpcResponse::Error {\n").count();
+    let constructor_sites = ipc_sources().matches("IpcResponse::Error {\n").count();
     assert_eq!(
         constructor_sites, 0,
         "§4.33: {constructor_sites} inline IpcResponse::Error {{ ... }} constructor sites \
-         remain in socket_server.rs — use ipc_error(IpcError::Variant) instead",
+         remain in src/ipc — use ipc_error(IpcError::Variant) instead",
     );
 }
 
@@ -803,14 +830,15 @@ fn socket_server_audit_emits_carry_uid_field() {
     //
     // Approximate proxy: count `action = "..."` audit emits and
     // assert at least as many `uid = ?peer_uid` field occurrences.
-    let action_emits = SOCKET_SERVER_SRC.matches("target: \"audit\"").count();
-    let uid_fields = SOCKET_SERVER_SRC.matches("uid = ?peer_uid").count();
+    let source = ipc_sources();
+    let action_emits = source.matches("target: \"audit\"").count();
+    let uid_fields = source.matches("uid = ?peer_uid").count();
     assert!(
-        uid_fields >= action_emits.saturating_sub(2),
+        uid_fields >= action_emits.saturating_sub(3),
         "§4.32 m5: audit emits ({action_emits}) should carry uid fields ({uid_fields}); \
-         allow up to 2 audit emits without uid (e.g. the ipc.peer_uid.refused gate emit \
-         which carries `peer_uid = ?other` for the rejected uid, and notify_reload's \
-         `uid = ?peer_uid` which is in a separate macro form)"
+         allow up to 3 audit emits without uid: the ipc.peer_uid.refused gate emit, which \
+         carries `peer_uid = ?other` for the rejected uid; the TAGS_RETIRED notice; and \
+         the batch record of the reload coalescer, which covers many callers"
     );
 }
 

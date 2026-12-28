@@ -35,8 +35,8 @@ const FHS_TOKEN_PATH: &str = "/var/lib/purge-warden/token";
 /// 1. FHS path `/var/lib/purge-warden/token` if it exists.
 /// 2. Back-compat: `$XDG_CONFIG_HOME/purge-warden/token` if it exists.
 /// 3. Back-compat: `$HOME/.config/purge-warden/token` if it exists.
-/// 4. Otherwise the FHS path is returned anyway — `save_token()` writes
-///    there for new installs, and the daemon boot-time migration helper
+/// 4. Otherwise the FHS path is returned anyway — a new install saves its
+///    token there (`save_token_at`), and the daemon boot-time migration helper
 ///    (`ensure_fhs_token_path`) moves any straggler XDG token to FHS on
 ///    next start.
 ///
@@ -69,7 +69,7 @@ pub fn default_token_path() -> Option<PathBuf> {
         }
     }
     // New install: no token file exists yet anywhere. Return the FHS
-    // path so `save_token()` writes there by default.
+    // path so a token saved to the default path lands there.
     Some(fhs)
 }
 
@@ -187,23 +187,6 @@ pub fn load_token_at(path: &std::path::Path) -> std::io::Result<Option<String>> 
     }
 }
 
-/// Save the plaintext token to the default path, creating the parent
-/// directory if needed and setting mode 0600 on the file (unix).
-///
-/// Called from `warden token generate` and `warden token regenerate`
-/// so that the CLI can immediately find the token afterwards without
-/// the operator copying it anywhere.
-pub fn save_token(plaintext: &str) -> std::io::Result<PathBuf> {
-    let path = default_token_path().ok_or_else(|| {
-        std::io::Error::other(
-            "cannot determine a token file location — \
-             neither $XDG_CONFIG_HOME nor $HOME is set",
-        )
-    })?;
-    save_token_at(&path, plaintext)?;
-    Ok(path)
-}
-
 /// Save a plaintext token to an explicit path.
 ///
 /// The atomic file write — staged temp + fsync + mode 0600 + rename —
@@ -236,7 +219,7 @@ pub fn save_token_at(path: &std::path::Path, plaintext: &str) -> std::io::Result
     // hand-rolling tmp + fsync + chmod + rename. Besides the
     // consistency win, this picks up a process-unique staged path —
     // the old fixed `path.with_extension("tmp")` could collide between
-    // two concurrent `save_token` calls. The token body keeps its
+    // two concurrent `save_token_at` calls. The token body keeps its
     // trailing newline for shell friendliness.
     let mut body = Vec::with_capacity(plaintext.len() + 1);
     body.extend_from_slice(plaintext.as_bytes());
@@ -362,7 +345,7 @@ mod tests {
     }
 
     /// A fresh install (no FHS file, no XDG file) must still resolve to
-    /// the FHS path so `save_token()` writes there by default. We can't
+    /// the FHS path, where a token saved to the default path lands. We can't
     /// fully assert this without unsetting env vars (which would race
     /// with parallel tests), but we can pin that the function always
     /// returns `Some` (an earlier version returned `None` when neither

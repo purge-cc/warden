@@ -93,12 +93,6 @@ fn parent_not_blocked_by_child() {
 }
 
 #[test]
-fn case_insensitive_lookup() {
-    let engine = engine_with(&["tracker.example.com"]);
-    assert!(engine.is_blocked("tracker.example.com"));
-}
-
-#[test]
 fn empty_domain_not_blocked() {
     let engine = engine_with(&["tracker.example.com"]);
     assert!(!engine.is_blocked(""));
@@ -1994,8 +1988,7 @@ proptest! {
     /// HashSets, block_all) and asserts the verdict portion of the
     /// attributed result agrees with the bare `evaluate`. This is the
     /// load-bearing guarantee that justifies replacing `evaluate +
-    /// attribute_block_source` with the single `evaluate_attributed`
-    /// call in `cname::walk_response`.
+    /// attribute_block_source` with the single `evaluate_attributed` call.
     #[test]
     fn evaluate_and_evaluate_attributed_agree_on_verdict(
         label in "[a-z]{3,8}",

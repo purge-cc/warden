@@ -1,0 +1,193 @@
+use super::*;
+use crate::cluster::membership::{MemberState, MemberView, STORE};
+use crate::config::write_lock::acquire_for_migration;
+
+const POLL: Option<Duration> = Some(Duration::from_secs(15));
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    master: PathBuf,
+    credential: SecondaryCredential,
+    cache: RosterCache,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let master = dir.path().join("config.toml");
+        let fixture = Self {
+            _dir: dir,
+            master,
+            credential: SecondaryCredential {
+                cluster_id: "cluster".into(),
+                node_id: "secondary".into(),
+                primary_node_id: "primary".into(),
+                primary: "https://127.0.0.1:8053".into(),
+                fingerprint: "a".repeat(64),
+                credential: SecretString("test".into()),
+            },
+            cache: RosterCache::default(),
+        };
+        fixture.write_credential();
+        fixture
+    }
+
+    fn write_credential(&self) {
+        let guard = acquire_for_migration(&self.master).unwrap();
+        PrivateStore::open(&guard, STORE)
+            .unwrap()
+            .write(
+                "secondary.json",
+                &serde_json::to_vec(&self.credential).unwrap(),
+            )
+            .unwrap();
+    }
+
+    fn stamp(&self) -> FileStamp {
+        let guard = acquire_for_migration(&self.master).unwrap();
+        let files = PrivateStore::open(&guard, STORE).unwrap();
+        files.stamp(ROSTER).unwrap()
+    }
+
+    fn read(&self, cache: &RosterCache) -> CachedRoster {
+        let guard = acquire_for_migration(&self.master).unwrap();
+        cache.read(&guard).unwrap().unwrap()
+    }
+
+    fn poll(&self, roster: CachedRoster) {
+        self.cache
+            .record(&self.master, &self.credential, roster, POLL)
+            .unwrap();
+    }
+}
+
+fn roster(observed_at: u64) -> CachedRoster {
+    CachedRoster {
+        cluster_id: "cluster".into(),
+        primary_node_id: "primary".into(),
+        primary_name: "Primary".into(),
+        observed_at,
+        peers: vec![MemberView {
+            node_id: "secondary".into(),
+            name: "Secondary".into(),
+            state: MemberState::Active,
+            admitted_at: 1,
+            expires_at: None,
+            endpoint: None,
+            sync: Some("current".into()),
+            last_confirmation_secs: Some(15),
+            fingerprint: None,
+        }],
+    }
+}
+
+#[test]
+fn idle_polls_refresh_live_ages_and_checkpoint_from_the_last_write() {
+    let f = Fixture::new();
+    f.poll(roster(100));
+    let stamp = f.stamp();
+    let mut latest = roster(116);
+    latest.peers[0].last_confirmation_secs = Some(16);
+    f.poll(latest);
+    assert!(stamp.is_current());
+    let live = f.read(&f.cache);
+    assert_eq!(live.observed_at, 116);
+    let cold = RosterCache::default();
+    assert_eq!(f.read(&cold).observed_at, 100);
+
+    let config = Default::default();
+    let offline = f.read(&cold).views(&config, 146);
+    let online = live.clone().views(&config, 146);
+    assert_eq!(offline[1].sync.as_deref(), Some("stale"));
+    assert_eq!(online[1].sync.as_deref(), Some("current"));
+    assert_eq!(offline[1].last_confirmation_secs, Some(46));
+    assert_eq!(online[1].last_confirmation_secs, Some(30));
+
+    let rows = live.clone().views(&config, 161);
+    assert_eq!(rows[0].last_confirmation_secs, Some(61));
+    assert_eq!(rows[1].last_confirmation_secs, Some(45));
+    assert!(rows
+        .iter()
+        .all(|row| row.sync.as_deref() == Some("current")));
+    assert!(live
+        .views(&config, 162)
+        .iter()
+        .all(|row| row.sync.as_deref() == Some("stale")));
+
+    f.poll(roster(130));
+    assert!(!stamp.is_current());
+    assert_eq!(f.read(&cold).observed_at, 130);
+}
+
+#[test]
+fn confirmation_loss_and_roster_changes_are_immediately_durable() {
+    let f = Fixture::new();
+    f.poll(roster(100));
+    let cold = RosterCache::default();
+    let mut next = roster(101);
+    next.peers[0].last_confirmation_secs = None;
+    f.poll(next.clone());
+    assert_eq!(f.read(&cold).observed_at, 101);
+    next.observed_at = 102;
+    next.peers[0].sync = Some("pending".into());
+    f.poll(next.clone());
+    assert_eq!(f.read(&cold).observed_at, 102);
+    next.observed_at = 103;
+    next.peers[0].state = MemberState::Revoked;
+    next.peers[0].sync = Some("revoked".into());
+    f.poll(next);
+    let rows = f.read(&cold).views(&Default::default(), 200);
+    assert_eq!(rows[0].sync.as_deref(), Some("revoked"));
+    assert_eq!(rows[1].sync.as_deref(), Some("stale"));
+}
+
+#[test]
+fn replacing_either_private_file_invalidates_the_live_observation() {
+    let mut f = Fixture::new();
+    f.poll(roster(100));
+    f.poll(roster(105));
+    assert_eq!(f.read(&f.cache).observed_at, 105);
+    {
+        let guard = acquire_for_migration(&f.master).unwrap();
+        PrivateStore::open(&guard, STORE)
+            .unwrap()
+            .write(ROSTER, &serde_json::to_vec(&roster(101)).unwrap())
+            .unwrap();
+    }
+    assert_eq!(f.read(&f.cache).observed_at, 101);
+    f.poll(roster(106));
+    f.poll(roster(107));
+    let old = f.credential.clone();
+    f.credential.credential = SecretString("rotated".into());
+    f.write_credential();
+    assert_eq!(f.read(&f.cache).observed_at, 106);
+    let stamp = f.stamp();
+    assert!(f.cache.record(&f.master, &old, roster(108), POLL).is_err());
+    let mut wrong = roster(109);
+    wrong.cluster_id = "other".into();
+    assert!(f
+        .cache
+        .record(&f.master, &f.credential, wrong, POLL)
+        .is_err());
+    assert!(stamp.is_current());
+    f.poll(roster(110));
+    assert!(!stamp.is_current());
+}
+
+#[test]
+fn bootstrap_clock_regression_and_long_intervals_force_checkpoints() {
+    let f = Fixture::new();
+    f.poll(roster(100));
+    f.poll(roster(115));
+    for (now, interval) in [
+        (114, POLL),
+        (115, None),
+        (116, Some(Duration::from_secs(60))),
+    ] {
+        let stamp = f.stamp();
+        f.cache
+            .record(&f.master, &f.credential, roster(now), interval)
+            .unwrap();
+        assert!(!stamp.is_current());
+    }
+}

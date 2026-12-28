@@ -43,7 +43,9 @@ A profile is a named bundle of policy. Profiles are flat: one profile does not e
 
 `list_policy_objects` gives a profile row with its id, name, whether it is the default profile, `block_all`, its overrides, its mounted lists and `used_by`: the counts of devices, groups, subnets and schedules that name it directly.
 
-The default profile is the one clients nobody mapped get. If none is set, those clients are REFUSED. Through an agent the default profile only gets stricter. To unblock a name for one device, plan a new profile and move the device onto it. A device carries no rules, so a device that needs its own rules needs its own profile.
+The default profile is the fallback when no schedule, direct assignment, group or subnet supplies a profile. Even a mapped device can fall back to it. Without a configured fallback, those queries are REFUSED. Through an agent the default profile only gets stricter. A separate profile can use its own exceptions, but a change to a shared Custom List reaches every profile that mounts it. Follow the troubleshoot workflow for exceptions.
+
+First use the device's own profile if it covers only the requested devices and is separate from the default. Use a separate Custom List if the current one is shared more widely. When the profile itself also covers others or is the default, ask before creating a profile or moving devices. Copy the original profile's lists, overrides, Custom List mounts and `block_all`, then add only the requested allow on a separate list. Keep different policies separate. Before asking for approval, explain who gains access and what else would be unblocked, including subdomains.
 
 ## Groups
 

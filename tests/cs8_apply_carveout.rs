@@ -20,6 +20,29 @@
 //! The route and retired-interface fences remain active in the default test
 //! configuration; the live artifact installer test runs with `cluster`.
 
+/// `source` up to its tests module. Production code holds single
+/// `#[cfg(test)]` items, so only the module itself ends it.
+fn production(source: &str) -> &str {
+    source
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(source)
+}
+
+/// The text of `relative`, whose production code must hold each of `owners`:
+/// a scan for absent names passes on a file that has lost its subject.
+fn source_of(relative: &str, owners: &[&str]) -> String {
+    let source = std::fs::read_to_string(format!("{}/{relative}", env!("CARGO_MANIFEST_DIR")))
+        .unwrap_or_else(|error| panic!("{relative} is readable: {error}"));
+    for owner in owners {
+        assert!(
+            production(&source).contains(owner),
+            "`{owner}` is no longer in {relative}; read the file that has it now"
+        );
+    }
+    source
+}
+
 // ── carve-out 2: `warden lists refresh` (ungated) ───────────────────────
 
 /// `lists refresh` cannot reach the guard because it writes no config at all
@@ -31,15 +54,14 @@
 /// its `#[cfg(test)]` module, which begins at line 222.
 #[test]
 fn lists_refresh_does_not_route_through_the_validating_writers() {
-    let src = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/cli/commands/update.rs"
-    ))
-    .expect("update.rs is readable");
-    let production = src
-        .split("#[cfg(test)]")
-        .next()
-        .expect("update.rs has a body before its test module");
+    let source = source_of(
+        "src/cli/commands/update.rs",
+        &[
+            "pub async fn run_update(",
+            "async fn refresh_foreground_filter(",
+        ],
+    );
+    let production = production(&source);
     for writer in [
         "write_value_validated_locked",
         "write_values_validated_locked",
@@ -57,16 +79,12 @@ fn lists_refresh_does_not_route_through_the_validating_writers() {
 /// Its in-module test also exercises the async wrapper and reload signal.
 #[test]
 fn artifact_receiver_does_not_route_through_the_validating_writers() {
-    for relative in [
-        "src/cluster/artifact_apply.rs",
-        "src/cluster/transaction.rs",
+    for (relative, owner) in [
+        ("src/cluster/artifact_apply.rs", "fn apply_with_runtime("),
+        ("src/cluster/transaction.rs", "fn prepare_apply_inner<"),
     ] {
-        let src = std::fs::read_to_string(format!("{}/{relative}", env!("CARGO_MANIFEST_DIR")))
-            .unwrap_or_else(|error| panic!("{relative} is readable: {error}"));
-        let production = src
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or_else(|| panic!("{relative} has production code before its tests"));
+        let source = source_of(relative, &[owner]);
+        let production = production(&source);
         for writer in [
             "write_value_validated_locked",
             "write_values_validated_locked",
@@ -86,10 +104,15 @@ fn artifact_receiver_does_not_route_through_the_validating_writers() {
 /// while these exact public declarations must never return.
 #[test]
 fn c512_retired_public_writer_interfaces_stay_absent() {
-    let root = env!("CARGO_MANIFEST_DIR");
-    for (relative, retired) in [
+    for (relative, owners, retired) in [
         (
             "src/cli/commands/target.rs",
+            [
+                "fn write_value_validated_locked(",
+                "fn write_values_validated_locked(",
+                "struct StagedWrite",
+            ]
+            .as_slice(),
             [
                 "pub fn write_value_validated(",
                 "pub fn write_values_validated(",
@@ -99,13 +122,21 @@ fn c512_retired_public_writer_interfaces_stay_absent() {
         ),
         (
             "src/config/writer.rs",
+            ["fn write_config_v1_locked("].as_slice(),
             ["pub fn write_config_v1("].as_slice(),
         ),
-        ("src/config/write_lock.rs", ["pub fn acquire("].as_slice()),
-        ("src/config/mod.rs", ["pub mod writer;"].as_slice()),
+        (
+            "src/config/write_lock.rs",
+            ["fn acquire_for_write("].as_slice(),
+            ["pub fn acquire("].as_slice(),
+        ),
+        (
+            "src/config/mod.rs",
+            ["mod writer;"].as_slice(),
+            ["pub mod writer;"].as_slice(),
+        ),
     ] {
-        let source = std::fs::read_to_string(format!("{root}/{relative}"))
-            .expect("production source is readable");
+        let source = source_of(relative, owners);
         for symbol in retired {
             assert!(
                 !source.contains(symbol),

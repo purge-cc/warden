@@ -1411,6 +1411,11 @@ mod tests {
     #[test]
     fn no_red_border_and_no_hand_rolled_chrome_in_this_module() {
         let src = include_str!("backup_restore_modal.rs");
+        crate::tui::cfg_scan::assert_owns(
+            "backup_restore_modal.rs",
+            src,
+            &["pub fn render_overlay(", "pub fn render_backup_overlay("],
+        );
         for needle in [
             concat!("Borders", "::ALL"),
             concat!("T", ".brand_red"),

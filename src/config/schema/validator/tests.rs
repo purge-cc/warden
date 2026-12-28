@@ -490,6 +490,33 @@ fn cluster_zero_poll_interval_when_enabled_errors() {
     assert!(errs[0].to_string().contains("poll_interval_secs"));
 }
 
+/// The pinned certificate fingerprint may be upper-case hex; the strict
+/// lower-case check is `common::hash::is_lower_sha256_hex`.
+#[test]
+fn cluster_secondary_fingerprint_may_be_upper_case_hex() {
+    let refused = |fingerprint: &str| {
+        let mut c = ConfigV1::test_scaffold();
+        c.cluster.enabled = true;
+        c.cluster.role = ClusterRole::Secondary;
+        c.cluster.peer = Some("https://10.10.1.94:8053".into());
+        c.cluster.token_hash = Some("b".repeat(64));
+        c.cluster.membership_version = Some(1);
+        c.node.id = Some("33333333-3333-4333-8333-333333333333".into());
+        c.cluster.cluster_id = Some("11111111-1111-4111-8111-111111111111".into());
+        c.cluster.primary_node_id = Some("22222222-2222-4222-8222-222222222222".into());
+        c.cluster.primary_cert_fingerprint = Some(fingerprint.into());
+        let mut errs = Vec::new();
+        check_cluster(&c, &mut errs, &mut AuditWarnings::silent());
+        errs.iter()
+            .any(|e| e.to_string().contains("certificate fingerprint"))
+    };
+    assert!(!refused(&"a".repeat(64)));
+    assert!(!refused(&"A".repeat(64)));
+    assert!(!refused(&"aB".repeat(32)));
+    assert!(refused(&"A".repeat(63)));
+    assert!(refused(&"G".repeat(64)));
+}
+
 // ── §5.3: a secondary's master carries no policy ──────
 
 /// A secondary's master carries no policy by design (§5.3), so the
@@ -2431,6 +2458,32 @@ fn mapped_and_bare_v4_pins_collide() {
         validate(&c, now()).is_ok(),
         "distinct addresses must not collide"
     );
+
+    // `::10.0.0.5` is the deprecated IPv4-compatible form, a different
+    // address: only the mapped form is the same host.
+    c.devices = vec![
+        device("bare", "10.0.0.5", None),
+        device("compatible", "::10.0.0.5", None),
+    ];
+    assert!(
+        validate(&c, now()).is_ok(),
+        "an IPv4-compatible pin is not the IPv4 host"
+    );
+
+    // A plain IPv6 pin is its own key and is shown as written.
+    c.devices = vec![
+        device("first", "2001:db8::5", None),
+        device("second", "2001:db8::5", None),
+    ];
+    let errs = validate(&c, now()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| matches!(
+            e,
+            ConfigError::ValidationFailed(ctx)
+                if ctx.reason.contains("reuses IP 2001:db8::5 already pinned")
+        )),
+        "a repeated IPv6 pin must collide as written, got: {errs:?}"
+    );
 }
 
 /// `check_display_text` used to return at its emptiness guard, so a
@@ -3039,14 +3092,7 @@ fn tracking_config_rejects_sampled_rate_out_of_range() {
     }
 }
 
-// ── kind/trust compatibility — the W2.1 gate, now consent-based ──
-//
-// `ALLOW_LIST_REQUIRES_LOCAL_TRUST` and its helper were deleted with
-// the categorical gate: the sentence "Allow-direction lists require
-// trust=local" became false the moment `accept_unsigned_allow`
-// started admitting remote allow-lists. `tests/frozen_strings_s49.rs`
-// is the tombstone; the replacements are pinned in
-// `tests/frozen_strings_unsigned_allow.rs` and mirrored below.
+// ── Consent for unsigned allow-lists ──
 
 /// Defence-in-depth mirror of
 /// `tests/frozen_strings_unsigned_allow.rs` — lights up earlier than

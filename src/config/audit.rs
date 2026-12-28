@@ -133,9 +133,9 @@ const MAX_UOR_AUDIT_OPERATION_BYTES: usize = 128;
 /// Classification of what triggered an audit record. The daemon emits one
 /// per lifecycle transition; `warden audit tail` reads them back verbatim.
 ///
-/// [`AuditEvent::CliMutation`] covers CLI-issued rule writes (`warden
-/// {profile,device,group,subnet,default} {allow,deny}`, `warden rule
-/// undo`, `warden device rules prune`, `warden profile blocklists ...`).
+/// [`AuditEvent::CliMutation`] covers config writes of a `warden` command,
+/// such as `warden device add`, `warden blocklist set-kind` or `warden
+/// local-dns add`. The retired rule commands are only in old records.
 /// [`AuditWriter::append_cli_mutation`] writes it to the same JSON file
 /// the daemon writes to, with the optional fields below carrying the
 /// mutation context, so `journalctl -u purge-warden` and `warden audit
@@ -155,20 +155,20 @@ pub enum AuditEvent {
     /// Out-of-band config replacement via `warden config restore`. Recorded
     /// from the CLI path, not the daemon runtime — uid = invoker.
     Restore,
-    /// CLI rule/blocklist mutation issued from `warden <verb>`. `action`
-    /// carries the verb tag (`rule.add` / `rule.remove` / `rule.undo` /
-    /// `device.rules.prune`); `scope` / `target_id` / `domain` /
-    /// `rule_id` / `rule_action` / `override_used` carry the mutation
-    /// detail. `pre_hash` / `post_hash` not used (the row is short-lived
-    /// CLI state, not daemon state); `files` may carry the touched
-    /// master/entity paths.
+    /// Config mutation issued from `warden <verb>`. `action` carries the
+    /// verb tag (`device.add` / `blocklist.set_kind` /
+    /// `local_records.add`); `scope` / `target_id` / `domain` /
+    /// `rule_action` carry the mutation detail. Only records of older
+    /// versions have `rule.add` / `rule.remove` / `rule.undo` /
+    /// `device.rules.prune`, `rule_id` and `override_used`. `pre_hash` /
+    /// `post_hash` not used (the row is short-lived CLI state, not daemon
+    /// state); `files` may carry the touched master/entity paths.
     CliMutation,
     /// Runtime CNAME chain block, kept so lines older binaries wrote still
     /// parse: the daemon no longer writes it, the query log keeps CNAME
-    /// blocks. Older binaries emitted it when
-    /// `filter::cname::walk_response` returned `Verdict::Block` on a
-    /// CNAME chain post-upstream-fetch or on cache-hit re-check. `action`
-    /// carries the static `"cname_block"` verb; `domain` carries the
+    /// blocks. Older binaries emitted it when the CNAME walker returned
+    /// `Verdict::Block` on a CNAME chain post-upstream-fetch or on cache-hit
+    /// re-check. `action` carries the static `"cname_block"` verb; `domain` carries the
     /// original qname; `cname_target` carries the offending hop; and
     /// `cname_source` carries `BlockSource::label()`.
     CnameBlock,
@@ -368,32 +368,33 @@ pub struct AuditRecord {
 
     // CLI mutation detail. All optional + skip-if-none so lifecycle
     // records on disk keep their original shape.
-    /// CLI mutation verb tag, e.g. `rule.add` / `rule.remove` /
-    /// `rule.undo` / `device.rules.prune` / `blocklist.tag_add` /
-    /// `device.tag_add` / `profile.tag_add` / `tags.rename`.
+    /// CLI mutation verb tag, e.g. `device.add` / `blocklist.set_kind` /
+    /// `local_records.add`. The tags of the retired rule and tag commands
+    /// (`rule.add`, `device.rules.prune`, `device.tag_add`) are only in
+    /// records of older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
-    /// Scope tag: `profile` / `device` / `group` / `subnet` /
-    /// `default`.
+    /// Scope tag, e.g. `profile` / `device` / `group` / `subnet` /
+    /// `blocklist` / `global`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     /// Operator-typed scope target id (profile id, device id, group id,
     /// subnet id-or-cidr, or `default`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_id: Option<String>,
-    /// `[[admin_rules]]` row id touched by the mutation, if any.
+    /// `[[admin_rules]]` row id. Only in records of older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
-    /// `allow` / `deny` (the rule action, distinct from `action` above
-    /// which names the CLI verb).
+    /// Record type of a Local DNS mutation (`A` / `AAAA` / `CNAME`). In
+    /// the rule records of older versions: `allow` / `deny`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_action: Option<String>,
-    /// Canonical domain (post-`validate_domain`) for rule mutations;
-    /// `None` for prune.
+    /// Domain that the mutation names, e.g. of a Local DNS record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    /// `true` when the device-allow path landed because
-    /// `override_profile_deny = true` was set on the device entry.
+    /// Nothing writes this field now. A record of an older version has
+    /// `true` when a device allow rule landed because the device entry had
+    /// `override_profile_deny = true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_used: Option<bool>,
 

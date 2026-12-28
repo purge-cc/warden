@@ -3,13 +3,15 @@
 //!
 //! Does NOT parse Rust. It recognises the shapes rustfmt actually emits for a
 //! cfg-gated item and skips them; anything it cannot classify it refuses
-//! loudly rather than guessing, because both consumers read the surviving
+//! loudly rather than guessing, because its consumers read the surviving
 //! text as production code and a silent mis-skip makes their scans blind
 //! exactly where they claim to look.
 //!
-//! Not for use outside tests: it exists so the two scans, and the seven pins,
-//! share one definition of "this item only exists in test builds" instead of
-//! each carrying a copy that drifts.
+//! Not for use outside tests: it exists so the scans and the pins share one
+//! definition of "this item only exists in test builds", and one walk over the
+//! source files, instead of each carrying a copy that drifts.
+
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StripState {
@@ -382,6 +384,48 @@ pub(crate) fn assert_no_inline_test_module(label: &str, src: &str) {
     );
 }
 
+/// Every `.rs` file below `dir`, as a path below it with its text, sorted.
+///
+/// `tests/` directories and files named `*tests.rs` are left out. They hold
+/// relocated `#[cfg(test)]` module bodies: the marker is on the `mod` item in
+/// the file that declares them, so a scan would read them as production code.
+///
+/// Panics when a directory or a file cannot be read.
+pub(crate) fn sources(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    let entries = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{} must be readable: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("readable dir entry").path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if name != "tests" {
+                let below = sources(&path).into_iter();
+                found.extend(below.map(|(file, text)| (Path::new(&name).join(file), text)));
+            }
+        } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{} must be readable: {e}", path.display()));
+            found.push((PathBuf::from(name), text));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Fails when one of `owners`, the functions a rule is about, is not in the
+/// production code of `src`, the text of the file named `label`. A scan that
+/// only forbids text passes on a file that has lost its subject.
+pub(crate) fn assert_owns(label: &str, src: &str, owners: &[&str]) {
+    let production = strip_test_items(src);
+    for owner in owners {
+        assert!(
+            production.contains(owner),
+            "`{owner}` is no longer in {label}; scan the file that has it now"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,6 +606,13 @@ mod tests {
         // Reverting recognition to `line == "#[cfg(test)]"` must go red.
         let src = "#[cfg(all(test, unix))]\nmod t {\nTEST\n}\n";
         assert_eq!(offenders(src).len(), 1, "{:?}", offenders(src));
+    }
+
+    #[test]
+    #[should_panic(expected = "`fn owner(` is no longer in f.rs")]
+    fn an_owner_that_only_test_code_names_is_missing() {
+        let src = "fn other() {}\n#[cfg(test)]\nmod t {\n    fn owner() {}\n}\n";
+        assert_owns("f.rs", src, &["fn owner("]);
     }
 
     // ── a marker the walk cannot classify is refused, never ignored ────────
