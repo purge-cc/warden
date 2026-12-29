@@ -7,6 +7,13 @@ prints at `/stable`. This tree's crate version is in `Cargo.toml`.
 
 - No user-visible changes recorded yet.
 
+## [0.45.3](docs/releases/0.45.3.md)
+
+- Reuse verified list data during mixed updates and share file blocks for
+  replica objects on supported filesystems.
+- Reduce writes for stable secondary peer state and expose per-component
+  logical write counters in `warden status --json`.
+
 ## [0.45.2](docs/releases/0.45.2.md)
 
 - Warden asks the allocator to release free memory after large filter
