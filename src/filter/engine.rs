@@ -948,6 +948,45 @@ impl SortedShard {
 #[repr(align(64))]
 struct DomainShard(ArcSwap<SortedShard>);
 
+impl DomainShard {
+    fn replace(&self, next: Arc<SortedShard>) -> u64 {
+        let next_ptr = Arc::as_ptr(&next);
+        let previous = self.0.swap(next);
+        if Arc::as_ptr(&previous) == next_ptr {
+            return 0;
+        }
+        previous.entries_memory_bytes
+    }
+}
+
+// An all-arena purge can contend with unrelated allocations. Require 1 MiB
+// of displaced entries per incremental swap, or in total for a bulk install.
+const PURGE_MIN_BYTES: u64 = 1024 * 1024;
+
+fn purge_after_replacement(displaced_bytes: u64) -> bool {
+    if displaced_bytes < PURGE_MIN_BYTES {
+        return false;
+    }
+    // The writer has released its old Arc. A DNS reader can still pin the
+    // shard, so purge only pages already free and never wait for readers.
+    // Keep this off Drop: the last owner can be a DNS worker.
+    //
+    // SAFETY: jemalloc's arena.4096.purge (MALLCTL_ARENAS_ALL) takes no
+    // input or output. The name is a static NUL-terminated C string.
+    let result = unsafe {
+        tikv_jemalloc_sys::mallctl(
+            c"arena.4096.purge".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    #[cfg(test)]
+    installed_memory_tests::PURGES.with(|n| n.set(n.get() + 1));
+    result == 0
+}
+
 /// Result of profile-aware domain evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterResult {
@@ -1154,9 +1193,16 @@ impl FilterEngine {
     /// released as soon as its last reader lets go rather than the whole old
     /// generation being pinned until the end.
     fn store_shard_maps(&self, maps: [SortedShard; DOMAIN_SHARDS]) {
-        for (idx, map) in maps.into_iter().enumerate() {
-            self.shards[idx].0.store(Arc::new(map));
+        self.replace_all_shards(maps.into_iter().map(Arc::new));
+    }
+
+    fn replace_all_shards(&self, replacements: impl ExactSizeIterator<Item = Arc<SortedShard>>) {
+        debug_assert_eq!(replacements.len(), DOMAIN_SHARDS);
+        let mut displaced = 0u64;
+        for (destination, next) in self.shards.iter().zip(replacements) {
+            displaced = displaced.saturating_add(destination.replace(next));
         }
+        purge_after_replacement(displaced);
     }
 
     /// Replace exactly one shard, from a `HashMap` the producer already built.
@@ -1238,7 +1284,8 @@ impl FilterEngine {
     /// Panics if `idx >= DOMAIN_SHARDS`.
     pub fn swap_shard_sorted(&self, idx: usize, shard: SortedShard) {
         let count = shard.entries.len();
-        self.shards[idx].0.store(Arc::new(shard));
+        let displaced = self.shards[idx].replace(Arc::new(shard));
+        purge_after_replacement(displaced);
         tracing::debug!(shard = idx, count, "domain shard swapped");
     }
 
@@ -1253,9 +1300,7 @@ impl FilterEngine {
     /// corresponding runtime consumers have been installed.
     #[cfg(feature = "cluster")]
     pub(crate) fn install_prepared_shards(&self, prepared: &Self) {
-        for (destination, source) in self.shards.iter().zip(&prepared.shards) {
-            destination.0.store(source.0.load_full());
-        }
+        self.replace_all_shards(prepared.shards.iter().map(|source| source.0.load_full()));
     }
 
     /// Estimate the installed deduplicated corpus, independent of its RSS.
@@ -1463,11 +1508,8 @@ impl FilterEngine {
     // can still express an overlapping pair; [`SortedShard::from_pairs`]
     // normalises it to allow-wins and WARNs at build time, in release.
 
-    /// Atomically swap a flat blocklist into the engine.
-    ///
-    /// Legacy entry point — superseded by `swap_domain_map`, which carries
-    /// per-list bitmasks. Kept only for the in-file tests; production callers
-    /// should not use this.
+    /// Replace a flat blocklist one shard at a time. Reload passes an empty
+    /// set when the operator removes every list source.
     ///
     /// **Memory:** partitions a flat input, so it costs a full extra copy of
     /// the corpus on top of the outgoing generation — see `partition`'s
@@ -2264,6 +2306,54 @@ mod tests;
 #[cfg(test)]
 mod installed_memory_tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static PURGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn clearing_all_sources_purges_once_for_the_displaced_generation() {
+        let count = PURGE_MIN_BYTES as usize / std::mem::size_of::<(CompactString, u64)>();
+        let domains = (0..count)
+            .map(|idx| CompactString::from(format!("d{idx}.example")))
+            .collect();
+        let engine = FilterEngine::with_domains(domains);
+        assert!(engine
+            .shards
+            .iter()
+            .all(|cell| cell.0.load().entries_memory_bytes < PURGE_MIN_BYTES));
+        PURGES.set(0);
+        engine.swap_blocklist(Default::default());
+        assert_eq!(engine.domain_count(), 0);
+        assert_eq!(PURGES.get(), 1);
+        engine.swap_blocklist(Default::default());
+        assert_eq!(PURGES.get(), 1);
+    }
+
+    #[test]
+    fn purge_skips_small_replacements_and_reaches_jemalloc_at_threshold() {
+        assert!(!purge_after_replacement(PURGE_MIN_BYTES - 1));
+        assert!(purge_after_replacement(PURGE_MIN_BYTES));
+    }
+
+    #[test]
+    fn displacement_counts_old_payload_even_when_a_reader_holds_it() {
+        let cell = DomainShard(ArcSwap::from_pointee(SortedShard::empty()));
+        let first = Arc::new(
+            SortedShard::from_sorted_entries(
+                vec![(CompactString::from("first.example"), 1)],
+                ListPolicy::publish_uniform(0),
+            )
+            .unwrap(),
+        );
+        assert_eq!(cell.replace(first.clone()), 0);
+        assert_eq!(cell.replace(first.clone()), 0);
+        let bytes = first.entries_memory_bytes;
+        assert!(bytes > 0);
+        assert_eq!(cell.replace(Arc::new(SortedShard::empty())), bytes);
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(first.len(), 1);
+    }
 
     #[test]
     fn shared_policy_metadata_is_counted_once_for_all_installed_shards() {

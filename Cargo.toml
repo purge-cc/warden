@@ -1,6 +1,6 @@
 [package]
 name = "purge-warden"
-version = "0.45.1"
+version = "0.45.2"
 edition = "2021"
 # Minimum supported Rust version. cargo enforces this at build time even
 # for a `publish = false` crate, so an outsider on an older toolchain gets a
@@ -171,6 +171,7 @@ time = { version = "0.3", features = ["serde", "parsing", "formatting", "macros"
 humantime = "2"
 
 # Performance
+tikv-jemalloc-sys = "0.6"
 tikv-jemallocator = "0.6"
 # OUI vendor lookup — disk-resident table mmap'd at startup, kernel
 # page cache serves hot pages, no allocation in process RSS for the

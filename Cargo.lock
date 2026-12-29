@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "purge-warden"
-version = "0.45.1"
+version = "0.45.2"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2183,6 +2183,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "time",
  "tokio",
