@@ -1289,6 +1289,11 @@ impl FilterEngine {
         tracing::debug!(shard = idx, count, "domain shard swapped");
     }
 
+    /// Pin one immutable shard while preparing a list refresh.
+    pub(crate) fn installed_shard(&self, idx: usize) -> Arc<SortedShard> {
+        self.shards[idx].0.load_full()
+    }
+
     /// Create empty filter engine.
     #[must_use]
     pub fn new() -> Self {

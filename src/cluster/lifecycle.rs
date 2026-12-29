@@ -182,12 +182,20 @@ impl super::pairing::CachedRoster {
         cluster: &crate::config::schema::ClusterConfig,
         now: u64,
     ) -> Vec<MemberView> {
+        const STALE_AFTER: u64 = 45;
         let elapsed = now.saturating_sub(self.observed_at);
+        let stale = now < self.observed_at || elapsed > STALE_AFTER;
         for peer in &mut self.peers {
             peer.last_confirmation_secs = peer
                 .last_confirmation_secs
                 .map(|secs| secs.saturating_add(elapsed));
-            if elapsed > 45 && peer.state != MemberState::Revoked {
+            // A live poll carries the primary's own freshness verdict. A
+            // checkpoint can only age the last confirmation it actually saw.
+            let expired = !self.live
+                && peer
+                    .last_confirmation_secs
+                    .is_some_and(|age| age > STALE_AFTER);
+            if (stale || expired) && peer.state != MemberState::Revoked {
                 peer.sync = Some("stale".into());
             }
         }
@@ -198,7 +206,7 @@ impl super::pairing::CachedRoster {
             admitted_at: 0,
             expires_at: None,
             endpoint: cluster.peer.clone(),
-            sync: Some(if elapsed > 45 { "stale" } else { "current" }.into()),
+            sync: Some(if stale { "stale" } else { "current" }.into()),
             last_confirmation_secs: Some(elapsed),
             fingerprint: cluster.primary_cert_fingerprint.clone(),
         });

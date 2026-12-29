@@ -986,7 +986,14 @@ impl CorpusStore {
             self.pin_object(object)?;
             return Ok(());
         }
-        let mut stage = self.stage(object)?;
+        ensure!(
+            input.metadata()?.len() == object.bytes,
+            "CorpusObjectSizeMismatch"
+        );
+        let (mut stage, cloned) = self.stage_with_source(object, Some(input))?;
+        if cloned {
+            return stage.sync_and_publish(self, true);
+        }
         input.seek(SeekFrom::Start(0))?;
         let mut buffer = [0u8; 64 * 1024];
         loop {
@@ -1000,16 +1007,28 @@ impl CorpusStore {
     }
 
     pub(crate) fn stage(&self, object: &ObjectRef) -> anyhow::Result<ObjectStage> {
-        match self.stage_reserved(object) {
+        self.stage_with_source(object, None).map(|(stage, _)| stage)
+    }
+
+    fn stage_with_source(
+        &self,
+        object: &ObjectRef,
+        source: Option<&File>,
+    ) -> anyhow::Result<(ObjectStage, bool)> {
+        match self.stage_reserved(object, source) {
             Err(error) if error.to_string() == "CorpusDiskQuotaExceeded" => {
                 self.collect_unreferenced()?;
-                self.stage_reserved(object)
+                self.stage_reserved(object, source)
             }
             result => result,
         }
     }
 
-    fn stage_reserved(&self, object: &ObjectRef) -> anyhow::Result<ObjectStage> {
+    fn stage_reserved(
+        &self,
+        object: &ObjectRef,
+        source: Option<&File>,
+    ) -> anyhow::Result<(ObjectStage, bool)> {
         ensure!(
             is_hash(&object.sha256) && object.bytes <= MAX_OBJECT_BYTES,
             "CorpusObjectQuotaExceeded"
@@ -1068,6 +1087,15 @@ impl CorpusStore {
             hash: Sha256::new(),
             written: 0,
         };
+        // Account the full logical length against both quotas. A successful
+        // clone already owns its extents, so preallocation would waste space.
+        if let Some(input) = source {
+            if clone_body(input, &stage.file, object.bytes) {
+                return Ok((stage, true));
+            }
+            // Discard any partial effect of a rejected filesystem operation.
+            stage.file.set_len(0)?;
+        }
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -1082,7 +1110,7 @@ impl CorpusStore {
                 );
             }
         }
-        Ok(stage)
+        Ok((stage, false))
     }
 
     fn write_json(&self, path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
@@ -1401,6 +1429,32 @@ pub(crate) async fn acquire_auxiliary(
     })
 }
 
+// Cache files may be replaced or edited independently of a published object.
+// Sharing extents by copy-on-write preserves that isolation. A hard link would not.
+#[cfg(target_os = "linux")]
+fn clone_body(input: &File, output: &File, bytes: u64) -> bool {
+    use std::os::fd::AsRawFd;
+    // The kernel interprets a zero length as "to EOF". Never let growth
+    // of the source after quota admission enlarge the requested range.
+    if bytes == 0 {
+        return false;
+    }
+    let range = libc::file_clone_range {
+        src_fd: input.as_raw_fd().into(),
+        src_offset: 0,
+        src_length: bytes,
+        dest_offset: 0,
+    };
+    // SAFETY: both descriptors stay open and the input-only range has the
+    // kernel ABI and lives through this synchronous ioctl.
+    unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONERANGE, &range) == 0 }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clone_body(_: &File, _: &File, _: u64) -> bool {
+    false
+}
+
 pub(crate) struct ObjectStage {
     path: PathBuf,
     file: File,
@@ -1415,7 +1469,9 @@ impl ObjectStage {
             bytes.len() as u64 <= self.expected.bytes.saturating_sub(self.written),
             "CorpusObjectOversize"
         );
-        self.file.write_all(bytes)?;
+        crate::tracking::disk_writes::NODE_OBJECTS
+            .writer(&mut self.file)
+            .write_all(bytes)?;
         self.hash.update(bytes);
         self.written += bytes.len() as u64;
         Ok(())
@@ -1425,12 +1481,18 @@ impl ObjectStage {
         self.finish_with_pin(store, false)
     }
 
-    fn finish_with_pin(mut self, store: &CorpusStore, pin: bool) -> anyhow::Result<()> {
+    fn finish_with_pin(self, store: &CorpusStore, pin: bool) -> anyhow::Result<()> {
         ensure!(
             self.written == self.expected.bytes
                 && hex::encode(self.hash.clone().finalize()) == self.expected.sha256,
             "CorpusObjectMismatch: digest or truncated body"
         );
+        self.sync_and_publish(store, pin)
+    }
+
+    fn sync_and_publish(mut self, store: &CorpusStore, pin: bool) -> anyhow::Result<()> {
+        // Both streamed and cloned inputs must pass an independent read
+        // of the complete staged file before any object becomes visible.
         self.file.sync_all()?;
         verify_file(&mut self.file, &self.expected)?;
         let _guard = store.write_lock()?;

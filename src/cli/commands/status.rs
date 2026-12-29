@@ -196,6 +196,7 @@ fn render_live_status(
             // the text CLI summary; the field is destructured here to
             // keep the pattern exhaustive but intentionally not printed.
             dns_load: _,
+            disk_writes: _,
             resource_budget: _,
             lists_memory_bytes: _,
             query_log_client_ips_supported: _,
@@ -401,6 +402,7 @@ fn render_live_status_json(
         uptime_secs,
         query_log_drops,
         dns_load,
+        disk_writes,
         version,
         cache_cap,
         cache_weighted_size,
@@ -447,6 +449,7 @@ fn render_live_status_json(
             "dns_load".into(),
             serde_json::to_value(dns_load).unwrap_or(serde_json::Value::Null),
         );
+        map.insert("disk_writes".into(), serde_json::to_value(disk_writes)?);
         // Always emit these fields — defaults (empty string, 0) are
         // themselves a meaningful "older daemon" signal.
         map.insert("version".into(), version.into());

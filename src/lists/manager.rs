@@ -59,6 +59,7 @@ use crate::filter::engine::{ListPolicy, PolicyMasks, SortedShard, DOMAIN_SHARDS}
 use crate::filter::engine::DomainMasks;
 use crate::filter::FilterEngine;
 use crate::ipc::protocol::IpcNotification;
+use crate::tracking::disk_writes::{CountedWriter, LIST_BODIES, TEMP_SHARDS};
 
 /// Synthetic URL host reserved by `warden blocklist import-local` for
 /// `trust = local` blocklists. The validator at
@@ -212,6 +213,7 @@ impl ListManagerCommandDisposition {
 /// Retirement drops command intake and queued requests, cancels preparation,
 /// and waits only for the active worker (including any commit already begun).
 pub struct ListManagerTask {
+    inputs: Arc<arc_swap::ArcSwapOption<InstalledInputs>>,
     retire_tx: oneshot::Sender<()>,
     join: tokio::task::JoinHandle<()>,
 }
@@ -228,9 +230,15 @@ struct RefreshCompletion {
 }
 
 impl ListManagerTask {
+    pub(crate) fn installed_inputs(&self) -> Option<Arc<InstalledInputs>> {
+        self.inputs.load_full()
+    }
+
     /// Gracefully retire this manager generation.
     pub async fn retire(self) -> Result<(), tokio::task::JoinError> {
-        let Self { retire_tx, join } = self;
+        let Self {
+            retire_tx, join, ..
+        } = self;
         let _ = retire_tx.send(());
         join.await
     }
@@ -245,7 +253,11 @@ impl ListManagerTask {
     pub(crate) fn finished_for_test() -> Self {
         let (retire_tx, _retire_rx) = oneshot::channel();
         let join = tokio::spawn(async {});
-        Self { retire_tx, join }
+        Self {
+            retire_tx,
+            join,
+            inputs: Default::default(),
+        }
     }
 }
 
@@ -631,6 +643,8 @@ pub struct ListManager {
     /// the first refresh after a restart always builds, which is required:
     /// there is no map yet.
     installed_corpus_digest: Option<[u8; 32]>,
+    installed_inputs: Arc<arc_swap::ArcSwapOption<InstalledInputs>>,
+    inherited: Option<InheritedInputs>,
     /// Test-only: how many cycles actually ran pass 2. This
     /// short-circuit is otherwise invisible from outside — a skipped
     /// rebuild and a rebuild that produces the same map are
@@ -1329,6 +1343,7 @@ pub(crate) struct PreparedSecondary {
     fingerprint: crate::cli::commands::start::ListsFingerprint,
     filter: Arc<FilterEngine>,
     digest: [u8; 32],
+    inputs: Option<Arc<InstalledInputs>>,
     snapshot: crate::lists::status::RegistrySnapshot,
 }
 
@@ -1592,6 +1607,7 @@ impl ListManager {
                 .installed_corpus_digest
                 .expect("verified installed digest"),
             manifest: manifest.clone(),
+            inputs: self.installed_inputs.load_full(),
             fingerprint,
             snapshot: self.status_registry.consistent_snapshot(),
         })
@@ -1632,6 +1648,7 @@ impl ListManager {
         }
         self.filter.install_prepared_shards(&candidate.filter);
         self.installed_corpus_digest = Some(candidate.digest);
+        self.installed_inputs.store(candidate.inputs.clone());
         self.status_registry
             .record_cycle_with_qualifiers_and_served_state(
                 CycleOutcome::Installed,
@@ -2070,6 +2087,8 @@ impl ListManager {
             source_to_format: HashMap::new(),
             cmd_rx: None,
             installed_corpus_digest: None,
+            installed_inputs: Default::default(),
+            inherited: None,
             #[cfg(test)]
             rebuild_count: 0,
             #[cfg(test)]
@@ -2465,6 +2484,38 @@ impl ListManager {
         )
     }
 
+    // Only the input proofs cross a controller replacement. The new manager
+    // must re-evaluate its own policy, source order and capacity.
+    pub(crate) fn inherit_inputs(
+        &mut self,
+        inputs: Option<Arc<InstalledInputs>>,
+        live: &Arc<FilterEngine>,
+    ) {
+        let Some(inputs) = inputs.filter(|prior| prior.matches(live)) else {
+            return;
+        };
+        // Detached preparation can overlap a live refresh. Pin precisely the
+        // previously verified shards until the detached build finishes. A
+        // manager writing to the original filter must free each shard as it goes.
+        let pins = if Arc::ptr_eq(&self.filter, live) {
+            Vec::new()
+        } else {
+            let Some(shards) = inputs
+                .shards
+                .iter()
+                .map(std::sync::Weak::upgrade)
+                .collect::<Option<Vec<_>>>()
+            else {
+                return;
+            };
+            shards
+        };
+        self.inherited = Some(InheritedInputs {
+            inputs,
+            _pins: pins,
+        });
+    }
+
     /// `mem2608-s1` T3 — decide whether this cycle can be settled from the
     /// cached bodies' **bytes**, without parsing any of them.
     ///
@@ -2509,7 +2560,7 @@ impl ListManager {
         interval: Duration,
         mode: RefreshMode,
     ) -> Option<ProbeOutcome> {
-        // Planned scheduled work must parse every retained non-due body: its
+        // Planned scheduled work must verify each retained non-due body: its
         // per-source health and spill guards are part of scheduler semantics.
         if matches!(mode, RefreshMode::Scheduled) && !self.source_schedules.is_empty() {
             return None;
@@ -3166,6 +3217,7 @@ impl ListManager {
         now: OffsetDateTime,
         mode: RefreshMode,
     ) -> Result<RefreshCompletion, Cancelled> {
+        let inherited = self.inherited.take();
         #[cfg(feature = "cluster")]
         let mode = if self.is_node_secondary() {
             RefreshMode::CacheOnly
@@ -3299,6 +3351,41 @@ impl ListManager {
                 url.map(|url| (source.clone(), url))
             })
             .collect();
+
+        // A detached preflight and a live manager can share the same inputs
+        // only while the installed shards are the exact objects they describe.
+        if self
+            .installed_inputs
+            .load_full()
+            .as_ref()
+            .is_some_and(|inputs| !inputs.matches(&self.filter))
+        {
+            self.installed_inputs.store(None);
+            self.installed_corpus_digest = None;
+        }
+        if let ShardSpill::Disk { reuse, .. } = &mut spill {
+            let mut used = 0u64;
+            let unique_bits = resolved.iter().all(|(source, _)| {
+                let Some(bit) = self.source_bits.bit_for_url(source) else {
+                    return false;
+                };
+                let mask = 1u64 << bit;
+                let unique = used & mask == 0;
+                used |= mask;
+                unique
+            });
+            if unique_bits {
+                *reuse = Some(Box::new(ReusePlan {
+                    prior: self
+                        .installed_inputs
+                        .load_full()
+                        .or_else(|| inherited.as_ref().map(|seed| seed.inputs.clone())),
+                    next: Vec::with_capacity(resolved.len()),
+                    reused: 0,
+                    rank: [u8::MAX; 64],
+                }));
+            }
+        }
 
         let interval = self.refresh_interval;
         let mut schedule_attempts = HashSet::new();
@@ -4776,6 +4863,27 @@ impl ListManager {
             None
         };
 
+        if self.installed_corpus_digest.is_none() {
+            // A capacity refusal never swaps shards. Keep the last proven
+            // inputs for retries, but force the guard to run again. Shard
+            // identity is checked before any subsequent reuse.
+            if corpus_refused.is_none() {
+                self.installed_inputs.store(None);
+            }
+        } else if !probed {
+            self.installed_inputs.store(match &mut spill {
+                ShardSpill::Disk {
+                    reuse: Some(plan), ..
+                } if plan.next.len() == resolved.len() => Some(Arc::new(InstalledInputs {
+                    shards: (0..DOMAIN_SHARDS)
+                        .map(|idx| Arc::downgrade(&self.filter.installed_shard(idx)))
+                        .collect(),
+                    sources: std::mem::take(&mut plan.next),
+                })),
+                _ => None,
+            });
+        }
+
         let cache_admission_sources: HashSet<String> = pending_cache_admissions
             .iter()
             .map(|admission| admission.source.clone())
@@ -5508,13 +5616,18 @@ impl ListManager {
     fn spawn_refresh_loop_after(mut self, initial_wait: Duration) -> ListManagerTask {
         let cmd_rx = self.cmd_rx.take();
         let (retire_tx, retire_rx) = oneshot::channel();
+        let inputs = self.installed_inputs.clone();
         let join = tokio::spawn(list_manager_controller(
             self,
             cmd_rx,
             retire_rx,
             tokio::time::Instant::now() + initial_wait,
         ));
-        ListManagerTask { retire_tx, join }
+        ListManagerTask {
+            retire_tx,
+            join,
+            inputs,
+        }
     }
 
     /// Move one refresh through the controller's owned blocking-worker path.
@@ -6052,6 +6165,89 @@ fn parse_source_into_spill_counted<R: BufRead>(
     }
 }
 
+// Only skip partitioning if the caller will verify the reader against this
+// digest before accepting the source. Its outer rollback includes the plan.
+fn parse_or_reuse_source<R: BufRead>(
+    reader: R,
+    bit_mask: u64,
+    spill: &mut ShardSpill,
+    max_entries: usize,
+    source: &str,
+    options: SpillParseOptions,
+    expected: Option<[u8; 32]>,
+) -> Result<ParsedSpillBody, SpillParseError> {
+    let ShardSpill::Disk {
+        reuse: Some(plan), ..
+    } = spill
+    else {
+        return parse_source_into_spill_counted(
+            reader,
+            bit_mask,
+            spill,
+            max_entries,
+            source,
+            options,
+        );
+    };
+    let declared = options.declared;
+    let counting = options.counting;
+    let prior = plan.prior.as_ref().and_then(|inputs| {
+        inputs.sources.iter().find(|input| {
+            input.bit == bit_mask
+                && input.source == source
+                && input.max_entries == max_entries
+                && input.declared == declared
+                && Some(input.digest) == expected
+        })
+    });
+    plan.rank[bit_mask.trailing_zeros() as usize] = plan.next.len() as u8;
+    if let Some(input) = prior {
+        // A count from an earlier body cannot authorize a fresh download.
+        if input.measured || matches!(counting, UniqueCount::Carried(_)) {
+            let (digest, len) = hash_body_with_len(reader)
+                .map_err(|error| SpillParseError::after_rollback(error, Ok(())))?;
+            let mut counts = input.counts.clone();
+            plan.next.push(input.clone());
+            plan.reused |= bit_mask;
+            if let UniqueCount::Carried(n) = counting {
+                counts.unique_domains = n.get();
+            }
+            return Ok(ParsedSpillBody {
+                counts,
+                digest,
+                len,
+            });
+        }
+        // Recount without writing a second copy of the same rows.
+        plan.reused |= bit_mask;
+    }
+    let parsed =
+        parse_source_into_spill_counted(reader, bit_mask, spill, max_entries, source, options)
+            .inspect_err(|_| {
+                if let ShardSpill::Disk {
+                    reuse: Some(plan), ..
+                } = spill
+                {
+                    plan.reused &= !bit_mask;
+                }
+            })?;
+    if let ShardSpill::Disk {
+        reuse: Some(plan), ..
+    } = spill
+    {
+        plan.next.push(SourceParse {
+            source: source.to_owned(),
+            bit: bit_mask,
+            max_entries,
+            declared,
+            digest: parsed.digest,
+            counts: parsed.counts.clone(),
+            measured: matches!(counting, UniqueCount::Measure(_)),
+        });
+    }
+    Ok(parsed)
+}
+
 /// Parse either a disk-backed fresh generation or one of the two deliberate
 /// resident bridges through the same parser and spill transaction.
 fn parse_fresh_download_into_spill_counted(
@@ -6070,7 +6266,15 @@ fn parse_fresh_download_into_spill_counted(
             spill.rollback(&mark, SpillRollbackSite::FreshReaderOpen),
         )
     })?;
-    match parse_source_into_spill_counted(
+    let expected = match &candidate.body {
+        FreshBody::Staged(staged) => Some(staged.digest),
+        FreshBody::Resident(body) if spill.has_installed_inputs() => Some(
+            hash_body(std::io::Cursor::new(body.as_bytes()))
+                .map_err(|error| SpillParseError::after_rollback(error, Ok(())))?,
+        ),
+        FreshBody::Resident(_) => None,
+    };
+    match parse_or_reuse_source(
         reader,
         bit_mask,
         spill,
@@ -6081,6 +6285,7 @@ fn parse_fresh_download_into_spill_counted(
             counting,
             rollback_site: SpillRollbackSite::FreshParse,
         },
+        expected,
     ) {
         Ok(parsed)
             if candidate.body.staged().is_none_or(|staged| {
@@ -6103,7 +6308,7 @@ fn parse_fresh_download_into_spill_counted(
 /// are admitted only when the bytes consumed by the parser match their
 /// committed digest; the outer mark also covers a post-parse mismatch.
 fn parse_retained_source_into_spill_counted(
-    reader: BodyReader,
+    mut reader: BodyReader,
     bit_mask: u64,
     spill: &mut ShardSpill,
     max_entries: usize,
@@ -6112,8 +6317,19 @@ fn parse_retained_source_into_spill_counted(
     counting: UniqueCount,
 ) -> Result<(ParsedCounts, [u8; 32]), SpillParseError> {
     let mark = spill.mark();
-    let expected = reader.expected_sha256();
-    match parse_source_into_spill_counted(
+    let mut expected = reader.expected_sha256();
+    if expected.is_none() && spill.has_installed_inputs() {
+        // Legacy bodies have no digest. Pin the same handle across both passes.
+        let digest = hash_body(&mut reader)
+            .map_err(|error| SpillParseError::after_rollback(error, Ok(())))?;
+        match &mut reader {
+            BodyReader::Memory(cursor) => cursor.rewind(),
+            BodyReader::RetainedCache { reader, .. } => reader.rewind(),
+        }
+        .map_err(|error| SpillParseError::after_rollback(error, Ok(())))?;
+        expected = Some(digest);
+    }
+    match parse_or_reuse_source(
         reader,
         bit_mask,
         spill,
@@ -6124,6 +6340,7 @@ fn parse_retained_source_into_spill_counted(
             counting,
             rollback_site: SpillRollbackSite::RetainedParse,
         },
+        expected,
     ) {
         Ok(parsed) if expected.is_none_or(|expected| expected == parsed.digest) => {
             Ok((parsed.counts, parsed.digest))
@@ -6187,8 +6404,13 @@ struct ProbeOutcome {
 /// bet a cross-path digest comparison on. This loop hashes each byte
 /// exactly once by construction, and the buffer is the `BufReader`'s —
 /// nothing accumulates.
-fn hash_body<R: BufRead>(mut reader: R) -> std::io::Result<[u8; 32]> {
+fn hash_body<R: BufRead>(reader: R) -> std::io::Result<[u8; 32]> {
+    hash_body_with_len(reader).map(|(digest, _)| digest)
+}
+
+fn hash_body_with_len<R: BufRead>(mut reader: R) -> std::io::Result<([u8; 32], usize)> {
     use sha2::Digest;
+    let mut len = 0usize;
     let mut hasher = sha2::Sha256::new();
     loop {
         cancellation::io_checkpoint("cache_hash")?;
@@ -6199,8 +6421,11 @@ fn hash_body<R: BufRead>(mut reader: R) -> std::io::Result<[u8; 32]> {
         let n = chunk.len().min(8 * 1024);
         hasher.update(&chunk[..n]);
         reader.consume(n);
+        len = len
+            .checked_add(n)
+            .ok_or_else(|| std::io::Error::other("body length overflow"))?;
     }
-    Ok(hasher.finalize().into())
+    Ok((hasher.finalize().into(), len))
 }
 
 fn hash_retained_body(reader: BodyReader) -> std::io::Result<[u8; 32]> {
@@ -6894,7 +7119,11 @@ fn stage_cache_body(
     let sha256 = hex::encode(digest);
     let basename = generation_basename(&stem, &sha256);
     let body_path = cache_dir.join(&basename);
-    atomic_write_body_confirmed(&body_path, body.as_bytes(), body.len(), digest)?;
+    let owns_body = !generation_body_matches(&body_path, body.len(), digest);
+    if owns_body {
+        atomic_write_body_confirmed(&body_path, body.as_bytes(), body.len(), digest)?;
+        LIST_BODIES.record(body.len() as u64);
+    }
     let file = open_regular_generation_file(&body_path)?;
     let contract = cache_file_contract(&file)?;
     let identity = verify_generation_file_contract(&file, &contract)?;
@@ -6913,10 +7142,60 @@ fn stage_cache_body(
         file,
         identity,
         contract,
-        owns_body: true,
+        owns_body,
     };
     cancellation::io_checkpoint("staged_body")?;
     Ok(staged)
+}
+
+/// Keep a matching prefix on its original handle until the response
+/// diverges. A shorter response also needs its own materialized prefix.
+struct CacheSpool {
+    temp: CountedWriter<'static, tempfile::NamedTempFile>,
+    selected: Option<(PathBuf, std::fs::File)>,
+    matched: u64,
+}
+
+impl CacheSpool {
+    fn materialize_prefix(&mut self) -> std::io::Result<()> {
+        if let Some((_, mut selected)) = self.selected.take() {
+            selected.rewind()?;
+            let mut remaining = self.matched;
+            let mut buffer = [0; 8192];
+            while remaining != 0 {
+                cancellation::io_checkpoint("staged_body_write")?;
+                let count = remaining.min(buffer.len() as u64) as usize;
+                selected.read_exact(&mut buffer[..count])?;
+                self.temp.write_all(&buffer[..count])?;
+                remaining -= count as u64;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Write for CacheSpool {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Some((_, selected)) = &mut self.selected {
+            let mut buffer = [0; 8192];
+            for chunk in bytes.chunks(buffer.len()) {
+                cancellation::io_checkpoint("staged_body_write")?;
+                if selected.read_exact(&mut buffer[..chunk.len()]).is_err()
+                    || &buffer[..chunk.len()] != chunk
+                {
+                    self.materialize_prefix()?;
+                    return self.temp.write(bytes);
+                }
+            }
+            self.matched += bytes.len() as u64;
+            return Ok(bytes.len());
+        }
+        self.temp.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.temp.flush()
+    }
 }
 
 /// A private, O_EXCL-backed cache spool. It becomes a generation only after
@@ -6925,7 +7204,7 @@ struct StreamedCacheBody {
     cache_dir: PathBuf,
     source: String,
     temp_path: Option<PathBuf>,
-    writer: Option<std::io::BufWriter<tempfile::NamedTempFile>>,
+    writer: Option<std::io::BufWriter<CacheSpool>>,
     temp_identity: GenerationFileIdentity,
     temp_contract: CacheFileContract,
     decoder: LossyUtf8CacheWriter,
@@ -6945,13 +7224,23 @@ impl StreamedCacheBody {
         let temp_contract = streamed_cache_file_contract(temp.as_file())?;
         let temp_identity = verify_generation_file_contract(temp.as_file(), &temp_contract)?;
         let temp_path = temp.path().to_path_buf();
+        let selected = selected_cache_body_path(cache_dir, source).and_then(|path| {
+            let file = open_regular_generation_file(&path).ok()?;
+            verify_generation_file_contract(&file, &temp_contract).ok()?;
+            Some((path, file))
+        });
         let mut temp = temp;
         temp.disable_cleanup(true);
+        let spool = CacheSpool {
+            temp: LIST_BODIES.writer(temp),
+            selected,
+            matched: 0,
+        };
         Ok(Self {
             cache_dir: cache_dir.to_path_buf(),
             source: source.to_owned(),
             temp_path: Some(temp_path),
-            writer: Some(std::io::BufWriter::with_capacity(SPILL_WRITE_BUF, temp)),
+            writer: Some(std::io::BufWriter::with_capacity(SPILL_WRITE_BUF, spool)),
             temp_identity,
             temp_contract,
             decoder: LossyUtf8CacheWriter::new(),
@@ -6982,10 +7271,7 @@ impl StreamedCacheBody {
         cancellation::io_checkpoint("staged_body_flush")?;
         let writer = self.writer.as_mut().expect("streamed body writer exists");
         writer.flush()?;
-        cancellation::io_checkpoint("staged_body_sync")?;
-        writer.get_ref().as_file().sync_all()?;
-
-        let temp = self
+        let mut spool = self
             .writer
             .take()
             .expect("streamed body writer exists")
@@ -6996,6 +7282,25 @@ impl StreamedCacheBody {
         let sha256 = hex::encode(digest);
         let basename = generation_basename(&stem, &sha256);
         let body_path = self.cache_dir.join(&basename);
+        let matches_selected = spool
+            .selected
+            .as_ref()
+            .is_some_and(|(path, _)| path == &body_path);
+        if !matches_selected {
+            spool.materialize_prefix()?;
+        }
+        let temp = spool.temp.inner;
+        cancellation::io_checkpoint("staged_body_sync")?;
+        if !matches_selected {
+            temp.as_file().sync_all()?;
+            // The prefix came from disk after comparison. Verify it again
+            // before a changed inode could acquire the new digest's name.
+            if spool.matched != 0 && !generation_file_matches(temp.as_file(), len, digest)? {
+                return Err(std::io::Error::other(
+                    "cache prefix changed during download",
+                ));
+            }
+        }
 
         cancellation::io_checkpoint("staged_body_promote")?;
         verify_streamed_cache_temp_for_promotion(
@@ -7005,6 +7310,25 @@ impl StreamedCacheBody {
             &self.temp_contract,
         )?;
         let contract = self.temp_contract;
+        if matches_selected {
+            let (_, file) = spool.selected.expect("matched a selected body");
+            let identity = verify_generation_file_contract(&file, &contract)?;
+            let staged = StagedCacheBody {
+                source: self.source.clone(),
+                body_path,
+                basename,
+                sha256,
+                len,
+                digest,
+                file,
+                identity,
+                contract,
+                owns_body: false,
+            };
+            staged.verify_for_publication()?;
+            staged.file.sync_all()?;
+            return Ok(staged);
+        }
         let (file, identity, created) = match temp.persist_noclobber(&body_path) {
             Ok(file) => {
                 let identity = verify_generation_file_contract(&file, &contract)?;
@@ -7158,7 +7482,7 @@ impl LossyUtf8CacheWriter {
 
     fn write_chunk(
         &mut self,
-        writer: &mut std::io::BufWriter<tempfile::NamedTempFile>,
+        writer: &mut std::io::BufWriter<CacheSpool>,
         mut input: &[u8],
     ) -> std::io::Result<()> {
         self.resolve_pending(writer, &mut input)?;
@@ -7198,7 +7522,7 @@ impl LossyUtf8CacheWriter {
 
     fn finish(
         &mut self,
-        writer: &mut std::io::BufWriter<tempfile::NamedTempFile>,
+        writer: &mut std::io::BufWriter<CacheSpool>,
     ) -> std::io::Result<(usize, [u8; 32])> {
         if self.pending_len > 0 {
             let mut bytes = [0; 4];
@@ -7213,7 +7537,7 @@ impl LossyUtf8CacheWriter {
 
     fn resolve_pending(
         &mut self,
-        writer: &mut std::io::BufWriter<tempfile::NamedTempFile>,
+        writer: &mut std::io::BufWriter<CacheSpool>,
         input: &mut &[u8],
     ) -> std::io::Result<()> {
         while self.pending_len > 0 {
@@ -7253,7 +7577,7 @@ impl LossyUtf8CacheWriter {
 
     fn write_pending(
         &mut self,
-        writer: &mut std::io::BufWriter<tempfile::NamedTempFile>,
+        writer: &mut std::io::BufWriter<CacheSpool>,
         len: usize,
     ) -> std::io::Result<()> {
         let mut bytes = [0; 4];
@@ -7268,7 +7592,7 @@ impl LossyUtf8CacheWriter {
 
     fn write_bytes(
         &mut self,
-        writer: &mut std::io::BufWriter<tempfile::NamedTempFile>,
+        writer: &mut std::io::BufWriter<CacheSpool>,
         bytes: &[u8],
     ) -> std::io::Result<()> {
         let written = self
@@ -9365,7 +9689,7 @@ fn validate_spill_records(idx: usize, reader: &mut impl Read) -> std::io::Result
 
 /// One shard's spill file plus the bookkeeping the partition pass needs.
 struct SpillWriter {
-    file: std::io::BufWriter<std::fs::File>,
+    file: std::io::BufWriter<CountedWriter<'static, std::fs::File>>,
     /// Bytes handed to the writer so far. `BufWriter` has no `tell`, and
     /// this is the rollback anchor, so it is tracked explicitly.
     written: u64,
@@ -9394,12 +9718,119 @@ enum SpillRollbackSite {
     DirectTest,
 }
 
+/// A carried count can reflect persisted status. Only a count measured on
+/// these exact bytes can substitute for measuring a fresh download.
+#[derive(Clone)]
+struct SourceParse {
+    source: String,
+    bit: u64,
+    max_entries: usize,
+    declared: Option<ListFormat>,
+    digest: [u8; 32],
+    counts: ParsedCounts,
+    measured: bool,
+}
+
+struct InheritedInputs {
+    inputs: Arc<InstalledInputs>,
+    _pins: Vec<Arc<SortedShard>>,
+}
+
+pub(crate) struct InstalledInputs {
+    // Weak references allow each displaced shard to drop immediately.
+    shards: Vec<std::sync::Weak<SortedShard>>,
+    sources: Vec<SourceParse>,
+}
+
+impl InstalledInputs {
+    fn matches(&self, filter: &FilterEngine) -> bool {
+        self.shards
+            .iter()
+            .enumerate()
+            .all(|(idx, shard)| shard.ptr_eq(&Arc::downgrade(&filter.installed_shard(idx))))
+    }
+}
+
+/// One record per distinct source bit. No list body or domain table is retained.
+struct ReusePlan {
+    prior: Option<Arc<InstalledInputs>>,
+    next: Vec<SourceParse>,
+    reused: u64,
+    rank: [u8; 64],
+}
+
+impl ReusePlan {
+    fn shard(&self, idx: usize) -> std::io::Result<Arc<SortedShard>> {
+        self.prior
+            .as_ref()
+            .and_then(|prior| prior.shards.get(idx))
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| std::io::Error::other("installed list shard changed during refresh"))
+    }
+
+    fn count_mixed(
+        &self,
+        idx: usize,
+        reader: &mut (impl Read + Seek),
+        novel_by_bit: &mut [u64; 64],
+    ) -> std::io::Result<u64> {
+        // Only changed rows need a dedup table. The installed shard already
+        // has one entry per domain, even for overlapping retained sources.
+        let hasher = RandomState::new();
+        let mut changed = HashMap::with_hasher(RandomState::new());
+        read_spill_records(reader, |domain, bit| {
+            changed.entry(hasher.hash_one(domain)).or_insert(bit);
+            Ok(())
+        })?;
+        reader.rewind()?;
+        let mut total = 0;
+        for (domain, bits) in self.shard(idx)?.iter() {
+            cancellation::io_checkpoint("spill_count")?;
+            let carried = bits & self.reused;
+            if carried != 0 {
+                let overlap = changed.remove(&hasher.hash_one(domain)).unwrap_or(0);
+                novel_by_bit[self.first(carried | overlap)] += 1;
+                total += 1;
+            }
+        }
+        total += changed.len() as u64;
+        for bit in changed.into_values() {
+            cancellation::io_checkpoint("spill_count")?;
+            novel_by_bit[bit.trailing_zeros() as usize] += 1;
+        }
+        Ok(total)
+    }
+
+    // Raw shard masks can contain multiple bits. Source iteration order,
+    // including after a reorder, determines which source gets overlap credit.
+    fn first(&self, mut bits: u64) -> usize {
+        let mut first = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            if self.rank[bit] < self.rank[first] {
+                first = bit;
+            }
+            bits &= bits - 1;
+        }
+        first
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SpillMark {
+    offsets: Vec<u64>,
+    sources: usize,
+    reused: u64,
+}
+
 /// Where the partition pass routes accepted domains.
 enum ShardSpill {
     /// Disk-backed — the configuration that reaches the §11 T3 target.
     Disk {
         dir: PathBuf,
         writers: Vec<SpillWriter>,
+        reuse: Option<Box<ReusePlan>>,
         /// Readers opened and validated before any shard may publish. They
         /// pin the validated filesystem objects through the build pass.
         readers: Option<Vec<Option<std::io::BufReader<std::fs::File>>>>,
@@ -9472,7 +9903,10 @@ impl ShardSpill {
             let file = std::fs::File::create(&path);
             match file {
                 Ok(file) => writers.push(SpillWriter {
-                    file: std::io::BufWriter::with_capacity(SPILL_WRITE_BUF, file),
+                    file: std::io::BufWriter::with_capacity(
+                        SPILL_WRITE_BUF,
+                        TEMP_SHARDS.writer(file),
+                    ),
                     written: 0,
                     last_bit: None,
                     #[cfg(test)]
@@ -9489,6 +9923,7 @@ impl ShardSpill {
             dir,
             writers,
             readers: None,
+            reuse: None,
             poisoned: false,
         })
     }
@@ -9502,6 +9937,10 @@ impl ShardSpill {
 
     fn poisoned_error() -> std::io::Error {
         std::io::Error::other("shard spill is poisoned by an earlier storage failure")
+    }
+
+    fn has_installed_inputs(&self) -> bool {
+        matches!(self, Self::Disk { reuse: Some(plan), .. } if plan.prior.is_some())
     }
 
     fn is_poisoned(&self) -> bool {
@@ -9524,10 +9963,18 @@ impl ShardSpill {
     }
 
     /// Snapshot each shard's current extent, for [`Self::rollback`].
-    fn mark(&self) -> Vec<u64> {
+    fn mark(&self) -> SpillMark {
         match self {
-            Self::Disk { writers, .. } => writers.iter().map(|w| w.written).collect(),
-            Self::Memory { buckets, .. } => buckets.iter().map(|b| b.len() as u64).collect(),
+            Self::Disk { writers, reuse, .. } => SpillMark {
+                offsets: writers.iter().map(|w| w.written).collect(),
+                sources: reuse.as_ref().map_or(0, |plan| plan.next.len()),
+                reused: reuse.as_ref().map_or(0, |plan| plan.reused),
+            },
+            Self::Memory { buckets, .. } => SpillMark {
+                offsets: buckets.iter().map(|b| b.len() as u64).collect(),
+                sources: 0,
+                reused: 0,
+            },
         }
     }
 
@@ -9542,7 +9989,7 @@ impl ShardSpill {
     /// failure. Rolling back restores the old all-or-nothing invariant
     /// instead of inventing accounting for a state that used to be
     /// unreachable.
-    fn rollback(&mut self, mark: &[u64], site: SpillRollbackSite) -> std::io::Result<()> {
+    fn rollback(&mut self, mark: &SpillMark, site: SpillRollbackSite) -> std::io::Result<()> {
         #[cfg(test)]
         if fail_shard_spill_rollback_for_test(site) {
             self.poison();
@@ -9554,10 +10001,14 @@ impl ShardSpill {
         let _ = site;
         let result = (|| {
             match self {
-                Self::Disk { writers, .. } => {
-                    for (w, &offset) in writers.iter_mut().zip(mark) {
+                Self::Disk { writers, reuse, .. } => {
+                    if let Some(plan) = reuse {
+                        plan.next.truncate(mark.sources);
+                        plan.reused = mark.reused;
+                    }
+                    for (w, &offset) in writers.iter_mut().zip(&mark.offsets) {
                         w.file.flush()?;
-                        let f = w.file.get_mut();
+                        let f = &mut w.file.get_mut().inner;
                         #[cfg(test)]
                         if fail_shard_spill_rollback_truncate_for_test() {
                             Err(std::io::Error::other(
@@ -9586,7 +10037,7 @@ impl ShardSpill {
                     }
                 }
                 Self::Memory { buckets, .. } => {
-                    for (b, &len) in buckets.iter_mut().zip(mark) {
+                    for (b, &len) in buckets.iter_mut().zip(&mark.offsets) {
                         b.truncate(len as usize);
                     }
                 }
@@ -9607,6 +10058,9 @@ impl ShardSpill {
     fn push(&mut self, domain: &str, bit: u64) -> std::io::Result<()> {
         if self.is_poisoned() {
             return Err(Self::poisoned_error());
+        }
+        if matches!(self, Self::Disk { reuse: Some(plan), .. } if plan.reused & bit != 0) {
+            return Ok(());
         }
         #[cfg(test)]
         if fail_shard_spill_write_for_test() {
@@ -9669,7 +10123,7 @@ impl ShardSpill {
                     if fail_shard_spill_sync_for_test() {
                         Err(std::io::Error::other("injected shard spill sync failure"))?;
                     }
-                    w.file.get_ref().sync_data()?;
+                    w.file.get_ref().inner.sync_data()?;
                 }
             }
             Ok(())
@@ -9707,6 +10161,7 @@ impl ShardSpill {
                     writer
                         .file
                         .get_mut()
+                        .inner
                         .set_len(writer.last_domain_start.unwrap())?;
                 }
 
@@ -9759,11 +10214,10 @@ impl ShardSpill {
     /// same validated handle. `novel_by_bit` is separate from build's
     /// `added_by_bit`, which feeds each source's reported `entries`.
     ///
-    /// Dedups on `hash_one(domain)` into a `HashSet<u64, RandomState>`, the
-    /// idiom [`ShardSpillSink`] already documents: hashes rather than
-    /// domains, so the peak is ~9 B per distinct domain for one shard at a
-    /// time, and a 64-bit collision would undercount by one against a
-    /// multi-million-entry ceiling — unobservable.
+    /// One shard at a time, a full rebuild keeps one 64-bit hash per
+    /// distinct domain. Mixed rebuilds pair each changed hash with its
+    /// first source bit and scan retained rows in place. A hash collision
+    /// can undercount the guard but never merges actual filter entries.
     ///
     /// `novel_by_bit` accumulates first-occurrence-in-spill-order counts,
     /// exactly as `build_shard` does. That makes it **order-dependent**: a
@@ -9781,6 +10235,20 @@ impl ShardSpill {
                 return Err(std::io::Error::other(
                     "injected shard spill guard-count failure",
                 ));
+            }
+            if let Self::Disk {
+                reuse: Some(plan),
+                readers: Some(readers),
+                ..
+            } = self
+            {
+                if plan.reused != 0 {
+                    let reader = readers
+                        .get_mut(idx)
+                        .and_then(Option::as_mut)
+                        .ok_or_else(|| std::io::Error::other("missing sealed shard reader"))?;
+                    return plan.count_mixed(idx, reader, novel_by_bit);
+                }
             }
             let hasher = RandomState::new();
             let mut seen: HashSet<u64, RandomState> = HashSet::with_hasher(RandomState::new());
@@ -9980,6 +10448,22 @@ impl ShardSpill {
             }
         };
 
+        let mixed = match self {
+            Self::Disk {
+                reuse: Some(plan), ..
+            } if plan.reused != 0 => Some(plan),
+            _ => None,
+        };
+        if let Some(plan) = mixed.as_deref() {
+            for (domain, bits) in plan.shard(idx)?.iter() {
+                cancellation::io_checkpoint("spill_load")?;
+                let retained = bits & plan.reused;
+                if retained != 0 {
+                    raw.push((CompactString::new(domain), retained));
+                }
+            }
+        }
+
         #[cfg(test)]
         let shape = ShardBuildShape {
             raw_rows: raw.len(),
@@ -10004,17 +10488,16 @@ impl ShardSpill {
         raw.sort_by(|a, b| a.0.cmp(&b.0));
         cancellation::io_checkpoint("after_sort")?;
 
-        // Credit BETWEEN the sort and the dedup, and neither side is
-        // arbitrary: after the OR-merge below the survivor carries every
-        // source's bits, so "which bit first introduced this domain" is no
-        // longer recoverable from it; before the sort the equal domains are
-        // not yet adjacent, so a run start cannot be identified at all.
+        // A pure spill is in source order. Mixed rows carry several bits
+        // and are appended out of order, so credit those after the OR.
         let mut added_by_bit = [0u64; 64];
-        for i in 0..raw.len() {
-            cancellation::io_checkpoint("shard_count")?;
-            if i == 0 || raw[i].0 != raw[i - 1].0 {
-                if let Some(slot) = added_by_bit.get_mut(raw[i].1.trailing_zeros() as usize) {
-                    *slot += 1;
+        if mixed.is_none() {
+            for i in 0..raw.len() {
+                cancellation::io_checkpoint("shard_count")?;
+                if i == 0 || raw[i].0 != raw[i - 1].0 {
+                    if let Some(slot) = added_by_bit.get_mut(raw[i].1.trailing_zeros() as usize) {
+                        *slot += 1;
+                    }
                 }
             }
         }
@@ -10029,6 +10512,13 @@ impl ShardSpill {
                 false
             }
         });
+
+        if let Some(plan) = mixed {
+            for (_, bits) in &raw {
+                cancellation::io_checkpoint("shard_count")?;
+                added_by_bit[plan.first(*bits)] += 1;
+            }
+        }
 
         #[cfg(test)]
         if fail_shard_build_for_test() {

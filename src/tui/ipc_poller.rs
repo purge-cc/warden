@@ -747,6 +747,7 @@ mod tests {
             uptime_secs: 3600,
             query_log_drops: None,
             dns_load: None,
+            disk_writes: None,
             version: "0.37.0".into(),
             cache_cap: 0,
             lists_active: 8,

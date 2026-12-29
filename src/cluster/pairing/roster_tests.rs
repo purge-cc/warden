@@ -67,6 +67,7 @@ fn roster(observed_at: u64) -> CachedRoster {
         primary_node_id: "primary".into(),
         primary_name: "Primary".into(),
         observed_at,
+        live: false,
         peers: vec![MemberView {
             node_id: "secondary".into(),
             name: "Secondary".into(),
@@ -115,8 +116,90 @@ fn idle_polls_refresh_live_ages_and_checkpoint_from_the_last_write() {
         .all(|row| row.sync.as_deref() == Some("stale")));
 
     f.poll(roster(130));
+    assert!(stamp.is_current());
+    assert_eq!(f.read(&cold).observed_at, 100);
+}
+
+#[test]
+fn sixty_idle_polls_write_three_checkpoints_and_keep_live_status_fresh() {
+    let f = Fixture::new();
+    let cold = RosterCache::default();
+    let mut writes = Vec::new();
+    for tick in 0..60 {
+        let now = 100 + tick * 15;
+        let before = f.stamp();
+        let mut next = roster(now);
+        let mut quiet = next.peers[0].clone();
+        quiet.node_id = "quiet".into();
+        quiet.sync = Some("stale".into());
+        quiet.last_confirmation_secs = Some(now);
+        next.peers.push(quiet);
+        f.poll(next);
+        if !before.is_current() {
+            writes.push(now);
+        }
+        let live = f.read(&f.cache);
+        assert_eq!(live.observed_at, now);
+        let rows = live.views(&Default::default(), now);
+        assert_eq!(rows[0].sync.as_deref(), Some("current"));
+        assert_eq!(rows[1].sync.as_deref(), Some("stale"));
+        assert_eq!(rows[1].last_confirmation_secs, Some(now));
+        assert_eq!(rows[2].sync.as_deref(), Some("current"));
+    }
+    assert_eq!(writes, [100, 400, 700]);
+    let saved = f.read(&cold);
+    assert_eq!(saved.observed_at, 700);
+    assert!(saved
+        .views(&Default::default(), 985)
+        .iter()
+        .all(|peer| peer.sync.as_deref() == Some("stale")));
+
+    let mut restarted = f.read(&cold);
+    restarted.observed_at = 990;
+    restarted.peers[1].last_confirmation_secs = Some(990);
+    let stamp = f.stamp();
+    cold.record(&f.master, &f.credential, restarted, POLL)
+        .unwrap();
     assert!(!stamp.is_current());
-    assert_eq!(f.read(&cold).observed_at, 130);
+    assert_eq!(f.read(&f.cache).observed_at, 990);
+}
+
+#[test]
+fn offline_confirmation_expires_independently_and_future_observations_are_stale() {
+    let f = Fixture::new();
+    f.poll(roster(100));
+    let cold = f.read(&RosterCache::default());
+    let config = Default::default();
+    let boundary = cold.clone().views(&config, 130);
+    assert_eq!(boundary[0].sync.as_deref(), Some("current"));
+    let expired = cold.clone().views(&config, 131);
+    assert_eq!(expired[0].last_confirmation_secs, Some(46));
+    assert_eq!(expired[0].sync.as_deref(), Some("stale"));
+    assert_eq!(expired[1].sync.as_deref(), Some("current"));
+    assert!(cold
+        .views(&config, 99)
+        .iter()
+        .all(|row| row.sync.as_deref() == Some("stale")));
+}
+
+#[test]
+fn confirmation_drift_is_bounded_even_within_the_checkpoint_period() {
+    let f = Fixture::new();
+    f.poll(roster(100));
+    let cold = RosterCache::default();
+    let mut next = roster(115);
+    next.peers[0].last_confirmation_secs = Some(31);
+    f.poll(next.clone());
+    assert_eq!(f.read(&cold).observed_at, 115);
+
+    next.observed_at = 130;
+    next.peers[0].last_confirmation_secs = Some(16);
+    f.poll(next.clone());
+    assert_eq!(f.read(&cold).observed_at, 115);
+    next.observed_at = 145;
+    next.peers[0].last_confirmation_secs = Some(12);
+    f.poll(next);
+    assert_eq!(f.read(&cold).observed_at, 145);
 }
 
 #[test]

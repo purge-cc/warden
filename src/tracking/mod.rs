@@ -1,5 +1,6 @@
 // Stats tracking: per-client counters, top-N, query log, snapshots
 
+pub mod disk_writes;
 pub mod engine;
 pub mod local_records_hits;
 pub mod log_ring;

@@ -298,13 +298,16 @@ pub(crate) struct CachedRoster {
     pub primary_name: String,
     pub observed_at: u64,
     pub peers: Vec<super::membership::MemberView>,
+    #[serde(skip)]
+    pub(super) live: bool,
 }
 
 const ROSTER: &str = "roster-cache.json";
 
-// One secondary per daemon. A cold reader uses the last durable observation.
-// Leave headroom inside the 45s stale window for the next poll and jitter.
-const MAX_CHECKPOINT_LAG: u64 = 18;
+// Idle polls may outlive the status TTL on disk. A cold reader ages the
+// checkpoint from its original timestamp until the daemon polls again.
+const CHECKPOINT_SECS: u64 = 300;
+const MAX_AGE_DRIFT: u64 = 18;
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(15);
 pub(super) static ROSTER_CACHE: RosterCache = RosterCache(Mutex::new(None));
 
@@ -334,7 +337,7 @@ impl Observation {
         let elapsed = next.observed_at.saturating_sub(self.saved.observed_at);
         if interval > MAX_POLL_INTERVAL
             || next.observed_at < self.latest().observed_at
-            || elapsed > MAX_CHECKPOINT_LAG
+            || elapsed >= CHECKPOINT_SECS
         {
             return false;
         }
@@ -346,7 +349,13 @@ impl Observation {
             if let (Some(age), Some(fresh)) =
                 (old.last_confirmation_secs, new.last_confirmation_secs)
             {
-                if age.saturating_add(elapsed).abs_diff(fresh) > MAX_CHECKPOINT_LAG {
+                // A quiet peer's age grows with time. A regularly confirming
+                // peer's age stays near the poll interval. In either case the
+                // disk age must be at least as old as the live confirmation.
+                let disk_age = age.saturating_add(elapsed);
+                if fresh > disk_age
+                    || (age.abs_diff(fresh) > MAX_AGE_DRIFT && disk_age - fresh > MAX_AGE_DRIFT)
+                {
                     return false;
                 }
                 old.last_confirmation_secs = Some(fresh);
@@ -367,12 +376,13 @@ impl RosterCache {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(latest) = held
+        if let Some(entry) = held
             .as_ref()
             .filter(|entry| entry.saved == saved && entry.current(guard))
-            .and_then(|entry| entry.deferred.as_ref())
         {
-            return Ok(Some(latest.clone()));
+            let mut latest = entry.latest().clone();
+            latest.live = true;
+            return Ok(Some(latest));
         }
         Ok(Some(saved))
     }
@@ -407,7 +417,9 @@ impl RosterCache {
                 return Ok(());
             }
         }
-        files.write(ROSTER, &serde_json::to_vec(&roster)?)?;
+        let bytes = serde_json::to_vec(&roster)?;
+        files.write(ROSTER, &bytes)?;
+        crate::tracking::disk_writes::ROSTER.record(bytes.len() as u64);
         *held = Some(Observation {
             master: guard.canonical_master().to_owned(),
             association: files.stamp("secondary.json")?,
@@ -475,6 +487,7 @@ pub(crate) async fn refresh_roster(
         primary_name: status.primary_name,
         observed_at: super::membership::now()?,
         peers: status.peers,
+        live: false,
     };
     let path = master.to_owned();
     let credential = credential.clone();

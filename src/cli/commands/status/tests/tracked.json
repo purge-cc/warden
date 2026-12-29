@@ -7,6 +7,32 @@
   "cache_hit_rate": 85.5,
   "cache_weighted_size": 0,
   "daily": [],
+  "disk_writes": {
+    "list_bodies": {
+      "bytes": 0,
+      "operations": 0
+    },
+    "node_objects": {
+      "bytes": 200,
+      "operations": 2
+    },
+    "query_log": {
+      "bytes": 500,
+      "operations": 5
+    },
+    "roster": {
+      "bytes": 300,
+      "operations": 3
+    },
+    "stats_snapshots": {
+      "bytes": 400,
+      "operations": 4
+    },
+    "temp_shards": {
+      "bytes": 100,
+      "operations": 1
+    }
+  },
   "dns_load": null,
   "domain_count": 12,
   "health": {

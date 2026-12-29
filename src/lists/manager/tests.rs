@@ -828,7 +828,9 @@ async fn scheduled_non_due_imported_local_uses_retained_disk_body_without_list_c
     mgr.schedule_state.record_success(key, anchor);
     write_bridge_body(&dir, "edited-local.example\n");
 
+    fail_nth_shard_spill_write_for_test(1);
     assert_eq!(mgr.refresh_at(anchor + time::Duration::minutes(1)).await, 1);
+    assert!(fail_shard_spill_write_for_test());
     assert!(mgr.filter.is_blocked("retained-local.example"));
     assert!(
         !mgr.filter.is_blocked("edited-local.example"),
@@ -1061,7 +1063,11 @@ async fn post_refresh_controller_uses_the_next_deadline_not_an_immediate_tick() 
 async fn manager_retirement_reports_a_terminal_controller_failure() {
     let (retire_tx, _retire_rx) = oneshot::channel();
     let join = tokio::spawn(async { panic!("test controller failure") });
-    let task = ListManagerTask { retire_tx, join };
+    let task = ListManagerTask {
+        retire_tx,
+        join,
+        inputs: Default::default(),
+    };
 
     assert!(
         task.retire().await.is_err(),
@@ -10530,10 +10536,12 @@ async fn identical_download_admits_new_metadata_without_sealing_discarded_spill(
     .await;
     assert_eq!(mgr.refresh_with_mode(RefreshMode::Force).await, 1);
     let installed = filter.filter_gen_ids();
+    fail_nth_shard_spill_write_for_test(1);
     fail_nth_shard_spill_flush_for_test(1);
     fail_nth_shard_spill_sync_for_test(1);
     fail_nth_shard_spill_validation_read_for_test(1);
     assert_eq!(mgr.refresh_with_mode(RefreshMode::Force).await, 1);
+    assert!(fail_shard_spill_write_for_test());
     assert!(fail_shard_spill_flush_for_test());
     assert!(fail_shard_spill_sync_for_test());
     assert!(fail_shard_spill_validation_read_for_test());
@@ -14784,4 +14792,211 @@ fn cleanup_stale_caches_removes_dead_download_spools() {
     let (old, fresh) = spools();
     mgr.cleanup_stale_caches(Duration::ZERO);
     assert!(!old.exists() && !fresh.exists());
+}
+
+#[tokio::test]
+async fn replacement_controller_reuses_only_verified_membership_on_the_same_filter() {
+    let (mut original, _, _old) = cached_manager(&["kept.example\n", "old.example\n"]);
+    assert_eq!(original.refresh().await, 2);
+    let live = Arc::clone(&original.filter);
+    let old = original.spawn_refresh_loop_after_refresh();
+    let weak = Arc::downgrade(&live.installed_shard(0));
+    let previous = old.installed_inputs();
+    assert!(previous.is_some());
+    let (mut replacement, _, _next) = cached_manager(&["kept.example\n", "new.example\n"]);
+    replacement.inherit_inputs(previous.clone(), &Arc::new(FilterEngine::new()));
+    assert!(replacement.inherited.is_none());
+    replacement.inherit_inputs(previous, &live);
+    assert!(replacement.inherited.is_some());
+    old.retire().await.unwrap();
+    drop(live);
+    assert!(replacement.installed_corpus_digest.is_none());
+    fail_nth_shard_spill_write_for_test(2);
+    assert_eq!(replacement.refresh().await, 2);
+    assert!(fail_shard_spill_write_for_test());
+    assert!(replacement.inherited.is_none());
+    assert!(weak.upgrade().is_none());
+    assert!(replacement.filter.is_blocked("kept.example"));
+    assert!(replacement.filter.is_blocked("new.example"));
+    assert!(!replacement.filter.is_blocked("old.example"));
+}
+
+#[tokio::test]
+async fn mixed_refresh_partitions_only_changed_rows_and_preserves_overlap_order() {
+    let (mut mgr, urls, dir) = cached_manager(&[
+        "retained.example\nshared.example\nshared.example\n",
+        "old.example\n",
+        "last.example\nshared.example\n",
+    ]);
+    mgr.set_max_total_domains(4);
+    assert_eq!(mgr.refresh().await, 4);
+    let anchor = OffsetDateTime::now_utc();
+    for url in &urls {
+        let key = install_test_schedule(&mut mgr, url);
+        mgr.schedule_state.record_success(key, anchor);
+    }
+    rewrite_cached_body(&dir, &urls[1], "new.example\nshared.example\n");
+    // Make source order differ from bit order, including for the shared row.
+    mgr.sources.reverse();
+    fail_nth_shard_spill_write_for_test(3);
+    assert_eq!(mgr.refresh_at(anchor).await, 4);
+    assert!(
+        fail_shard_spill_write_for_test(),
+        "exactly two rows should have been written"
+    );
+    assert_eq!(
+        mgr.status_registry().cycle().outcome,
+        Some(CycleOutcome::Installed)
+    );
+    assert!(mgr.filter.is_blocked("new.example"));
+    assert!(!mgr.filter.is_blocked("old.example"));
+    assert_eq!(mgr.filter.list_membership("shared.example").block_mask, 7);
+    for (url, expected) in urls.iter().zip([1, 1, 2]) {
+        assert_eq!(
+            mgr.status_registry.status_for_url(url).unwrap().entries,
+            expected
+        );
+    }
+    let installed = mgr.filter.filter_gen_ids();
+    rewrite_cached_body(
+        &dir,
+        &urls[1],
+        "extra.example\nnew.example\nshared.example\n",
+    );
+    assert_eq!(mgr.refresh_at(anchor).await, 4);
+    assert_eq!(mgr.filter.filter_gen_ids(), installed);
+    let refusal = mgr.status_registry.corpus_refusal().unwrap();
+    assert_eq!(refusal.unique, 5);
+    let by_source: HashMap<_, _> = refusal.novel_by_source.iter().cloned().collect();
+    assert_eq!(by_source[&urls[2]], 2);
+    assert_eq!(by_source[&urls[1]], 2);
+    assert_eq!(by_source[&urls[0]], 1);
+
+    fail_nth_shard_spill_write_for_test(4);
+    assert_eq!(mgr.refresh_at(anchor).await, 4);
+    assert!(fail_shard_spill_write_for_test());
+    assert_eq!(mgr.filter.filter_gen_ids(), installed);
+    assert_eq!(mgr.status_registry.corpus_refusal().unwrap().unique, 5);
+    assert!(mgr.installed_corpus_digest.is_none());
+}
+
+#[tokio::test]
+async fn mixed_refresh_does_not_inherit_removed_bits_or_outdated_shards() {
+    let (mut mgr, urls, dir) = cached_manager(&[
+        "joint.example\nkept.example\n",
+        "joint.example\nold.example\n",
+    ]);
+    assert_eq!(mgr.refresh().await, 3);
+    rewrite_cached_body(&dir, &urls[1], "new.example\n");
+    assert_eq!(mgr.refresh().await, 3);
+    assert_eq!(mgr.filter.list_membership("joint.example").block_mask, 1);
+    assert!(mgr.filter.is_blocked("new.example"));
+    assert!(!mgr.filter.is_blocked("old.example"));
+
+    // A replacement engine must not inherit the previous engine's digest.
+    let old = Arc::clone(&mgr.filter);
+    mgr.filter = Arc::new(FilterEngine::new());
+    assert_eq!(mgr.refresh().await, 3);
+    assert_eq!(
+        mgr.status_registry().cycle().outcome,
+        Some(CycleOutcome::Installed)
+    );
+    assert!(mgr.filter.is_blocked("kept.example"));
+    assert_ne!(mgr.filter.filter_gen_ids(), old.filter_gen_ids());
+}
+
+#[tokio::test]
+async fn conditional_revalidation_reuses_only_verified_installed_bytes() {
+    let (mut mgr, filter, dir, url, requests) = remote_spill_manager(vec![
+        tls_ok_response("same.example\n", "\"first\""),
+        "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_owned(),
+        "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_owned(),
+        tls_ok_response("next.example\n", "\"second\""),
+    ])
+    .await;
+    assert_eq!(mgr.refresh_with_mode(RefreshMode::Force).await, 1);
+    let installed = filter.filter_gen_ids();
+    fail_nth_shard_spill_write_for_test(1);
+    assert_eq!(mgr.refresh_with_mode(RefreshMode::Force).await, 1);
+    assert!(fail_shard_spill_write_for_test());
+    assert_eq!(filter.filter_gen_ids(), installed);
+    let path = selected_cache_body_path(dir.path(), &url).unwrap();
+    std::fs::write(path, "evil.example\n").unwrap();
+    assert_eq!(mgr.refresh_with_mode(RefreshMode::Force).await, 1);
+    assert_eq!(requests.lock().unwrap().len(), 4);
+    assert!(filter.is_blocked("next.example"));
+    assert!(!filter.is_blocked("evil.example"));
+    assert!(!filter.is_blocked("same.example"));
+}
+
+#[test]
+fn matching_cache_prefix_stays_off_disk_until_the_response_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "https://lists.test/prefix.txt";
+    let prefix = "a".repeat(2 * SPILL_WRITE_BUF);
+    let body = format!("{prefix}old");
+    let path = write_cache_to_disk(
+        dir.path(),
+        source,
+        source,
+        &body,
+        None,
+        None,
+        OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    for suffix in ["old", "new", "", "old-extra"] {
+        let mut streamed = StreamedCacheBody::new(dir.path(), source).unwrap();
+        streamed.write_chunk(prefix.as_bytes()).unwrap();
+        let temp = streamed.temp_path.as_ref().unwrap();
+        assert_eq!(std::fs::metadata(temp).unwrap().len(), 0);
+        streamed.write_chunk(suffix.as_bytes()).unwrap();
+        let staged = streamed.finish().unwrap();
+        assert_eq!(staged.owns_body, suffix != "old");
+        assert_eq!(
+            std::fs::read_to_string(&staged.body_path).unwrap(),
+            format!("{prefix}{suffix}")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    }
+    let mut changed = body.clone();
+    changed.replace_range(8193..8194, "b");
+    let mut streamed = StreamedCacheBody::new(dir.path(), source).unwrap();
+    streamed.write_chunk(changed.as_bytes()).unwrap();
+    let staged = streamed.finish().unwrap();
+    assert_eq!(std::fs::read_to_string(&staged.body_path).unwrap(), changed);
+
+    let mut streamed = StreamedCacheBody::new(dir.path(), source).unwrap();
+    streamed.write_chunk(body.as_bytes()).unwrap();
+    std::fs::rename(&path, dir.path().join("moved")).unwrap();
+    std::fs::write(&path, "other").unwrap();
+    assert!(streamed.finish().is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "other");
+}
+
+#[test]
+fn changed_cache_prefix_cannot_be_promoted_under_the_incoming_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "https://lists.test/mutated-prefix.txt";
+    let prefix = "a".repeat(2 * SPILL_WRITE_BUF);
+    let body = format!("{prefix}old");
+    let path = write_cache_to_disk(
+        dir.path(),
+        source,
+        source,
+        &body,
+        None,
+        None,
+        OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    let mut streamed = StreamedCacheBody::new(dir.path(), source).unwrap();
+    streamed.write_chunk(prefix.as_bytes()).unwrap();
+    std::fs::write(&path, "x".repeat(body.len())).unwrap();
+    streamed.write_chunk(b"new").unwrap();
+    assert!(streamed.finish().is_err());
+    assert_eq!(
+        generation_body_paths(dir.path(), &source_to_cache_stem(source)),
+        vec![path]
+    );
 }

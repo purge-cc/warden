@@ -3,6 +3,7 @@
   "cache_cap": 0,
   "cache_entries": 0,
   "cache_weighted_size": 0,
+  "disk_writes": null,
   "dns_load": null,
   "domain_count": 0,
   "health": {

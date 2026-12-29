@@ -58,6 +58,7 @@ fn response_status_roundtrip() {
         uptime_secs: 3600,
         query_log_drops: None,
         dns_load: None,
+        disk_writes: None,
         version: String::new(),
         cache_cap: 0,
         lists_active: 0,
@@ -144,6 +145,7 @@ fn status_cycle_qualifiers_remain_wire_compatible() {
         uptime_secs: 3600,
         query_log_drops: None,
         dns_load: None,
+        disk_writes: Some(Default::default()),
         version: String::new(),
         cache_cap: 0,
         cache_weighted_size: 0,
@@ -226,6 +228,7 @@ fn status_cycle_qualifiers_remain_wire_compatible() {
     match serde_json::from_str::<IpcResponse>(HISTORICAL_STATUS_PAYLOAD).unwrap() {
         IpcResponse::Status {
             pid,
+            disk_writes,
             lists_loaded,
             lists_cycle:
                 Some(crate::lists::status::CycleMark {
@@ -238,6 +241,7 @@ fn status_cycle_qualifiers_remain_wire_compatible() {
             ..
         } => {
             assert_eq!(pid, 5678);
+            assert!(disk_writes.is_none());
             // Older daemons never counted cache loads: the CLI then prints
             // exactly the line it printed before the field existed.
             assert_eq!(lists_loaded, 0);
@@ -303,6 +307,7 @@ fn response_status_with_drop_counters_roundtrip() {
             flush_write_errors: 42,
         }),
         dns_load: None,
+        disk_writes: None,
         version: String::new(),
         cache_cap: 0,
         lists_active: 0,
@@ -375,6 +380,7 @@ fn response_status_s419_fields_roundtrip() {
         uptime_secs: 3600,
         query_log_drops: None,
         dns_load: None,
+        disk_writes: None,
         version: "0.7.4".into(),
         cache_cap: 10_000,
         lists_active: 7,
@@ -453,6 +459,7 @@ fn response_status_with_resource_budget_roundtrip() {
         uptime_secs: 60,
         query_log_drops: None,
         dns_load: None,
+        disk_writes: None,
         version: "0.13.0".into(),
         cache_cap: 5_000,
         lists_active: 1,
@@ -1701,6 +1708,7 @@ fn response_status_upstream_servers_roundtrip() {
         uptime_secs: 3600,
         query_log_drops: None,
         dns_load: None,
+        disk_writes: None,
         version: "0.16.0".into(),
         cache_cap: 10_000,
         lists_active: 3,

@@ -1796,6 +1796,7 @@ async fn handle_status(state: &DaemonState) -> IpcResponse {
         uptime_secs: state.started_at.elapsed().as_secs(),
         query_log_drops,
         dns_load: Some(state.query_load.snapshot()),
+        disk_writes: Some(crate::tracking::disk_writes::snapshot()),
         version: env!("CARGO_PKG_VERSION").to_string(),
         // Not eventually-consistent (a fixed config value, not a moka
         // aggregate) — no flush needed for this one.

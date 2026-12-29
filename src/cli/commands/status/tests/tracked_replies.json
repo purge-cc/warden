@@ -33,6 +33,32 @@
       "channel_full": 2,
       "flush_open_errors": 3,
       "flush_write_errors": 4
+    },
+    "disk_writes": {
+      "list_bodies": {
+        "operations": 0,
+        "bytes": 0
+      },
+      "temp_shards": {
+        "operations": 1,
+        "bytes": 100
+      },
+      "node_objects": {
+        "operations": 2,
+        "bytes": 200
+      },
+      "roster": {
+        "operations": 3,
+        "bytes": 300
+      },
+      "stats_snapshots": {
+        "operations": 4,
+        "bytes": 400
+      },
+      "query_log": {
+        "operations": 5,
+        "bytes": 500
+      }
     }
   },
   {

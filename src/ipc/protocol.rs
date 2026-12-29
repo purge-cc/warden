@@ -1406,6 +1406,10 @@ pub enum IpcResponse {
         /// decoded from an older daemon that doesn't send it.
         #[serde(default)]
         dns_load: Option<crate::dns::udp::QueryLoadSnapshot>,
+        /// Logical writes by component since daemon start. Older daemons
+        /// omit the field, which is distinct from a quiet daemon.
+        #[serde(default)]
+        disk_writes: Option<crate::tracking::disk_writes::DiskWrites>,
         /// Daemon binary version (`CARGO_PKG_VERSION` at build time).
         /// Empty string when decoded from an older daemon that doesn't
         /// send it.

@@ -366,7 +366,7 @@ fn flush_buffer(
             // allocation per entry. Default capacity is 8 KB —
             // adequate for a typical 100-entry batch (~150-200 bytes
             // per entry) so most batches fit into 1-3 syscalls.
-            let mut writer = std::io::BufWriter::new(f);
+            let mut writer = std::io::BufWriter::new(super::disk_writes::QUERY_LOG.writer(f));
             let mut buffered_entries: u64 = 0;
             for entry in buffer.drain(..) {
                 // BufWriter aggregates writes; per-entry failure only

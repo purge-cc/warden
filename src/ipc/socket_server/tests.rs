@@ -133,7 +133,12 @@ async fn server_handles_status_command() {
 
     let resp: IpcResponse = serde_json::from_str(line.trim()).unwrap();
     match resp {
-        IpcResponse::Status { listen, .. } => {
+        IpcResponse::Status {
+            listen,
+            disk_writes,
+            ..
+        } => {
+            assert!(disk_writes.is_some());
             assert_eq!(listen, "127.0.0.1:15353");
         }
         other => panic!("unexpected response: {other:?}"),

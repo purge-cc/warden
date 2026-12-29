@@ -1362,6 +1362,10 @@ pub(super) async fn handle_reload(
     // Unpublish before retiring so no IPC sender can target the old
     // generation. Retire before constructing the replacement: an old worker
     // must never publish cache/filter state after the new generation exists.
+    let previous_inputs = state
+        .refresh_handle
+        .as_ref()
+        .and_then(ListManagerTask::installed_inputs);
     if !node_requires_preparation {
         list_cmd_tx_swap.store(Arc::new(ListManagerEndpoint::Transitioning));
         if let Some(h) = state.refresh_handle.take() {
@@ -1497,6 +1501,7 @@ pub(super) async fn handle_reload(
         tracing::info!(count, "secondary reused verified list preflight");
         Ok((mgr, count))
     } else {
+        mgr.inherit_inputs(previous_inputs, filter);
         mgr.refresh_in_blocking(RefreshMode::Scheduled).await
     };
     let (mut mgr, count) = match refreshed {

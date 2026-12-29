@@ -1931,6 +1931,7 @@ fn m37_buf_writer_produces_one_json_per_line_and_flushes() {
         sample_entry("c.example", false),
     ];
 
+    let before = crate::tracking::disk_writes::snapshot().query_log;
     flush_buffer(
         &mut buffer,
         &log_path,
@@ -1941,6 +1942,10 @@ fn m37_buf_writer_produces_one_json_per_line_and_flushes() {
     );
 
     let raw = std::fs::read_to_string(&log_path).unwrap();
+    // Other background writers can advance the process totals concurrently.
+    let after = crate::tracking::disk_writes::snapshot().query_log;
+    assert!(after.operations > before.operations);
+    assert!(after.bytes - before.bytes >= raw.len() as u64);
     let lines: Vec<&str> = raw.lines().collect();
     assert_eq!(lines.len(), 3, "one line per entry: {raw}");
     for line in &lines {

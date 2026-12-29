@@ -214,6 +214,7 @@ impl StatsSnapshot {
             crate::config::atomic_write::AtomicWriteOpts::default(),
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+        super::disk_writes::STATS_SNAPSHOTS.record(json.len() as u64);
         Ok(true)
     }
 
@@ -425,7 +426,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stats.json");
         let snapshot = StatsSnapshot::capture(&engine);
+        let before = crate::tracking::disk_writes::snapshot().stats_snapshots;
         assert!(snapshot.persist(&path, None).unwrap());
+        let after = crate::tracking::disk_writes::snapshot().stats_snapshots;
+        assert!(after.operations > before.operations);
+        assert!(after.bytes - before.bytes >= path.metadata().unwrap().len());
         let previous = Some(snapshot.total_queries);
         assert!(!snapshot.persist(&path, previous).unwrap());
 

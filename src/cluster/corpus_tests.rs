@@ -793,3 +793,55 @@ fn cached_preparation_deduplicates_repairs_and_refuses_conflicting_lengths() {
     assert_eq!(store.prepare_cached(&candidate).unwrap(), [absent]);
     assert!(store.pair_state().unwrap().desired.is_none());
 }
+
+#[test]
+fn cache_import_keeps_an_independent_verified_object_after_source_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CorpusStore::open(&root.path().join("config.toml")).unwrap();
+    let bytes = vec![b'x'; 131_075];
+    let expected = ObjectRef::of(&bytes);
+    let mut input = tempfile::tempfile_in(root.path()).unwrap();
+    input.write_all(&bytes).unwrap();
+    store.import_file(&expected, &mut input).unwrap();
+    input.set_len(0).unwrap();
+    let mut copy = store.verified_object(&expected).unwrap();
+    let mut content = Vec::new();
+    copy.read_to_end(&mut content).unwrap();
+    assert_eq!(content, bytes);
+}
+
+#[test]
+fn cache_import_rejects_bad_length_and_digest_without_publishing() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CorpusStore::open(&root.path().join("config.toml")).unwrap();
+    let expected = ObjectRef::of(b"valid");
+    let mut input = tempfile::tempfile_in(root.path()).unwrap();
+    for body in [b"bad".as_slice(), b"wrong", b"longer"] {
+        input.set_len(0).unwrap();
+        input.rewind().unwrap();
+        input.write_all(body).unwrap();
+        assert!(store.import_file(&expected, &mut input).is_err());
+        assert!(!store.has_object(&expected));
+    }
+    assert_eq!(
+        std::fs::read_dir(store.root.join("objects"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn streamed_object_counts_only_bytes_accepted_within_its_reservation() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CorpusStore::open(&root.path().join("config.toml")).unwrap();
+    let bytes = b"blocked.example\n";
+    let mut stage = store.stage(&ObjectRef::of(bytes)).unwrap();
+    let before = crate::tracking::disk_writes::NODE_OBJECTS.snapshot();
+    stage.write_chunk(bytes).unwrap();
+    let after = crate::tracking::disk_writes::NODE_OBJECTS.snapshot();
+    assert!(after.bytes - before.bytes >= bytes.len() as u64);
+    assert!(after.operations > before.operations);
+    assert!(stage.write_chunk(b"x").is_err());
+    stage.finish(&store).unwrap();
+}
