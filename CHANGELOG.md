@@ -7,6 +7,13 @@ prints at `/stable`. This tree's crate version is in `Cargo.toml`.
 
 - No user-visible changes recorded yet.
 
+## [0.45.2](docs/releases/0.45.2.md)
+
+- Warden asks the allocator to release free memory after large filter
+  list replacements and clears.
+- The dashboard handles terminal control characters consistently.
+  Updated terminal dependencies resolve the lru advisories.
+
 ## [0.45.1](docs/releases/0.45.1.md)
 
 - A reload no longer sends local names upstream when they move between
