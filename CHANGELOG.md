@@ -7,6 +7,12 @@ prints at `/stable`. This tree's crate version is in `Cargo.toml`.
 
 - No user-visible changes recorded yet.
 
+## [0.45.4](docs/releases/0.45.4.md)
+
+- Reuse verified inputs on secondary nodes when only some lists change.
+- Show replica coverage, contact and local fetch history separately in
+  status output. Use the configured polling interval for peer freshness.
+
 ## [0.45.3](docs/releases/0.45.3.md)
 
 - Reuse verified list data during mixed updates and share file blocks for
