@@ -1644,6 +1644,11 @@ pub(super) async fn handle_reload(
             tracing::error!(%error, "node corpus activation proof unavailable; DNS continues with installed policy");
         }
     }
+    #[cfg(feature = "cluster")]
+    inputs
+        .candidate_runtime
+        .secondary_inputs
+        .store(mgr.secondary_inputs());
     let manager_task = mgr.spawn_refresh_loop_after_refresh();
     list_cmd_tx_swap.store(Arc::new(ListManagerEndpoint::running(list_cmd_tx)));
     state.refresh_handle = Some(manager_task);

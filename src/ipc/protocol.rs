@@ -1237,32 +1237,30 @@ impl IpcCommand {
     }
 }
 
-/// Per-list-state counts the daemon reports back on every `warden
-/// status` call so the operator can spot blocklist health at a glance —
-/// `Active` is healthy, `Pending` is "never refreshed yet", `Failed` is
-/// "max consecutive retries hit", and `stale_over_7d` flags Active
-/// lists whose `last_success` predates a 7-day cutoff.
-///
-/// Counts are computed at status-handler time (cheap walk over
-/// `list_state.lists`) — no per-tick caching, so a `warden reload` or a
-/// refresh tick that flips a status surfaces immediately on the next
-/// status query. Defaults to `Default::default()` (all zeros) when
-/// decoded from an older daemon, so the CLI keeps rendering an empty
-/// section without erroring.
+/// A secondary receives list bodies from its primary. Live activation and
+/// the age of the last successful poll are independent observations.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ListReplication {
+    /// Generation of the active policy and corpus pair, if proved in memory.
+    pub active_corpus: Option<String>,
+    /// Seconds since the last successful sync in this process.
+    pub last_sync_secs: Option<u64>,
+    /// A failed poll or an expired confirmation clears this flag.
+    pub last_poll_ok: bool,
+}
+
+/// Local origin retry records for configured sources. They survive restarts
+/// and role changes and say nothing about the age of a replicated corpus.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListDiagnostics {
-    /// Lists whose latest refresh succeeded — currently contributing
-    /// to the filter (the stale-cache fallback aside).
+    /// A prior success, possibly followed by transient failures.
     pub active: u32,
-    /// Lists that have never completed a successful refresh — fresh
-    /// install or refresh task hasn't run yet.
+    /// No successful direct refresh yet.
     pub pending: u32,
-    /// Lists that have hit `max_consecutive_failures` and flipped to
-    /// `Failed`. With a stale `cache_path` they continue to protect;
-    /// without it they contribute nothing.
+    /// Sources that reached the consecutive failure limit.
     pub failed: u32,
-    /// Active lists whose `last_success` is older than 7 days — useful
-    /// drift signal even when the state machine is happy.
+    /// Active records with a last direct success more than seven days ago.
     pub stale_over_7d: u32,
 }
 
@@ -1443,11 +1441,14 @@ pub enum IpcResponse {
         lists_total: u32,
         /// Sources whose domains are being served on their own verified
         /// evidence: the `lists_active` rows plus never-refreshed rows
-        /// loaded from a verified cache, as after a restart before each
-        /// source's next due fetch. Always at least `lists_active`. 0 when
-        /// decoded from an older daemon.
+        /// loaded from verified cache or replicated bodies. Always at least
+        /// `lists_active`. 0 when decoded from an older daemon.
         #[serde(default)]
         lists_loaded: u32,
+        /// Only for a secondary using primary-supplied list bodies. Absent
+        /// on older daemons and nodes that fetch their own sources.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lists_replication: Option<ListReplication>,
         /// Number of blocklist sources with an uncleared `max_entries` cap
         /// refusal since this daemon started. The last attempted refresh can
         /// be a different failure; a successful refresh clears the per-source

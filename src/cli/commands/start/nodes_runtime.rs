@@ -14,7 +14,7 @@ use crate::config::schema::{ClusterRole, ConfigV1};
 use crate::config::settings::ListsConfig;
 use crate::filter::ip_filter::{parse_ip_blocklist, IpFilter};
 use crate::filter::FilterEngine;
-use crate::lists::manager::{ListManager, RefreshMode};
+use crate::lists::manager::{ListManager, RefreshMode, SecondaryInputs};
 use crate::lists::source_key::{ResolvedSourcePlan, SourceBitMap, SourceTokenMap};
 
 pub(super) struct NodeCorpusRuntime {
@@ -460,7 +460,7 @@ pub(crate) fn preflight_received(
         &manifest.artifact == artifact,
         "received corpus policy mismatch"
     );
-    preflight_against(master, config, &manifest, installed).map(drop)
+    preflight_against(master, config, &manifest, installed, None).map(drop)
 }
 
 /// Validate an exact staged corpus without requiring it to be promoted first.
@@ -470,10 +470,26 @@ pub(crate) fn preflight_received_manifest(
     manifest: &CorpusManifest,
     active_policy_matches: bool,
 ) -> anyhow::Result<Option<crate::lists::manager::PreparedSecondary>> {
+    preflight_polled_manifest(master, config, manifest, active_policy_matches, None)
+}
+
+pub(crate) fn preflight_polled_manifest(
+    master: &Path,
+    config: &ConfigV1,
+    manifest: &CorpusManifest,
+    active_policy_matches: bool,
+    live: Option<&SecondaryInputs>,
+) -> anyhow::Result<Option<crate::lists::manager::PreparedSecondary>> {
     // With an attested live pair and the exact owned policy, a new fetch
     // timestamp alone cannot change the parser result.
     let installed = active_policy_matches.then_some((&manifest.artifact, &config.lists));
-    preflight_against(master, config, manifest, installed)
+    preflight_against(
+        master,
+        config,
+        manifest,
+        installed,
+        live.filter(|_| active_policy_matches),
+    )
 }
 
 fn preflight_against(
@@ -481,6 +497,7 @@ fn preflight_against(
     config: &ConfigV1,
     manifest: &CorpusManifest,
     installed: Option<(&ArtifactIdentity, &ListsConfig)>,
+    live: Option<&SecondaryInputs>,
 ) -> anyhow::Result<Option<crate::lists::manager::PreparedSecondary>> {
     let store = Arc::new(CorpusStore::open(master)?);
     manifest.verify_auxiliary(configured_ip_sources(config))?;
@@ -551,6 +568,9 @@ fn preflight_against(
         )
         .apply(&mut manager);
         manager.set_node_corpus_secondary(store, manifest.clone())?;
+        if let Some(live) = live {
+            manager.inherit_secondary_inputs(live);
+        }
         manager.refresh_with_mode(RefreshMode::CacheOnly).await;
         let fingerprint = super::ListsFingerprint::compute(
             config,
@@ -1324,10 +1344,16 @@ mod tests {
         store.prepare_manifest_private(&candidate).unwrap();
         let active_lists = config.lists.clone();
         let run = |config: &ConfigV1, manifest: &CorpusManifest, policy: &ArtifactIdentity| {
-            preflight_against(&master, config, manifest, Some((policy, &active_lists)))
+            preflight_against(
+                &master,
+                config,
+                manifest,
+                Some((policy, &active_lists)),
+                None,
+            )
         };
 
-        preflight_against(&master, &config, &candidate, None).unwrap();
+        preflight_against(&master, &config, &candidate, None, None).unwrap();
         // A lowered cap runs the full preflight, and the parse refuses it.
         let mut lowered = config.clone();
         lowered.lists.max_total_domains = 1;
@@ -1338,7 +1364,7 @@ mod tests {
         std::fs::remove_file(store.object_path(&body.sha256).unwrap()).unwrap();
         run(&config, &candidate, &installed).unwrap();
         // Any other case runs the full preflight and finds the body gone.
-        assert!(preflight_against(&master, &config, &candidate, None).is_err());
+        assert!(preflight_against(&master, &config, &candidate, None, None).is_err());
         assert!(run(&config, &candidate, &received).is_err());
         let other_body = manifest(&received, b"c.example.test\n");
         assert!(run(&config, &other_body, &installed).is_err());

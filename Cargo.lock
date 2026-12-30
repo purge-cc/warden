@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "purge-warden"
-version = "0.45.3"
+version = "0.45.4"
 dependencies = [
  "ahash",
  "anyhow",

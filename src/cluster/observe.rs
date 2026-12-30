@@ -512,6 +512,8 @@ pub struct ClusterObserve {
     pub stale_secs: u64,
     sync: ArcSwap<SyncStatus>,
     active_pair: arc_swap::ArcSwapOption<ActiveNodePair>,
+    // Legacy secondaries still acquire their own list bodies.
+    pub(crate) replicates_lists: bool,
     roster: Mutex<Roster>,
     state: Option<std::sync::Arc<ClusterState>>,
     /// Edge-detector state for [`Self::note_tick`]. A `Mutex` (not an atomic):
@@ -536,6 +538,7 @@ impl ClusterObserve {
             stale_secs,
             sync: ArcSwap::from_pointee(SyncStatus::default()),
             active_pair: arc_swap::ArcSwapOption::empty(),
+            replicates_lists: false,
             roster: Mutex::new(Roster::new(roster_cap)),
             state: Some(state),
             edge: Mutex::new(EdgeState::default()),
@@ -552,6 +555,7 @@ impl ClusterObserve {
             stale_secs,
             sync: ArcSwap::from_pointee(SyncStatus::default()),
             active_pair: arc_swap::ArcSwapOption::empty(),
+            replicates_lists: false,
             roster: Mutex::new(Roster::new(0)),
             state: None,
             edge: Mutex::new(EdgeState::default()),
@@ -614,6 +618,17 @@ impl ClusterObserve {
             .load()
             .as_ref()
             .is_some_and(|pair| pair.policy == *policy && pair.corpus == generation)
+    }
+
+    // A reload can re-activate even the same generation. Only attest rows
+    // sampled under the same uninterrupted activation.
+    pub(crate) fn corpus_probe(&self) -> impl FnOnce() -> Option<String> + '_ {
+        let before = self.active_pair.load_full();
+        move || {
+            let pair = before?;
+            let after = self.active_pair.load_full()?;
+            std::sync::Arc::ptr_eq(&pair, &after).then(|| pair.corpus.clone())
+        }
     }
 
     pub(crate) fn clear_active_pair(&self) {

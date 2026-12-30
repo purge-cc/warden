@@ -900,6 +900,7 @@ async fn poll_once_v2_observed(
                 .and(persisted.as_ref())
                 .map(|ledger| ledger.manifest.policy_toml.clone());
             let live = observe.is_some();
+            let prior = observe.and_then(|_| candidate_runtime.secondary_inputs.load_full());
             let prepared = tokio::task::spawn_blocking(move || {
                 let loaded =
                     crate::config::loader::load_config_v5(&master, time::OffsetDateTime::now_utc())
@@ -917,11 +918,12 @@ async fn poll_once_v2_observed(
                         .ok()
                         == Some(owned)
                 });
-                let prepared = crate::cli::commands::start::preflight_received_manifest(
+                let prepared = crate::cli::commands::start::preflight_polled_manifest(
                     &master,
                     &loaded.config.validation_projection()?,
                     &selected,
                     active,
+                    prior.as_deref(),
                 )?;
                 anyhow::Ok(prepared.filter(|_| live))
             })

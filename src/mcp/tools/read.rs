@@ -55,7 +55,9 @@ pub static TOOLS: &[ToolSpec] = &[
         description: "Health of this Warden node: version, uptime, DNS listen address, \
                       upstream mode and server count, domain and cache figures, blocklist \
                       counts and the problems it reports, plus this credential's name, \
-                      its level, query-log access and expiry date.",
+                      its level, query-log access and expiry date. lists.loaded counts loaded \
+                      sources. lists.origin gives direct refreshes and local retry history. \
+                      On a replica, lists.replication gives activation and primary sync.",
         input_schema: no_arguments,
         access: Access::Read,
         secondary_ok: true,
@@ -583,6 +585,7 @@ fn status_view(status: &IpcResponse) -> Result<(Map<String, Value>, String), Too
         lists_active,
         lists_total,
         lists_loaded,
+        lists_replication,
         lists_truncated,
         lists_corpus_refusal,
         lists_cycle,
@@ -616,8 +619,27 @@ fn status_view(status: &IpcResponse) -> Result<(Map<String, Value>, String), Too
             "config_rejected",
         ),
         (*lists_truncated > 0, "lists_truncated"),
-        (diagnostics.failed > 0, "lists_failed"),
-        (diagnostics.stale_over_7d > 0, "lists_stale"),
+        // A replica keeps retry history from when it fetched its own lists.
+        (
+            lists_replication.is_none() && diagnostics.failed > 0,
+            "lists_failed",
+        ),
+        (
+            lists_replication.is_none() && diagnostics.stale_over_7d > 0,
+            "lists_stale",
+        ),
+        (
+            lists_replication
+                .as_ref()
+                .is_some_and(|r| r.active_corpus.is_none()),
+            "list_replication_activation_unconfirmed",
+        ),
+        (
+            lists_replication
+                .as_ref()
+                .is_some_and(|r| !r.last_poll_ok || r.last_sync_secs.is_none()),
+            "list_replication_sync_unconfirmed",
+        ),
         (
             query_log_drops.as_ref().is_some_and(|drops| {
                 drops.channel_full > 0
@@ -646,7 +668,16 @@ fn status_view(status: &IpcResponse) -> Result<(Map<String, Value>, String), Too
             "configured": list_count,
             "total": lists_total,
             "active": lists_active,
-            "loaded": lists_loaded,
+            "loaded": lists_loaded.max(lists_active),
+            "origin": {
+                "last_refresh_ok": lists_active,
+                "retry_history": diagnostics,
+            },
+            "replication": lists_replication.as_ref().map(|replica| json!({
+                "corpus_active": replica.active_corpus.is_some(),
+                "last_sync_secs": replica.last_sync_secs,
+                "last_poll_ok": replica.last_poll_ok,
+            })),
             "truncated": lists_truncated,
             "failed": diagnostics.failed,
             "pending": diagnostics.pending,

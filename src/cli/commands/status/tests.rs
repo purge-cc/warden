@@ -151,7 +151,8 @@ fn cleared_registry_renders_zero_rows_and_unfiltered_not_legacy_counts() {
         generation_degraded: false,
         served_state: ServedState::Cleared,
     };
-    let lines = format_reported_lists_lines(9, 0, 0, 0, 0, None, None, Some(&cleared)).join("\n");
+    let lines =
+        format_reported_lists_lines(9, 0, 0, 0, 0, None, None, Some(&cleared), None).join("\n");
     assert!(lines.contains("0/0 source rows"), "{lines}");
     assert!(lines.contains("BLOCKLIST CLEARED"), "{lines}");
     assert!(lines.contains("filtering nothing"), "{lines}");
@@ -161,7 +162,7 @@ fn cleared_registry_renders_zero_rows_and_unfiltered_not_legacy_counts() {
     assert!(domains.contains("CLEARED"), "{domains}");
     assert!(domains.contains("UNFILTERED"), "{domains}");
 
-    let legacy = format_reported_lists_lines(9, 0, 0, 0, 0, None, None, None);
+    let legacy = format_reported_lists_lines(9, 0, 0, 0, 0, None, None, None, None);
     assert_eq!(legacy, vec!["lists:      9 sources"]);
 }
 
@@ -476,7 +477,7 @@ fn a_refused_cycle_never_reads_as_all_sources_active() {
         ],
     };
 
-    let refused = format_lists_lines(8, 8, 8, 0, Some(&refusal), None, None).join("\n");
+    let refused = format_lists_lines(8, 8, 8, 0, Some(&refusal), None, None, false).join("\n");
     assert!(
         !refused.contains("sources loaded"),
         "a refused cycle still described its sources as loaded:\n{refused}"
@@ -502,7 +503,7 @@ fn a_refused_cycle_never_reads_as_all_sources_active() {
         "the novelty diagnostic is presented as if it were exact:\n{refused}"
     );
 
-    let healthy = format_lists_lines(8, 8, 8, 0, None, None, None).join("\n");
+    let healthy = format_lists_lines(8, 8, 8, 0, None, None, None, false).join("\n");
     assert!(
         healthy.contains("8/8 sources loaded"),
         "the healthy line changed:\n{healthy}"
@@ -511,7 +512,7 @@ fn a_refused_cycle_never_reads_as_all_sources_active() {
 
     // And the pre-existing truncation suffix still works, refusal or
     // not — this line has three states now, not two.
-    let truncated = format_lists_lines(8, 8, 8, 2, None, None, None).join("\n");
+    let truncated = format_lists_lines(8, 8, 8, 2, None, None, None, false).join("\n");
     assert!(
         truncated.contains("2 REFUSED by max_entries"),
         "{truncated}"
@@ -521,14 +522,14 @@ fn a_refused_cycle_never_reads_as_all_sources_active() {
 #[test]
 fn cache_loaded_sources_are_named_instead_of_reading_as_down() {
     assert_eq!(
-        format_lists_lines(0, 16, 16, 0, None, None, None),
+        format_lists_lines(0, 16, 16, 0, None, None, None, false),
         [
             "lists:      16/16 sources loaded, 16 from cache (next fetch pending)",
             "            last refresh OK since startup: 0/16",
         ]
     );
     assert_eq!(
-        format_lists_lines(3, 8, 8, 0, None, None, None),
+        format_lists_lines(3, 8, 8, 0, None, None, None, false),
         [
             "lists:      8/8 sources loaded, 5 from cache (next fetch pending)",
             "            last refresh OK since startup: 3/8",
@@ -537,7 +538,7 @@ fn cache_loaded_sources_are_named_instead_of_reading_as_down() {
     // A daemon predating the loaded count reports zero even after success.
     for loaded in [8, 0] {
         assert_eq!(
-            format_lists_lines(8, loaded, 8, 0, None, None, None),
+            format_lists_lines(8, loaded, 8, 0, None, None, None, false),
             [
                 "lists:      8/8 sources loaded",
                 "            last refresh OK since startup: 8/8",
@@ -545,7 +546,7 @@ fn cache_loaded_sources_are_named_instead_of_reading_as_down() {
         );
     }
     assert_eq!(
-        format_lists_lines(0, 0, 1, 0, None, None, None),
+        format_lists_lines(0, 0, 1, 0, None, None, None, false),
         [
             "lists:      0/1 sources loaded",
             "            last refresh OK since startup: 0/1",
@@ -562,7 +563,7 @@ fn incomplete_coverage_never_looks_healthy_for_hot_or_cold_cycles() {
         generation_degraded: true,
         served_state: ServedState::Complete,
     };
-    let held = format_lists_lines(8, 8, 8, 0, None, None, Some(&hot)).join("\n");
+    let held = format_lists_lines(8, 8, 8, 0, None, None, Some(&hot), false).join("\n");
     assert!(held.contains("SOURCE COVERAGE INCOMPLETE"), "{held}");
     assert!(
         held.contains("previous complete generation remains serving"),
@@ -581,7 +582,7 @@ fn incomplete_coverage_never_looks_healthy_for_hot_or_cold_cycles() {
         generation_degraded: false,
         served_state: ServedState::Partial,
     };
-    let partial = format_lists_lines(8, 8, 8, 0, None, None, Some(&cold)).join("\n");
+    let partial = format_lists_lines(8, 8, 8, 0, None, None, Some(&cold), false).join("\n");
     assert!(partial.contains("SOURCE COVERAGE INCOMPLETE"), "{partial}");
     assert!(partial.contains("partial corpus installed"), "{partial}");
     assert!(partial.contains("8/8 source rows"), "{partial}");
@@ -597,7 +598,7 @@ fn incomplete_coverage_never_looks_healthy_for_hot_or_cold_cycles() {
         generation_degraded: true,
         served_state: ServedState::Partial,
     };
-    let held = format_lists_lines(8, 8, 8, 0, None, None, Some(&degraded)).join("\n");
+    let held = format_lists_lines(8, 8, 8, 0, None, None, Some(&degraded), false).join("\n");
     assert!(held.contains("partial generation is serving"), "{held}");
     assert!(held.contains("8/8 source rows"), "{held}");
     assert!(
@@ -639,7 +640,7 @@ fn degraded_generation_names_the_served_state_without_guessing() {
             generation_degraded: true,
             served_state,
         };
-        let lines = format_lists_lines(8, 8, 8, 0, None, None, Some(&cycle)).join("\n");
+        let lines = format_lists_lines(8, 8, 8, 0, None, None, Some(&cycle), false).join("\n");
         assert!(lines.contains(expected), "{served_state:?}: {lines}");
         assert!(
             !lines.contains("NO complete generation installed"),
@@ -665,7 +666,7 @@ fn a_standing_freeze_states_its_age_and_its_horizon() {
         consecutive: 9,
     };
 
-    let out = format_lists_lines(8, 8, 8, 0, Some(&refusal), Some(&freeze), None).join("\n");
+    let out = format_lists_lines(8, 8, 8, 0, Some(&refusal), Some(&freeze), None, false).join("\n");
     assert!(
         out.contains(
             "            FROZEN since 2026-08-04T03:00:00Z (9 refused cycles, \
@@ -690,7 +691,7 @@ fn a_standing_freeze_states_its_age_and_its_horizon() {
 
     // Control arm: a refusal with no freeze reported (an older daemon)
     // still renders every pre-existing line, and adds nothing.
-    let no_freeze = format_lists_lines(8, 8, 8, 0, Some(&refusal), None, None).join("\n");
+    let no_freeze = format_lists_lines(8, 8, 8, 0, Some(&refusal), None, None, false).join("\n");
     assert!(no_freeze.contains("CORPUS REFUSED"), "{no_freeze}");
     assert!(
         !no_freeze.contains("FROZEN since"),
@@ -700,7 +701,7 @@ fn a_standing_freeze_states_its_age_and_its_horizon() {
 
     // A later non-installing manager cycle can clear the refusal payload
     // while the standing freeze remains actionable; never hide its age.
-    let healthy = format_lists_lines(8, 8, 8, 0, None, Some(&freeze), None).join("\n");
+    let healthy = format_lists_lines(8, 8, 8, 0, None, Some(&freeze), None, false).join("\n");
     assert!(healthy.contains("FROZEN since"), "{healthy}");
 }
 
@@ -718,7 +719,7 @@ fn refusal_and_config_rejection_take_precedence_over_standing_coverage() {
         generation_degraded: false,
         served_state: ServedState::Complete,
     };
-    let refused_lines = format_lists_lines(1, 1, 2, 0, Some(&refusal), None, Some(&refused));
+    let refused_lines = format_lists_lines(1, 1, 2, 0, Some(&refusal), None, Some(&refused), false);
     assert_eq!(
         refused_lines,
         [
@@ -736,7 +737,8 @@ fn refusal_and_config_rejection_take_precedence_over_standing_coverage() {
         generation_degraded: false,
         served_state: ServedState::Complete,
     };
-    let rejected_lines = format_lists_lines(1, 1, 2, 0, None, None, Some(&rejected)).join("\n");
+    let rejected_lines =
+        format_lists_lines(1, 1, 2, 0, None, None, Some(&rejected), false).join("\n");
     assert!(
         rejected_lines.contains("CONFIG REJECTED"),
         "{rejected_lines}"
@@ -769,7 +771,8 @@ fn a_refusal_with_nothing_installed_still_states_its_age() {
         since: Some(datetime!(2026-08-04 03:00:00 UTC)),
         consecutive: 9,
     };
-    let lists = format_lists_lines(8, 8, 8, 0, Some(&refusal), Some(&freeze), None).join("\n");
+    let lists =
+        format_lists_lines(8, 8, 8, 0, Some(&refusal), Some(&freeze), None, false).join("\n");
     assert!(
         lists.contains("FROZEN since 2026-08-04T03:00:00Z"),
         "{lists}"
@@ -796,7 +799,7 @@ fn a_freeze_without_a_start_prints_no_line() {
         since: None,
         consecutive: 4,
     };
-    let out = format_lists_lines(8, 8, 8, 0, Some(&refusal), Some(&freeze), None).join("\n");
+    let out = format_lists_lines(8, 8, 8, 0, Some(&refusal), Some(&freeze), None, false).join("\n");
     assert!(!out.contains("FROZEN"), "{out}");
     assert!(!out.contains("unknown"), "{out}");
     assert!(out.contains("CORPUS REFUSED"), "{out}");
@@ -820,7 +823,7 @@ fn format_lc2_list_diagnostics_frozen_string_labels() {
         failed: 1,
         stale_over_7d: 2,
     };
-    let lines = format_lc2_list_diagnostics(&d);
+    let lines = format_lc2_list_diagnostics(&d, false);
     assert_eq!(
         lines,
         vec![
@@ -995,7 +998,7 @@ servers = ["192.0.2.1:53"]
 #[test]
 fn format_lc2_list_diagnostics_no_signal_omits_section() {
     let d = crate::ipc::protocol::ListDiagnostics::default();
-    let lines = format_lc2_list_diagnostics(&d);
+    let lines = format_lc2_list_diagnostics(&d, false);
     assert!(
         lines.is_empty(),
         "no list_state wired ⇒ no section, not empty rows",

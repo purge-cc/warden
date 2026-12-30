@@ -1707,6 +1707,23 @@ fn list_retry_diagnostics(state: &DaemonState) -> crate::ipc::protocol::ListDiag
     counts
 }
 
+#[cfg(feature = "cluster")]
+fn list_replication(
+    observe: &crate::cluster::ClusterObserve,
+    now: std::time::Instant,
+    proof: impl FnOnce() -> Option<String>,
+) -> Option<crate::ipc::protocol::ListReplication> {
+    if !observe.replicates_lists {
+        return None;
+    }
+    let sync = observe.sync_view(now)?;
+    Some(crate::ipc::protocol::ListReplication {
+        active_corpus: proof(),
+        last_sync_secs: sync.confirmed_secs_ago,
+        last_poll_ok: sync.last_poll_ok,
+    })
+}
+
 async fn handle_status(state: &DaemonState) -> IpcResponse {
     // Query-log silent-drop counters. `None` when tracking
     // is off or no writer is currently attached — keeps the CLI's
@@ -1715,6 +1732,20 @@ async fn handle_status(state: &DaemonState) -> IpcResponse {
         .stats
         .as_ref()
         .and_then(|s| s.query_log_drop_counters());
+    // Flush moka before reading — entry_count() and weighted_size() are
+    // each eventually consistent, and a cold read here can make a live,
+    // actively-hit cache print "cache: 0 / 10000 entries". Off the `:53`
+    // hot path (this only runs on an operator-initiated `warden status`
+    // IPC call), so the await costs nothing that matters. See
+    // `DnsCache::flushed_usage`.
+    let cache_usage = state.cache.flushed_usage().await;
+    #[cfg(feature = "cluster")]
+    let replica = state
+        .cluster_observe
+        .as_deref()
+        .filter(|o| o.replicates_lists);
+    #[cfg(feature = "cluster")]
+    let probe = replica.map(|o| (o, o.corpus_probe()));
     let lists_snapshot = state
         .list_statuses
         .as_ref()
@@ -1753,13 +1784,6 @@ async fn handle_status(state: &DaemonState) -> IpcResponse {
     // through the `Arc`; `Option<ResourceBudgetSnapshot>` is `Copy` so
     // we move it out by value without allocating.
     let resource_budget = *state.resource_budget_store.load_full();
-    // Flush moka before reading — entry_count() and weighted_size() are
-    // each eventually consistent, and a cold read here can make a live,
-    // actively-hit cache print "cache: 0 / 10000 entries". Off the `:53`
-    // hot path (this only runs on an operator-initiated `warden status`
-    // IPC call), so the await costs nothing that matters. See
-    // `DnsCache::flushed_usage`.
-    let cache_usage = state.cache.flushed_usage().await;
     let (upstream_mode, upstream_count, upstream_servers) = state
         .upstream_runtime
         .as_ref()
@@ -1809,6 +1833,12 @@ async fn handle_status(state: &DaemonState) -> IpcResponse {
         lists_corpus_freeze,
         lists_total,
         lists_loaded,
+        #[cfg(feature = "cluster")]
+        lists_replication: probe.and_then(|(observe, proof)| {
+            list_replication(observe, std::time::Instant::now(), proof)
+        }),
+        #[cfg(not(feature = "cluster"))]
+        lists_replication: None,
         lc2_list_diagnostics,
         resource_budget,
         lists_memory_bytes: Some(state.filter.installed_memory_bytes()),
@@ -4790,6 +4820,57 @@ mod cluster_freshness_tests {
     }
 
     #[test]
+    fn only_a_pinned_secondary_reports_replication_and_reads_live_proof() {
+        let mut observe = ClusterObserve::new_secondary(None, "https://192.0.2.10:8080".into(), 45);
+        let now = Instant::now();
+        let policy = crate::cluster::dto::ArtifactIdentity {
+            primary_lineage: "a".repeat(64),
+            policy_epoch: 1,
+            artifact_hash: "b".repeat(64),
+            config_revision: "c".repeat(64),
+            operator_policy_hash: "d".repeat(64),
+        };
+        let corpus = "e".repeat(64);
+        observe.record_active_pair(policy.clone(), corpus.clone());
+        assert!(super::list_replication(&observe, now, observe.corpus_probe()).is_none());
+        observe.replicates_lists = true;
+        let interrupted = observe.corpus_probe();
+        observe.clear_active_pair();
+        observe.record_active_pair(policy.clone(), corpus.clone());
+        assert!(super::list_replication(&observe, now, interrupted)
+            .unwrap()
+            .active_corpus
+            .is_none());
+        let replica = super::list_replication(&observe, now, observe.corpus_probe()).unwrap();
+        assert_eq!(replica.active_corpus, Some(corpus));
+        assert_eq!(replica.last_sync_secs, None);
+        assert!(!replica.last_poll_ok);
+        observe.store_sync(SyncStatus {
+            last_sync: Some(now),
+            last_poll_ok: true,
+            synced_at_least_once: true,
+            ..Default::default()
+        });
+        let after = |secs| {
+            super::list_replication(
+                &observe,
+                now + Duration::from_secs(secs),
+                observe.corpus_probe(),
+            )
+            .unwrap()
+        };
+        assert!(after(45).last_poll_ok);
+        observe.clear_active_pair();
+        assert!(after(45).active_corpus.is_none());
+        let next = "f".repeat(64);
+        observe.record_active_pair(policy, next.clone());
+        let expired = after(46);
+        assert_eq!(expired.active_corpus, Some(next));
+        assert_eq!(expired.last_sync_secs, Some(46));
+        assert!(!expired.last_poll_ok);
+    }
+
+    #[test]
     fn ipc_expired_success_preserves_last_observation_without_claiming_convergence() {
         let observe = ClusterObserve::new_secondary(None, "https://192.0.2.10:8080".into(), 45);
         let confirmed = Instant::now();
@@ -4870,6 +4951,7 @@ mod cluster_freshness_tests {
         state.record_membership_roster(vec![member("node", "Secondary", MemberState::Active)]);
         let epoch = state.policy().epoch;
         let observe = ClusterObserve::new_primary(Some("Primary".into()), Arc::new(state), 45, 64);
+        assert!(super::list_replication(&observe, now, observe.corpus_probe()).is_none());
         let status = wire_status(&observe, now + Duration::from_secs(3));
         assert!(status.membership);
         assert!(status.roster.is_empty());

@@ -42,6 +42,15 @@
   },
   "lists_loaded": 1,
   "lists_memory_bytes": null,
+  "lists_origin": {
+    "last_refresh_ok": 1,
+    "retry_history": {
+      "active": 0,
+      "failed": 0,
+      "pending": 0,
+      "stale_over_7d": 0
+    }
+  },
   "lists_total": 1,
   "lists_truncated": 0,
   "pid": 1,

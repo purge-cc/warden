@@ -61,7 +61,7 @@ mod reload;
 #[cfg(feature = "cluster")]
 pub(crate) use nodes_runtime::preflight_received as preflight_received_corpus;
 #[cfg(feature = "cluster")]
-pub(crate) use nodes_runtime::preflight_received_manifest;
+pub(crate) use nodes_runtime::{preflight_polled_manifest, preflight_received_manifest};
 use reload::{
     handle_reload, reject_reload, ReloadInputs, ReloadState, ReloadVerdict, RuntimeReloadContext,
 };
@@ -1059,8 +1059,7 @@ async fn run_server(
     #[cfg(feature = "cluster")]
     let cluster_observe: Option<Arc<crate::cluster::ClusterObserve>> = {
         use crate::config::schema::ClusterRole;
-        // A peer is stale once its last sample is older than 3 poll intervals.
-        let stale_secs = config.cluster.poll_interval_secs.saturating_mul(3);
+        let stale_secs = config.cluster.stale_after_secs();
         let node_name = config
             .node
             .name
@@ -1080,11 +1079,15 @@ async fn run_server(
                 ))
             }),
             (true, ClusterRole::Secondary) => {
-                Some(Arc::new(crate::cluster::ClusterObserve::new_secondary(
+                let mut observe = crate::cluster::ClusterObserve::new_secondary(
                     node_name,
                     config.cluster.peer.clone().unwrap_or_default(),
                     stale_secs,
-                )))
+                );
+                observe.replicates_lists = node_corpus
+                    .as_ref()
+                    .is_some_and(|context| context.secondary.is_some());
+                Some(Arc::new(observe))
             }
         }
     };
@@ -1250,6 +1253,10 @@ async fn run_server(
                 );
             }
         }
+        #[cfg(feature = "cluster")]
+        candidate_runtime
+            .secondary_inputs
+            .store(mgr.secondary_inputs());
         refresh_handle = Some(mgr.spawn_refresh_loop());
     } else {
         tracing::info!("no lists configured, filtering disabled");

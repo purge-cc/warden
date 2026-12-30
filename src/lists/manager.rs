@@ -1337,6 +1337,15 @@ fn corpus_refusal(failures: &[(String, String)]) -> String {
     }
 }
 
+// The poller outlives individual controllers. Only a running preflight may
+// pin shards, and only after checking them against the live filter.
+#[cfg(feature = "cluster")]
+#[derive(Debug)]
+pub(crate) struct SecondaryInputs {
+    inputs: std::sync::Weak<arc_swap::ArcSwapOption<InstalledInputs>>,
+    filter: std::sync::Weak<FilterEngine>,
+}
+
 #[cfg(feature = "cluster")]
 pub(crate) struct PreparedSecondary {
     manifest: crate::cluster::corpus::CorpusManifest,
@@ -1590,6 +1599,21 @@ impl ListManager {
             store.verify_manifest_objects(manifest)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn secondary_inputs(&self) -> Option<Arc<SecondaryInputs>> {
+        self.is_node_secondary().then(|| {
+            Arc::new(SecondaryInputs {
+                inputs: Arc::downgrade(&self.installed_inputs),
+                filter: Arc::downgrade(&self.filter),
+            })
+        })
+    }
+
+    pub(crate) fn inherit_secondary_inputs(&mut self, live: &SecondaryInputs) {
+        if let (Some(inputs), Some(filter)) = (live.inputs.upgrade(), live.filter.upgrade()) {
+            self.inherit_inputs(inputs.load_full(), &filter);
+        }
     }
 
     // Retain only the immutable result, never a worker, client or parser lease.

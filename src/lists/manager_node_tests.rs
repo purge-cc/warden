@@ -1502,6 +1502,71 @@ async fn a_primary_publishes_no_corpus_until_every_ip_source_has_a_body() {
         .unwrap();
 }
 
+#[test]
+fn live_secondary_preflight_spills_only_changed_sources_until_retirement() {
+    use crate::cli::commands::start::{preflight_polled_manifest, preflight_received_manifest};
+
+    let root = tempfile::tempdir().unwrap();
+    let master = root.path().join("config.toml");
+    let store = Arc::new(CorpusStore::open(&master).unwrap());
+    let urls = [
+        "https://origin.example.test/a",
+        "https://origin.example.test/b",
+    ];
+    let mut config = crate::config::schema::ConfigV1::test_scaffold();
+    config.lists.sources = urls.iter().map(|url| (*url).to_owned()).collect();
+    let plan = plan(&urls);
+    let retained = b"kept.example\nshared.example\n";
+    let first = manifest(&store, &plan, &[retained, b"old.example\n"]);
+    store
+        .mark_active(&first.generation, &first.artifact)
+        .unwrap();
+    let initial = preflight_received_manifest(&master, &config, &first, false)
+        .unwrap()
+        .unwrap();
+    let mut live = manager(plan.clone(), Arc::new(FilterEngine::new()));
+    live.set_node_corpus_secondary(store.clone(), first)
+        .unwrap();
+    assert_eq!(
+        live.adopt_secondary(&initial, &initial.fingerprint),
+        Some(3)
+    );
+    drop(initial);
+    let prior = live.secondary_inputs().unwrap();
+
+    let next = manifest(&store, &plan, &[retained, b"new.example\nshared.example\n"]);
+    let prepare = |active| {
+        preflight_polled_manifest(&master, &config, &next, active, Some(&prior))
+            .unwrap()
+            .unwrap()
+    };
+    fail_nth_shard_spill_write_for_test(3);
+    let candidate = prepare(true);
+    assert!(fail_shard_spill_write_for_test());
+    assert_eq!(candidate.filter.domain_count(), 3);
+    let bits = |filter: &FilterEngine, domain: &str| {
+        filter
+            .installed_shard(FilterEngine::shard_index(domain))
+            .iter()
+            .find_map(|(name, mask)| (name == domain).then_some(mask))
+    };
+    assert_eq!(bits(&candidate.filter, "shared.example"), Some(3));
+    assert_eq!(bits(&candidate.filter, "new.example"), Some(2));
+    assert_eq!(bits(&candidate.filter, "old.example"), None);
+    assert_eq!(bits(&live.filter, "old.example"), Some(2));
+
+    fail_nth_shard_spill_write_for_test(5);
+    assert_eq!(prepare(false).filter.domain_count(), 3);
+    assert!(fail_shard_spill_write_for_test());
+
+    drop(live);
+    assert!(prior.inputs.upgrade().is_none());
+    assert!(prior.filter.upgrade().is_none());
+    fail_nth_shard_spill_write_for_test(5);
+    assert_eq!(prepare(true).filter.domain_count(), 3);
+    assert!(fail_shard_spill_write_for_test());
+}
+
 #[tokio::test]
 async fn verified_secondary_requires_exact_manifest_and_fingerprint_and_keeps_history() {
     use crate::cli::commands::start::ListsFingerprint;

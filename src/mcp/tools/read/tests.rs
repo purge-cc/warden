@@ -648,6 +648,67 @@ async fn each_status_problem_gives_its_own_code() {
 }
 
 #[tokio::test]
+async fn replica_problems_follow_live_evidence_and_keep_local_retry_counts() {
+    let mut status = crate::ipc::socket_server::dispatch_authorized(
+        IpcCommand::Status,
+        None,
+        None,
+        &crate::mcp::tests::daemon_state(),
+    )
+    .await;
+    let IpcResponse::Status {
+        lists_loaded,
+        lists_total,
+        lists_replication,
+        lc2_list_diagnostics,
+        ..
+    } = &mut status
+    else {
+        unreachable!()
+    };
+    *lists_loaded = 16;
+    *lists_total = 16;
+    lc2_list_diagnostics.active = 3;
+    lc2_list_diagnostics.failed = 1;
+    lc2_list_diagnostics.stale_over_7d = 3;
+    *lists_replication = Some(crate::ipc::protocol::ListReplication {
+        active_corpus: Some("a".repeat(64)),
+        last_sync_secs: Some(5),
+        last_poll_ok: true,
+    });
+    let (value, _) = status_view(&status).unwrap();
+    assert_eq!(value["problems"], json!([]));
+    let lists = &value["lists"];
+    assert_eq!(lists["loaded"], 16);
+    assert_eq!(lists["origin"]["last_refresh_ok"], 0);
+    assert_eq!(lists["origin"]["retry_history"]["active"], 3);
+    assert_eq!(lists["stale_over_7d"], 3);
+    assert_eq!(lists["failed"], 1);
+    assert_eq!(lists["origin"]["retry_history"]["failed"], 1);
+    assert_eq!(
+        lists["replication"],
+        json!({
+            "corpus_active": true, "last_sync_secs": 5, "last_poll_ok": true,
+        })
+    );
+    let IpcResponse::Status {
+        lists_replication, ..
+    } = &mut status
+    else {
+        unreachable!()
+    };
+    *lists_replication = Some(Default::default());
+    let (value, _) = status_view(&status).unwrap();
+    assert_eq!(
+        value["problems"],
+        json!([
+            "list_replication_activation_unconfirmed",
+            "list_replication_sync_unconfirmed",
+        ])
+    );
+}
+
+#[tokio::test]
 async fn tools_without_arguments_refuse_any_key() {
     let (state, id, _dir) = state(crate::mcp::tests::daemon_state());
     let takes_none = TOOLS

@@ -81,6 +81,91 @@ fn live() {
 }
 
 #[test]
+fn replica_reports_coverage_and_sync_independently_of_local_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let mut reply = status(
+        CycleOutcome::Installed,
+        ServedState::Complete,
+        12,
+        HealthLevel::Ok,
+    );
+    let IpcResponse::Status {
+        lists_active,
+        lists_loaded,
+        lists_total,
+        lists_replication,
+        lc2_list_diagnostics,
+        ..
+    } = &mut reply
+    else {
+        unreachable!()
+    };
+    *lists_active = 0;
+    *lists_loaded = 16;
+    *lists_total = 16;
+    *lists_replication = Some(ListReplication {
+        active_corpus: Some("a".repeat(64)),
+        last_poll_ok: true,
+        last_sync_secs: Some(5),
+    });
+    lc2_list_diagnostics.active = 3;
+    lc2_list_diagnostics.stale_over_7d = 3;
+    let text = render_live_status(&config, reply.clone(), None).stdout;
+    assert!(text.contains("16/16 sources loaded from primary"));
+    assert!(text.contains("last direct origin refresh OK since startup: 0/16"));
+    assert!(text.contains(&format!("active replicated corpus: {}", "a".repeat(64))));
+    assert!(text.contains("primary sync: confirmed 5s ago"));
+    assert!(text.contains("Local origin retry history"));
+    assert!(text.contains("Last success > 7d ago:   3"));
+    assert!(!text.contains("next fetch pending") && !text.contains("stale"));
+    let out = render_live_status_json(&config, reply, None).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(value["lists_loaded"], 16);
+    assert_eq!(value["lists_active"], 0);
+    assert_eq!(value["lists_origin"]["last_refresh_ok"], 0);
+    assert_eq!(
+        value["lists_origin"]["retry_history"],
+        value["lc2_list_diagnostics"]
+    );
+    assert_eq!(value["lc2_list_diagnostics"]["stale_over_7d"], 3);
+    assert_eq!(value["lists_replication"]["active_corpus"], "a".repeat(64));
+    assert_eq!(value["lists_replication"]["last_sync_secs"], 5);
+}
+
+#[test]
+fn rejected_replica_keeps_the_refusal_and_distinguishes_expired_and_missing_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reply = status(
+        CycleOutcome::Refused,
+        ServedState::Complete,
+        12,
+        HealthLevel::Degraded,
+    );
+    for (last_sync_secs, message) in [
+        (None, "unconfirmed since startup"),
+        (Some(90), "stale (last success 90s ago)"),
+    ] {
+        let IpcResponse::Status {
+            lists_replication, ..
+        } = &mut reply
+        else {
+            unreachable!()
+        };
+        *lists_replication = Some(ListReplication {
+            last_sync_secs,
+            ..Default::default()
+        });
+        let out = render_live_status(&dir.path().join("config.toml"), reply.clone(), None);
+        assert_eq!(out.code, DEGRADED);
+        assert!(out.stdout.contains("CORPUS REFUSED"));
+        assert!(!out.stdout.contains("sources loaded"));
+        assert!(out.stdout.contains("active replicated corpus: unconfirmed"));
+        assert!(out.stdout.contains(message));
+    }
+}
+
+#[test]
 fn live_with_tracking() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");

@@ -182,9 +182,9 @@ impl super::pairing::CachedRoster {
         cluster: &crate::config::schema::ClusterConfig,
         now: u64,
     ) -> Vec<MemberView> {
-        const STALE_AFTER: u64 = 45;
+        let stale_after = cluster.stale_after_secs();
         let elapsed = now.saturating_sub(self.observed_at);
-        let stale = now < self.observed_at || elapsed > STALE_AFTER;
+        let stale = now < self.observed_at || elapsed > stale_after;
         for peer in &mut self.peers {
             peer.last_confirmation_secs = peer
                 .last_confirmation_secs
@@ -194,7 +194,7 @@ impl super::pairing::CachedRoster {
             let expired = !self.live
                 && peer
                     .last_confirmation_secs
-                    .is_some_and(|age| age > STALE_AFTER);
+                    .is_some_and(|age| age > stale_after);
             if (stale || expired) && peer.state != MemberState::Revoked {
                 peer.sync = Some("stale".into());
             }

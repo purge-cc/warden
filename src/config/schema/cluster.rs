@@ -112,6 +112,14 @@ pub struct ClusterConfig {
     pub allow_peer: Vec<String>,
 }
 
+#[cfg(feature = "cluster")]
+impl ClusterConfig {
+    /// A peer observation stays fresh through three local poll intervals.
+    pub(crate) fn stale_after_secs(&self) -> u64 {
+        self.poll_interval_secs.saturating_mul(3)
+    }
+}
+
 impl Default for ClusterConfig {
     fn default() -> Self {
         Self {

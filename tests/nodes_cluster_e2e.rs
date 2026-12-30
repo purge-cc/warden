@@ -2003,3 +2003,82 @@ async fn primary_global_local_dns_change_reaches_secondary_without_restart() {
     primary_daemon.stop().await;
     upstream_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secondary_reuses_unchanged_rows_across_successive_activations() {
+    async fn replica_snapshot(node: &Node) -> (String, u64) {
+        let response =
+            purge_warden::ipc::socket_client::send_command(&node.socket, &IpcCommand::Status)
+                .await
+                .unwrap();
+        let IpcResponse::Status {
+            lists_replication: Some(replica),
+            lists_loaded,
+            lists_total,
+            disk_writes: Some(writes),
+            ..
+        } = response
+        else {
+            panic!("missing replica status or write counters")
+        };
+        assert_eq!((lists_loaded, lists_total), (2, 2));
+        (replica.active_corpus.unwrap(), writes.temp_shards.bytes)
+    }
+
+    let (upstream, task) = upstream().await;
+    let primary = Node::new("primary", upstream);
+    let secondary = Node::new("secondary", upstream);
+    let origin = Origin::new(&primary);
+    let stable = (0..64)
+        .map(|i| format!("stable-{i}.example.test\n"))
+        .collect::<String>();
+    write(&origin.path.with_file_name("stable.txt"), stable.as_bytes());
+    add_local_blocklist(&primary, "fixture");
+    add_local_blocklist(&primary, "stable");
+    let api = free_tcp();
+    let creation = lifecycle::preview(
+        &primary.master,
+        LifecycleRequest::Create {
+            san: vec!["127.0.0.1".into()],
+            api_listen: Some(api),
+            migrate_legacy: false,
+        },
+    )
+    .await
+    .unwrap();
+    lifecycle::apply(&primary.master, &creation.id)
+        .await
+        .unwrap();
+    let mut p = Daemon::spawn(&primary);
+    p.ready(&primary).await;
+    wait_pair(&primary, "ready").await;
+    join(&primary, &secondary, &format!("https://{api}")).await;
+    let mut s = Daemon::spawn(&secondary);
+    s.ready(&secondary).await;
+    wait_pair(&secondary, "initial").await;
+    let mut previous = "list-initial.example.test";
+    wait_dns(&secondary, previous, true).await;
+    let mut snapshot = replica_snapshot(&secondary).await;
+    for marker in ["one.example.test", "two.example.test"] {
+        write(&origin.path, format!("{marker}\n").as_bytes());
+        force_refresh(&primary).await;
+        wait_dns(&secondary, marker, true).await;
+        wait_dns(&secondary, previous, false).await;
+        wait_dns(&secondary, "stable-63.example.test", true).await;
+        let active = wait_pair(&secondary, "activated").await;
+        let next = replica_snapshot(&secondary).await;
+        assert_ne!(snapshot.0, next.0);
+        assert_eq!(active.active_corpus.as_ref(), Some(&next.0));
+        // A single short source must not spill the stable list again.
+        let written = next.1 - snapshot.1;
+        assert!(
+            written > 0 && written < stable.len() as u64,
+            "temporary bytes: {written}"
+        );
+        previous = marker;
+        snapshot = next;
+    }
+    s.stop().await;
+    p.stop().await;
+    task.abort();
+}

@@ -64,6 +64,11 @@ fn response_status_roundtrip() {
         lists_active: 0,
         lists_total: 0,
         lists_loaded: 0,
+        lists_replication: Some(ListReplication {
+            active_corpus: Some("a".repeat(64)),
+            last_sync_secs: Some(5),
+            last_poll_ok: true,
+        }),
         lists_truncated: 0,
         lists_corpus_refusal: None,
         lists_cycle: None,
@@ -152,6 +157,11 @@ fn status_cycle_qualifiers_remain_wire_compatible() {
         lists_active: 0,
         lists_total: 0,
         lists_loaded: 0,
+        lists_replication: Some(ListReplication {
+            active_corpus: Some("a".repeat(64)),
+            last_sync_secs: Some(5),
+            last_poll_ok: true,
+        }),
         lists_truncated: 0,
         lists_corpus_refusal: None,
         lists_cycle: Some(crate::lists::status::CycleMark {
@@ -230,6 +240,7 @@ fn status_cycle_qualifiers_remain_wire_compatible() {
             pid,
             disk_writes,
             lists_loaded,
+            lists_replication,
             lists_cycle:
                 Some(crate::lists::status::CycleMark {
                     seq,
@@ -245,6 +256,7 @@ fn status_cycle_qualifiers_remain_wire_compatible() {
             // Older daemons never counted cache loads: the CLI then prints
             // exactly the line it printed before the field existed.
             assert_eq!(lists_loaded, 0);
+            assert!(lists_replication.is_none());
             assert_eq!(seq, 8);
             assert_eq!(outcome, Some(crate::lists::status::CycleOutcome::Installed));
             assert!(!source_coverage_incomplete);
@@ -313,6 +325,7 @@ fn response_status_with_drop_counters_roundtrip() {
         lists_active: 0,
         lists_total: 0,
         lists_loaded: 0,
+        lists_replication: None,
         lists_truncated: 0,
         lists_corpus_refusal: None,
         lists_cycle: None,
@@ -386,6 +399,7 @@ fn response_status_s419_fields_roundtrip() {
         lists_active: 7,
         lists_total: 8,
         lists_loaded: 7,
+        lists_replication: None,
         lists_truncated: 0,
         lists_corpus_refusal: None,
         lists_cycle: None,
@@ -465,6 +479,7 @@ fn response_status_with_resource_budget_roundtrip() {
         lists_active: 1,
         lists_total: 1,
         lists_loaded: 1,
+        lists_replication: None,
         lists_truncated: 0,
         lists_corpus_refusal: None,
         lists_cycle: None,
@@ -1714,6 +1729,7 @@ fn response_status_upstream_servers_roundtrip() {
         lists_active: 3,
         lists_total: 3,
         lists_loaded: 3,
+        lists_replication: None,
         lists_truncated: 0,
         lists_corpus_refusal: None,
         lists_cycle: None,

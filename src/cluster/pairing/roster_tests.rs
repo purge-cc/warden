@@ -1,5 +1,6 @@
 use super::*;
 use crate::cluster::membership::{MemberState, MemberView, STORE};
+use crate::config::schema::ClusterConfig;
 use crate::config::write_lock::acquire_for_migration;
 
 const POLL: Option<Duration> = Some(Duration::from_secs(15));
@@ -80,6 +81,85 @@ fn roster(observed_at: u64) -> CachedRoster {
             fingerprint: None,
         }],
     }
+}
+
+#[test]
+fn roster_and_saved_confirmations_expire_after_three_local_poll_intervals() {
+    for (interval, age, expected) in [
+        (15, 45, "current"),
+        (15, 46, "stale"),
+        (60, 46, "current"),
+        (60, 180, "current"),
+        (60, 181, "stale"),
+        (5, 15, "current"),
+        (5, 16, "stale"),
+        (u64::MAX / 3 + 1, 46, "current"),
+    ] {
+        let config = ClusterConfig {
+            poll_interval_secs: interval,
+            ..Default::default()
+        };
+        let confirmed = std::time::Instant::now();
+        let observer = crate::cluster::ClusterObserve::new_secondary(
+            None,
+            "https://192.0.2.10:8080".into(),
+            config.stale_after_secs(),
+        );
+        observer.store_sync(crate::cluster::SyncStatus {
+            last_config_hash: Some("a".repeat(64)),
+            last_sync: Some(confirmed),
+            last_poll_ok: true,
+            synced_at_least_once: true,
+            last_error: None,
+        });
+        let view = observer
+            .sync_view(confirmed + Duration::from_secs(age))
+            .unwrap();
+        assert_eq!(view.last_poll_ok, expected == "current");
+
+        let mut saved = roster(100);
+        saved.peers[0].last_confirmation_secs = Some(0);
+        let rows = saved.clone().views(&config, 100 + age);
+        for row in rows {
+            assert_eq!(
+                row.sync.as_deref(),
+                Some(expected),
+                "poll {interval}, age {age}"
+            );
+            assert_eq!(row.last_confirmation_secs, Some(age));
+        }
+
+        saved.peers[0].last_confirmation_secs = Some(age);
+        let rows = saved.views(&config, 100);
+        assert_eq!(rows[0].sync.as_deref(), Some(expected));
+        assert_eq!(rows[1].sync.as_deref(), Some("current"));
+    }
+}
+
+#[test]
+fn live_roster_respects_primary_verdicts_until_contact_expires() {
+    let config = ClusterConfig {
+        poll_interval_secs: 60,
+        ..Default::default()
+    };
+    let mut live = roster(100);
+    live.live = true;
+    live.peers[0].last_confirmation_secs = Some(181);
+    let mut quiet = live.peers[0].clone();
+    quiet.node_id = "quiet".into();
+    quiet.sync = Some("stale".into());
+    quiet.last_confirmation_secs = Some(1);
+    live.peers.push(quiet);
+
+    let rows = live.clone().views(&config, 280);
+    assert_eq!(rows[0].sync.as_deref(), Some("current"));
+    assert_eq!(rows[0].last_confirmation_secs, Some(361));
+    assert_eq!(rows[1].sync.as_deref(), Some("stale"));
+    assert_eq!(rows[2].sync.as_deref(), Some("current"));
+    assert!(live
+        .views(&config, 281)
+        .iter()
+        .all(|row| row.sync.as_deref() == Some("stale")));
 }
 
 #[test]

@@ -753,6 +753,7 @@ mod tests {
             lists_active: 8,
             lists_total: 8,
             lists_loaded: 8,
+            lists_replication: None,
             lists_truncated,
             lists_corpus_refusal,
             lists_cycle: None,

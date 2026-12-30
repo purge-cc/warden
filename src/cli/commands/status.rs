@@ -25,7 +25,9 @@ use crate::config::schema::{ClusterRole, ConfigV1};
 use crate::health::{Health, HealthLevel};
 use crate::ipc::auth_token::{NO_TOKEN_CONFIGURED_MSG, NO_TOKEN_FILE_MSG};
 use crate::ipc::errors::{IPC_ERROR_TOKEN_MISMATCH, IPC_ERROR_TOKEN_REQUIRED};
-use crate::ipc::protocol::{AgentAccessStatus, AgentCredentialStatus, IpcCommand, IpcResponse};
+use crate::ipc::protocol::{
+    AgentAccessStatus, AgentCredentialStatus, IpcCommand, IpcResponse, ListReplication,
+};
 use crate::ipc::socket_client;
 use crate::lists::status::ServedState;
 use crate::mcp::status::{self as agent_status, RestoreMarker};
@@ -180,6 +182,7 @@ fn render_live_status(
             lists_active,
             lists_total,
             lists_loaded,
+            lists_replication,
             lists_truncated,
             lists_corpus_refusal,
             lists_corpus_freeze,
@@ -238,6 +241,7 @@ fn render_live_status(
                 lists_corpus_refusal.as_ref(),
                 lists_corpus_freeze.as_ref(),
                 lists_cycle.as_ref(),
+                lists_replication.as_ref(),
             ));
             // A loaded source can still be unreachable from every profile.
             lines.extend(inert_list_lines(config_path));
@@ -271,7 +275,10 @@ fn render_live_status(
                 ));
             }
 
-            lines.extend(format_lc2_list_diagnostics(&lc2_list_diagnostics));
+            lines.extend(format_lc2_list_diagnostics(
+                &lc2_list_diagnostics,
+                lists_replication.is_some(),
+            ));
             if let Some(block) = agent_access {
                 let now = time::OffsetDateTime::now_utc();
                 lines.extend(agent_lines(&agent_section(block, config_path, now)));
@@ -409,6 +416,7 @@ fn render_live_status_json(
         lists_active,
         lists_total,
         lists_loaded,
+        lists_replication,
         lists_truncated,
         lists_corpus_refusal,
         lists_cycle,
@@ -459,6 +467,19 @@ fn render_live_status_json(
         // directly comparable and this field is.
         map.insert("cache_weighted_size".into(), cache_weighted_size.into());
         map.insert("lists_active".into(), lists_active.into());
+        map.insert(
+            "lists_origin".into(),
+            serde_json::json!({
+                "last_refresh_ok": lists_active,
+                "retry_history": lc2_list_diagnostics,
+            }),
+        );
+        if let Some(replication) = lists_replication {
+            map.insert(
+                "lists_replication".into(),
+                serde_json::to_value(replication)?,
+            );
+        }
         map.insert("lists_total".into(), lists_total.into());
         // An older daemon sends no count (0); loaded never falls below active.
         map.insert("lists_loaded".into(), lists_loaded.max(lists_active).into());
@@ -1176,6 +1197,7 @@ pub(crate) fn format_frozen_since(freeze: &crate::lists::status::CorpusFreeze) -
 /// not get the word *active* at all: it reports what was fetched, states
 /// plainly that nothing was installed, and names the source that would
 /// free the most room.
+#[allow(clippy::too_many_arguments)]
 fn format_lists_lines(
     lists_active: u32,
     lists_loaded: u32,
@@ -1184,6 +1206,7 @@ fn format_lists_lines(
     refusal: Option<&crate::lists::status::CorpusRefusal>,
     freeze: Option<&crate::lists::status::CorpusFreeze>,
     cycle: Option<&crate::lists::status::CycleMark>,
+    replicated: bool,
 ) -> Vec<String> {
     let outcome = cycle.and_then(|c| c.outcome);
     let coverage_incomplete = cycle.is_some_and(|c| c.source_coverage_incomplete);
@@ -1290,6 +1313,11 @@ fn format_lists_lines(
         vec![format!(
             "lists:      {lists_active}/{lists_total} source rows with a successful last refresh"
         )]
+    } else if replicated {
+        vec![
+            format!("lists:      {lists_loaded}/{lists_total} sources loaded from primary"),
+            format!("            last direct origin refresh OK since startup: {lists_active}/{lists_total}"),
+        ]
     } else {
         // Older daemons omit lists_loaded. Every successful refresh qualifies.
         let loaded = lists_loaded.max(lists_active);
@@ -1370,8 +1398,9 @@ fn format_reported_lists_lines(
     refusal: Option<&crate::lists::status::CorpusRefusal>,
     freeze: Option<&crate::lists::status::CorpusFreeze>,
     cycle: Option<&crate::lists::status::CycleMark>,
+    replication: Option<&ListReplication>,
 ) -> Vec<String> {
-    match cycle {
+    let mut lines = match cycle {
         Some(cycle) => format_lists_lines(
             lists_active,
             lists_loaded,
@@ -1380,9 +1409,21 @@ fn format_reported_lists_lines(
             refusal,
             freeze,
             Some(cycle),
+            replication.is_some(),
         ),
         None => vec![format!("lists:      {list_count} sources")],
+    };
+    if let Some(replica) = replication {
+        let active = replica.active_corpus.as_deref().unwrap_or("unconfirmed");
+        lines.push(format!("            active replicated corpus: {active}"));
+        let sync = match (replica.last_sync_secs, replica.last_poll_ok) {
+            (Some(age), true) => format!("confirmed {age}s ago"),
+            (Some(age), false) => format!("stale (last success {age}s ago)"),
+            (None, _) => "unconfirmed since startup".into(),
+        };
+        lines.push(format!("            primary sync: {sync}"));
     }
+    lines
 }
 
 /// Render the `domains:` line, annotated when a refusal is standing.
@@ -1517,10 +1558,23 @@ fn format_config_lists_lines(enabled: usize, configured: usize, legacy: &[String
 
 /// A list stays active through transient failures after a success. Retry
 /// state persists across restarts independently of the current source rows.
-fn format_lc2_list_diagnostics(diagnostics: &crate::ipc::protocol::ListDiagnostics) -> Vec<String> {
+fn format_lc2_list_diagnostics(
+    diagnostics: &crate::ipc::protocol::ListDiagnostics,
+    replicated: bool,
+) -> Vec<String> {
     let total = diagnostics.active + diagnostics.pending + diagnostics.failed;
     if total == 0 {
         return Vec::new();
+    }
+    if replicated {
+        return vec![
+            String::new(),
+            "Local origin retry history (independent of the replicated corpus):".into(),
+            format!("  Prior success:           {}", diagnostics.active),
+            format!("  Pending first success:   {}", diagnostics.pending),
+            format!("  Failed (limit reached):  {}", diagnostics.failed),
+            format!("  Last success > 7d ago:   {}", diagnostics.stale_over_7d),
+        ];
     }
     let mut lines = vec![
         String::new(),

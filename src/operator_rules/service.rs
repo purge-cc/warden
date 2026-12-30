@@ -87,6 +87,8 @@ pub(crate) struct PolicyCandidateRuntime {
     committed: Mutex<Option<Arc<VerifiedPolicyCandidate>>>,
     #[cfg(feature = "cluster")]
     secondary: Mutex<Option<Arc<crate::lists::manager::PreparedSecondary>>>,
+    #[cfg(feature = "cluster")]
+    pub(crate) secondary_inputs: arc_swap::ArcSwapOption<crate::lists::manager::SecondaryInputs>,
 }
 
 impl PolicyCandidateRuntime {
@@ -96,6 +98,8 @@ impl PolicyCandidateRuntime {
             committed: Mutex::new(None),
             #[cfg(feature = "cluster")]
             secondary: Mutex::new(None),
+            #[cfg(feature = "cluster")]
+            secondary_inputs: Default::default(),
         }
     }
 
